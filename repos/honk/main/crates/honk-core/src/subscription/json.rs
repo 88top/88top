@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(hy2.hop_interval, Some(15));
         assert_eq!(hy2.init_stream_recv_window, Some(1_048_576));
         assert_eq!(hy2.init_conn_recv_window, Some(2_097_152));
-        assert_eq!(hy2.disable_mtu_discovery, Some(true));
+        assert!(hy2.quic.disable_mtu_discovery);
 
         let tuic = nodes[6].tuic().unwrap();
         assert_eq!(tuic.congestion.as_deref(), Some("bbr"));
@@ -317,6 +317,55 @@ mod tests {
         assert_eq!(anytls.min_idle_session, Some(4));
         assert_eq!(anytls.idle_session_check_interval, Some(30));
         assert_eq!(anytls.idle_session_timeout, Some(60));
+    }
+
+    #[test]
+    fn sing_box_imports_tuic_mtu_discovery_and_juicity_aliases() {
+        use serde_json::json;
+        for protocol in ["tuic", "juicity"] {
+            let short = "disable_mtu_discovery";
+            let path = "disable_path_mtu_discovery";
+            let peer = |port: u16, key: &str, value: serde_json::Value| {
+                json!({
+                    "type": protocol, "server": "edge.example", "server_port": port,
+                    "uuid": "11111111-1111-4111-8111-111111111111", "password": "p",
+                    "tls": {"enabled": true}, (key): value,
+                })
+            };
+            let mut conflict = peer(444, short, false.into());
+            conflict[path] = true.into();
+            let mut equal = peer(447, path, true.into());
+            equal[short] = true.into();
+            let feed = json!({"outbounds": [
+                peer(443, short, true.into()), conflict, peer(445, path, true.into()),
+                peer(446, short, "true".into()), equal, peer(448, path, serde_json::Value::Null),
+                peer(449, path, false.into()), peer(450, short, false.into()),
+            ]});
+            for body in [feed.to_string(), serde_yaml::to_string(&feed).unwrap()] {
+                let mut diagnostics = Vec::new();
+                let nodes = crate::subscription::parse_subscription_content_with_diagnostics(
+                    &Default::default(),
+                    &body,
+                    &mut diagnostics,
+                )
+                .unwrap();
+                assert_eq!(
+                    nodes
+                        .iter()
+                        .map(|n| (n.port, n.quic().unwrap().disable_mtu_discovery))
+                        .collect::<Vec<_>>(),
+                    [(443, true), (445, true), (449, false), (450, false)],
+                    "{protocol}"
+                );
+                assert_eq!(
+                    diagnostics
+                        .iter()
+                        .map(|d| (d.entry_index.unwrap(), d.code))
+                        .collect::<Vec<_>>(),
+                    [2, 4, 5, 6].map(|index| (index, "malformed-subscription-entry"))
+                );
+            }
+        }
     }
 
     #[test]
@@ -445,6 +494,54 @@ mod tests {
             ]
         );
         assert!(nodes.iter().all(|node| node.id == node.derive_id()));
+    }
+
+    #[test]
+    fn sing_box_vmess_uot_versions_and_restrictions() {
+        let parse = |fields: &str| {
+            let body = format!(
+                r#"{{"outbounds":[{{"type":"vmess","tag":"n","server":"example.com","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111",{fields}}}]}}"#
+            );
+            parse_json_subscription(json(&body), None)
+        };
+        for (fields, uot, udp) in [
+            (r#""network":"udp""#, false, false),
+            (r#""udp_over_tcp":false"#, false, false),
+            (r#""udp_over_tcp":true"#, true, true),
+            (r#""udp_over_tcp":{"enabled":true,"version":2}"#, true, true),
+            (r#""udp_over_tcp":true,"network":"tcp""#, true, false),
+        ] {
+            let nodes = parse(fields).unwrap();
+            let config = nodes[0].vmess().unwrap();
+            assert_eq!(
+                (config.udp_over_tcp, config.udp_enabled()),
+                (uot, udp),
+                "{fields}"
+            );
+        }
+        for value in [
+            r#"{"enabled":true,"version":1}"#,
+            r#"{"enabled":true,"version":0}"#,
+            r#"{"enabled":true,"other":false}"#,
+            r#""true""#,
+        ] {
+            assert!(
+                parse(&format!(r#""udp_over_tcp":{value}"#)).is_err(),
+                "{value}"
+            );
+        }
+        for field in [
+            r#""packet_encoding":"xudp""#,
+            r#""multiplex":{"enabled":true}"#,
+            r#""global_padding":true"#,
+            r#""authenticated_length":true"#,
+            r#""alter_id":1"#,
+        ] {
+            assert!(
+                parse(&format!(r#""udp_over_tcp":true,{field}"#)).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

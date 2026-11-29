@@ -204,9 +204,9 @@ export const fetchDnsFilterPreview = (url: string, search: string, page: number,
 // The backend deep-merges patches onto this shape (see server/store/openbox-store.mjs), so a
 // profile is always fully populated — no field is ever missing on GET.
 // 自动更新计划(面板进程内的定时器)
-// channel 是自动更新走的通道;checkChannel 是卡片上手动检查 / 更新那个下拉框上次选的通道
+// channel 是自动更新走的通道
 export interface OpenboxUpdatePlans {
-  openbox?: { auto?: boolean; hour?: number; days?: number; channel?: 'auto' | 'direct' | 'mirror'; checkChannel?: 'auto' | 'direct' | 'mirror' }
+  openbox?: { auto?: boolean; hour?: number; days?: number; channel?: 'auto' | 'direct' | 'mirror' }
 }
 
 // 「共享网络」里的一台服务器:本机开的一个入站(server/engine/servers.mjs)
@@ -420,6 +420,8 @@ export interface OpenboxSubscription {
   createdAt: number
   updatedAt: number
   usage?: OpenboxSubscriptionUsage | null
+  // v0.1.499: 本订阅有多少节点还没进已部署的内核配置(“订阅节点尚未同步到内核”提示用);没有这个字段 = 0
+  kernelStale?: number
   // 拉取订阅时用的 User-Agent;没配 = 默认
   userAgent?: string
   // 「登录」来源的订阅带账号信息
@@ -912,6 +914,8 @@ export interface OpenboxProbeStats {
   limit: number
   throughputPerSec: number | null
   demandPerSec: number | null
+  // v0.1.500: 此刻探测排队积压(毫秒);没有积压或样本过期时后端省略
+  backlogMs?: number | null
 }
 export interface OpenboxFailoverStatus {
   version: string | null
@@ -975,6 +979,8 @@ export interface OpenboxBandwidthStatus {
   measurements?: Record<string, OpenboxBandwidthMeasurement>
   // 订阅 id → 还有几个节点在排队检测(0 / 没有 = 空闲)
   pendingBySubscription?: Record<string, number>
+  // v0.1.498: 测速目标限流时「自动测速暂缓到」的毫秒时间戳;0 / 没有 = 不暂缓
+  cooldownUntil?: number
 }
 
 export interface OpenboxBandwidthSample {
@@ -1668,6 +1674,18 @@ export interface OpenboxTerminalEntry {
 export type OpenboxTerminalKernelDnsResult = 'exchanged' | 'cached' | 'optimistic' | 'failed' | 'rejected' | 'action' | 'pending'
 export type OpenboxTerminalKernelDns =
   | { seen: false; reason: 'no-log' | 'not-seen'; error?: string }
+  // v0.1.496: 内核是 mihomo 时日志里没有 DNS 追踪记录。configured 是按已部署 mihomo 配置推算的走向,
+  // probeFakeIp 说明探测拿到的是 FakeIP 占位地址
+  | {
+    seen: false
+    reason: 'unsupported-log'
+    configured?: {
+      server?: { tag?: string; type?: string; server?: string; port?: number | null; detour?: string } | null
+      ruleKey?: string
+      fakeIp?: boolean
+    } | null
+    probeFakeIp?: boolean
+  }
   | {
     seen: true
     source: string

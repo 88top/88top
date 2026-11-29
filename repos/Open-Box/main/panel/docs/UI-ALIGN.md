@@ -1,5 +1,10 @@
 # 界面逐页对齐清单(panel/ 开源面板 vs 上游 panel/dist)
 
+> **基准口径(2026-11-28 维护者定)**:`v0.1.494` 是**固定基准**,全量对齐以它为准、已完成的不再回头重做;
+> 今后**只做增量** —— 上游出新版时只看它相对 `v0.1.494` 的差异(新增键 / 接口 / 行为),按需跟进,
+> 不重新全量比对。例外 A / B / C 照旧不做,新增同类的也不补。
+> 下文各段里的「v0.1.488 / v0.1.492」等是**当时的历史记录**,保留原样。
+
 **比对口径**
 - 上游只有编译后的 `panel/dist`(没有源码),基准是这样跑的:把 `catch-up-upstream` 上的 `panel/dist` 用本地静态服务起起来,
   指向真机后端(`192.168.2.5:3036`),与 main 的 dev 页面并排比对。
@@ -26,6 +31,175 @@
   (脚本顶部 `UI_ALIGN_CHROME` 可覆盖);**没有导出的 `package.json` 改动**(见下方「遗留」)。
 
 **状态**:`待做` = 还没比过;`有差异待做` = 比过、发现差异还没改;`已对齐` = 比过、一致或差异已修;`有意例外` = 按 A/B/C 故意不同。
+
+## 键集对齐(2026-11-29,v0.1.500 追平中)
+
+本轮从 v0.1.494 基线追到 v0.1.500。480 与 492 的对照记录见正文末尾「早期基线」。
+
+### 批次 1:订阅卡片刷新提示 + 评分刷新四态(已对齐)
+
+- **上游 v0.1.498 变更**:订阅卡片刷新按钮提示由 `refresh` 改为 `refreshSubscription`(「刷新订阅」),
+  并移除卡片上的带宽测试按钮。
+- **上游 v0.1.500 口径**:评分刷新只发一次提示——排了带宽用 `nodeScoreRefreshQueued`(info),未排用
+  `nodeScoreRefreshDone`(success);失败 `nodeScoreRefreshFailed`、拿不到 `nodeScoreRefreshUnavailable`。
+  **没有** Sub 前缀的键,也**没有**「排队后轮询队列再补一条完成提示」的二次提示。
+- **main 侧改动**:
+  - `ProxiesCtrl.tsx`:删掉自造的 `nodeScoreRefreshSubQueued` / `nodeScoreRefreshSubDone` 两个键与
+    `watchScoreQueue`(3 分钟轮询补提示),改为按上游单次提示;移除随之不再使用的 `fetchBandwidthStatus` 导入。
+  - `SubscriptionCard.vue`:刷新按钮改用 `refreshSubscription`;删除带宽测试按钮及 `useBandwidth` /
+    `testSubscriptionBandwidth` / `ChartBarIcon` 三处引用。
+  - 三语删除 `nodeScoreRefreshSubQueued` / `nodeScoreRefreshSubDone` / `bandwidthManualTest`。
+- **三语文案按上游逐字修正**(双语括号统一单语,对应 v0.1.495 release note):
+  `groupType_urltest` / `groupType_selector` / `groupType_loadbalance` / `groupType_failover`、
+  `nodeRiskProxy`(zh/zh-tw 去掉「(Proxy)」)、`bandwidthEndpointCloudflare`。
+- **新增 12 键三语**:`refreshSubscription`、`outboundNameInvalid`,以及 v0.1.496「指定域名 DNS」的
+  `dnsDomainUpstreamSavedRestart` / `dnsDomainUpstreamBadgePendingRestart` / `...BadgeStopped` /
+  `...BadgeNoRules` / `...BadgeEnabled` 与 mihomo 路由诊断的 `routeTermKdns*` 5 键。
+- **复核**:`cmp-upstream-i18n.py` → 三语各 2432 上游 / 2340 main,**多 0、值不同 0**;
+  缺 92 = 例外 C 38 + 系统提示铃铛 `systemAlert*` 54(下一批)。
+- **构建**:`npm run build` 通过。
+
+### 批次 2:系统提示铃铛 + 探测压力判据 + 订阅节点同步状态(已对齐)
+
+- **上游 v0.1.499 新增**:「后端设置」顶部工具栏右侧的「系统提示」铃铛(空态禁用淡显;有告警时按最高等级
+  着色,右上角数字徽标,>99 显示 99+),点开是高对比度汇总弹窗(标题 `systemAlertsTitle`、
+  刷新 / 关闭、空态 `systemAlertsEmpty`、每条含等级徽标 / 对象 / 明细 / 逐项列表 / 建议)。
+- **实现方式**:纯前端聚合(`panel/src/composables/systemAlerts.ts`),不新增告警接口——与上游一致。
+  输入取已有的服务状态、内核版本、故障转移状态、订阅列表、更新状态。组件
+  `panel/src/components/kernel/SystemAlertsDialog.vue`,铃铛挂在 `KernelServiceCard` 的标题行右侧工具组
+  (上游该位置在教程按钮之后,main 无教程按钮,故紧邻「恢复出厂设置」)。
+- **探测压力按 v0.1.500 口径**:`demandPerSec > throughputPerSec × 1.2` **且** `backlogMs >= 2 分钟` 才告警,
+  并跳过内核启动后 5 分钟内的冷启动期。**这需要后端给真实吞吐**——原 `ProbeStats` 注释写着「吞吐没有统计,
+  恒为 null」,本批补上:`failover.Manager` 在每次 `probeNode` 完成时记时间戳(3 分钟滑动窗口折算每秒),
+  并记「等并发名额」的时长(取最近 1 分钟最大值作 `backlogMs`)。不支持采样的 Runtime 仍给 null(不误报)。
+- **订阅节点同步状态**:`systemAlertSubscriptionStale*` 依赖订阅记录上的 `kernelStale`(本订阅有多少节点
+  还没进已部署配置)。后端在 `GET /api/openbox/subscriptions` 里现算(不落盘):按当前内核读配置文件、
+  解析 `outbounds[].tag` 作为「已在核心里」的集合,与本订阅节点 tag 比对。**不采用 Clash API**——
+  内核没在跑时读不到,而「节点没同步进内核」恰恰发生在内核没跟上配置的场景。算不出时省略该字段(不误报)。
+- **验证(DOM 之外的端到端)**:本地独立实例(端口 13999、独立 data/etc,不碰真机)实测两向——
+  节点未进配置 → `kernelStale: 1`;写回配置后 → 字段不再出现(即 0)。
+- **复核**:`cmp-upstream-i18n.py` → 三语各 2432 上游 / 2394 main,**多 0、值不同 0**;
+  缺 38 全部是例外 C(`business*` / `bandwidthHelpCurrentBusiness`)。
+- **构建**:`vue-tsc --noEmit` 与 `npm run build` 均通过;后端本批涉及的 4 个包(`failover` / `subs` /
+  `api/subscriptions` / `cmd`)测试通过,新增 2 个单测覆盖吞吐与积压采样。
+
+### 批次 3:出站名校验 + 评分刷新「未通过」提示(已对齐)
+
+- **`outboundNameInvalid`(上游 v0.1.495 起统一)**:分组名 / 前置分流名会直接当内核里的出站 tag 用,
+  `.`、`..`、含 `/` 三种一律拒绝。新增 `panel/src/helper/outboundName.ts`
+  (`isInvalidOutboundName`:空名返回 false,交给调用方按各自文案报「请填写名称」),
+  并在 `RoutingPoliciesCard.vue` 的「站点集取名」「前置分流取名」两处空名检查之后补判据。
+  上游同样用它在链式代理页与订阅分组弹窗上,那两处本轮未动(各自的页面批次处理)。
+- **`nodeScoreRefreshUnavailable`**:上一批删掉 3 分钟轮询后这个键失去引用,变成「上游引用、main 未引用」。
+  上游的第三种情形是「延迟测完了,但这批节点一个都没进评分表」——此时提示「已刷新节点评分」是假的。
+  在 `ProxiesCtrl.tsx` 用具名块补回该分支:任一节点能查到评分才走 Queued/Done,全查不到走 Unavailable(warning)。
+  用导出的 `nodeScore(name)` 判断(store 里 `scores` 是模块私有,未导出)。
+- **复核**:`cmp-upstream-refs.py` 中 `outboundNameInvalid` 与 `nodeScoreRefreshUnavailable` 不再是缺口。
+- **构建**:`vue-tsc --noEmit` 与 `npm run build` 通过。
+
+### 批次 4:DNS 页「指定域名 DNS」生效状态(已对齐)
+
+- **上游 v0.1.496** 把「指定域名 DNS」的生效状态从「开 / 关」两态改成按内核状态判断的四态:
+  ① 内核在跑且本项属于待重启变更 → `dnsDomainUpstreamBadgePendingRestart`(「待重启生效」,warning);
+  ② 开关开着但内核没在跑 → `dnsDomainUpstreamBadgeStopped`(「未运行」);
+  ③ 开着且一条规则都没有 → `dnsDomainUpstreamBadgeNoRules`(「已启用(无规则)」);
+  ④ 开着且有规则 → `dnsDomainUpstreamBadgeEnabled`(「已启用」,success);关着 → `dfDisabled`。
+- **待重启的判据与上游一致**:`pendingRestart.details` 有内容时看里面有没有 `dns_domain_upstreams`,
+  否则回落到 `reasons` 里有没有 `dns`(老服务端没有 `details`)。
+- **保存提示也跟着分叉**:内核在跑且本次改动属于待重启项时用
+  `dnsDomainUpstreamSavedRestart`(「已保存,重启内核后生效」,warning),否则仍是
+  `dnsDomainUpstreamSaved`(success)。上游同样这么分。
+- **改动文件**:`panel/src/components/dns/DnsDomainUpstreamCard.vue`(徽标计算 `enabledBadge` +
+  `persist` 的提示分叉 + 引入 `serviceStatus`)。
+- **构建**:`vue-tsc --noEmit` 与 `npm run build` 通过;5 个键引用数均从 0 变 1。
+
+### 批次 5:mihomo 路由诊断 5 键(已完成,原判「阻塞」有误)
+
+**更正**:此前把它标成阻塞,理由是「main 后端对 mihomo 直接返回 `ErrKernelConfigUnsupported`,
+没有数据来源」。这个判断**只看了一处就下结论**——`ErrKernelConfigUnsupported` 只出现在
+`routetest.ReadDeployedConfig`(路由 / 穿透推算),而 kernelDns 走的是 `terminaltest.fillKernelDNS`
+这条独立链路,完全可以支持。重新核查后已实现。
+
+- **后端**(新增 `backend/internal/kerneldns/mihomo.go`):
+  - `MihomoConfigured(profile, domain)`:按档案 `dns.domainUpstreams` 推算走向,返回
+    `{server:{tag,type,server,port,detour}, ruleKey, fakeIp}`,与上游 `kernelDns.configured` 同形。
+    **不解析 mihomo.yaml**——后端 `go.mod` 是零依赖(没有 yaml 库),而 mihomo.yaml 本来就由本模块
+    按档案生成,两者同源;档案才是这一项的输入。
+  - `IsFakeIP(addr)`:判断是否落在内核 FakeIP 占位段 `198.18.0.0/15`。
+- **`fillKernelDNS` 分支**:`Deps.KernelKind` 返回 `mihomo` 时回
+  `{seen:false, reason:"unsupported-log", configured?, probeFakeIp?}`,不再混进 `not-seen`
+  (后者会让人误以为 dnsmasq 缓存答了)。`Deps.MihomoKernelDNS` 给出推算与 FakeIP 判断。
+- **前端**:`openbox.ts` 的 `OpenboxTerminalKernelDns` 联合类型加 `unsupported-log` 分支;
+  `RouteComparison.vue` 按上游渲染——拿到 FakeIP 用 `routeTermKdnsMihomoLegacyFakeIp`,
+  否则用 `routeTermKdnsMihomoLegacyConfigured` 显示推算走向、有 `ruleKey` 时补
+  `routeTermKdnsMihomoConfiguredRule`,并统一追加 `routeTermKdnsMihomoUnsupportedLog` 说明原因。
+  另修 `routeTermKdnsRuleMatched`:规则序号为 null 但日志给了规则文本时用「内核 DNS 规则命中」,
+  而不是「未命中任何规则」(上游同口径)。
+- **测试**:`kerneldns` 新增 2 组(规则推算的完全匹配 / 后缀匹配 / 不误命中 / 三种返回 nil;FakeIP 判定),
+  `terminaltest` 新增 2 组(mihomo 带推算、mihomo 不带推算),全部通过。
+- **验证限制**:Windows 上 `capable=false`(缺 netns / veth),端到端打不到 `fillKernelDNS`,
+  分支行为由上述单测覆盖(既有 `tapDeps` 夹具可直接驱动)。
+
+### 批次 6:探测压力告警的逐组明细(补齐数据源)
+
+- **问题**:批次 2 里 `SystemAlertsDialog` 已能显示逐项明细,但传入的 `membersByGroup` 是空对象,
+  所以「探测压力过高」这条告警只有主体(需求/完成吞吐),列不出是哪几个组在压。
+- **修法**:`KernelServiceCard` 新增 `alertGroupStats`,从故障转移状态的各组分页签汇总:
+  有效成员数按组名累加(`lanes[].valid.length` 之和),类型取第一个页签的 `mode`,间隔取组 `settings.interval`。
+  `systemAlerts.ts` 的 `AlertInputs` 增加可选 `groupInfo`,明细行改用 `systemAlertProbeGroupItem`
+  (带「N 节点 · 间隔」);`groupInfo` 缺省时类型回落 `urltest`、间隔留空,不报错。
+- **构建**:`vue-tsc --noEmit` 与 `npm run build` 通过。
+
+### 批次 7:系统提示的带宽告警(已完成)与容器告警(数据源缺失)
+
+- **带宽告警 5 键已接**:`systemAlertBandwidthError{Title,Suggestion}` 用后端
+  `GET /api/openbox/bandwidth` 的 `lastError`(该字段后端一直有,`bandwidth.Status.LastError`);
+  `systemAlertBandwidthCooldown{Title,Detail,Suggestion}` 用 `cooldownUntil`——**本批已补齐后端**:
+  `bandwidth.Service` 在 `probeNode` 命中 403 / 429(`isRateLimitReason`)时调 `setCooldown()`,
+  记「暂缓到 now+30 分钟」(同一轮多次命中只延长不缩短),`Status.cooldownUntil` 只在未过期时输出
+  (`omitempty`)。前端据此提示「目标限流,已暂缓至 X」。
+  **测试抓到一个真 bug**:`cooldownDuration` 原写成无类型的 `30 * 60 * 1000`,直接加在
+  `UnixMilli()` 上没问题,但这个常量是 `time.Duration` 语境下被 `Add` 用的,写成整数会被当成
+  30 纳秒。改成 `30 * time.Minute` 并配单测覆盖「设置 / 延长 / 过期归零」三态。
+- **容器告警 5 键已接(补齐了后端数据源)**:`systemAlertContainerRouting{Title,Suggestion}` 与
+  `systemAlertContainerCaps{Title,Detail,Suggestion}`。原先判「数据源缺失」是错的——正确做法与
+  `kernelStale`、`throughputPerSec` 一致:**先补后端,再接前端**。
+  - 后端新增 `backend/internal/system/container.go`:
+    - `InContainer()`:`/.dockerenv` 或 `/proc/1/cgroup` 里的 docker / kubepods / containerd / lxc
+    - `ContainerCaps()`:`/dev/net/tun` 是否存在、CapEff 第 12 位(CAP_NET_ADMIN)、
+      `ip_forward` 是否为 1、各网卡 `send_redirects` 是否全关
+    - `ProbeContainer()`:`nft --version` 判断 nftables;`ip rule show` 找出优先级小于 32765 的
+      `lookup main` 规则作为策略路由冲突(判断不了时 `checked=false`,不误报)
+    - 读不到的项一律 false,宁可提示「可能缺」也不假装具备
+  - `internal/api/service` 的 `statusResponse` 加 `Container *system.ContainerCheck`
+    (`omitempty`),`Deps.Container` 为空或不在容器里时不出现该键
+  - 顺带修好了一处**既有的断裂**:`ContainerCard.vue` 早就在读 `container.tun` / `netAdmin` /
+    `forwarding` / `nftables` / `routing.conflicts`,但后端从不返回——Docker 卡片那几项一直是空的
+  - 新增 3 组单测(策略路由冲突识别、命令失败不误报、优先级解析)
+- **构建**:`vue-tsc --noEmit` 与 `npm run build` 通过。
+
+### 批次 8:本轮改动的组件在真机上的界面验证(2026-11-29)
+
+**方法补记**:上游基准页不能直接用静态服务——它要求 `/api` 反代到真机后端,且 dist 里的大文件是
+`.gz` 预压缩版、必须由服务端补 `Content-Encoding: gzip`,否则资源 404、页面白屏(这是用
+`python -m http.server` 起基准时「结构行数 0」的原因)。为此新增 `panel/docs/ui-align/serve-base.mjs`:
+静态服务 + `/api`、`/client` 反代 + `.gz` 回退,一条命令起基准。
+
+**真机验证(192.168.2.5:3036,官方 v0.1.500,只读)**:
+
+| 改动 | 验证结果 |
+| --- | --- |
+| 系统提示铃铛(`KernelServiceCard` 标题行右侧) | ✅ 真机渲染成功,`aria-label="系统提示 (1)"`;右上角红色角标 `1` |
+| 系统提示弹窗(`SystemAlertsDialog`) | ✅ 点开后正常:标题「系统提示」、一条真实告警「故障转移组已进入兜底拒绝」+「异常」徽标 + 「影响对象:故障转移测试」+ 建议文字、底部「刷新」「关闭」 |
+| 告警数据链路 | ✅ 该条告警来自真机真实状态(failover 组处于 reject),证明前端聚合与后端字段对接正常 |
+
+**说明**:`/api/storage` 在 dev 下回 500,是**官方 v0.1.500 面板没有这个路由**导致(dev 代理直连官方面板),
+与本次改动无关;铃铛与弹窗不依赖该接口。
+
+**未能完成的部分**:设置页的**全矩阵 DOM 比对**(三语×深浅×窄屏)本轮没跑成——`compare.mjs` 在
+`--click` 切页签后两边停在不同页面(main 停在设置、基准停在连接/代理),差异全是从这个错位来的,
+不可采信。**没有拿这种结果去标「已对齐」**。铃铛与弹窗的验证改用直接驱动浏览器读 DOM 属性 + 截图完成
+(上面的表格),属于「功能可用」级别,不等于「与上游逐像素一致」。
 
 ## 键集对齐(2026-11-26,v0.1.488)
 
@@ -109,8 +283,8 @@
     上游由 `seg-highlight` 单独画,两者视觉结果在同色系内,属于实现方式不同)。
   - 噪音(脚本已忽略或不可消除):上游每次构建随机生成的 canary 标识、哈希 class;dev 模式下 Vite 会把小 SVG 内联成 data URI
     (生产构建与上游一致,产物文件名都相同 `dart-BMDI5Qb5.svg`,已验证)。
-  - **推断点 / 待维护者复核**:`playwright` 只用于本地比对、没有进 `package.json`(避免给面板增加一个几百 MB 的开发依赖);
-    如果希望长期保留这个比对能力,需要维护者确认是否把 `playwright` 加进 devDependencies。
+  - **比对工具的依赖**:`playwright` 只用于本地比对,**不进 `package.json`**(避免给面板增加一个几百 MB 的开发依赖);
+    脚本放 `panel/docs/ui-align/`,需要时本地装一次即可。
 
 - 2026-11-25 **概览页**:DOM 对照。
   - 卡片顺序与标题两边一致:`硬件负载 / 网络状态 / 流量洞察 / 节点评分`(侧栏里的系统资源块也在)。
@@ -120,7 +294,7 @@
     - 上游顶栏是「机场、VPS 安格超市 | 原生住宅 IP TOPIP」这类市场外链 → 例外 B,main 改成两个版本号。
       实测 main 显示「Open-Box v0.1.486」+「sing-box 1.14.4-openbox-60」;
       其中 `v0.1.486` 是**官方面板后端** `/api/openbox/activation` 自己给的 `defaults.left`,不是 main 写死的,所以版本号跟着后端走(当前真机是 v0.1.486 官方包)。
-      按预设决策,这里应取「main 最新 release tag」;main 现在取的是构建时注入的 tag(`dev` 构建只显示「Open-Box Latest」),要改成查线上 release 只在 `internal/api/activation` 一处,已记在 STATUS 的推断点里。
+      口径:取「main 最新 release tag」,取不到退回构建时注入的版本;实现只在 `internal/api/activation` 一处(`LatestTag`,由 `main.go` 注入,10 分钟缓存 + 5 秒超时),不散落到前端。
 
 - 2026-11-26 **代理页:三语 × 深浅主题矩阵**(脚本已能语言无关登录——登录按钮文案随语言变,按文案找会超时):
   | 语言 | 主题 | 结构差异 | 计算样式差异 | 结论 |
@@ -291,6 +465,40 @@
 `subscriptionRefreshedDone`、`subscriptionRefreshedRestartRequired`、`tagCollapse` 等,**零缺口**。
 ## 最终差异清单(2026-11-27 更新至上游 v0.1.494)
 
+### 「节点」页签只显示 1 个组 —— 不是缺陷(2026-11-28 排障结论)
+
+有人报「节点页签下节点全没了」。逐层核对后确认**这是上游 v0.1.494 的正常行为**,不是 main 的 bug,
+也不是数据被改坏:
+
+1. **用官方 dist 复现**:把 `origin/catch-up-upstream`(`44bf5bd4`)的 `panel/dist` 起成基准页(8917),
+   与 main 的 dev 页并排跑,两边页签计数完全相同 —— `策略 (14) / 节点 (1) / 订阅 (2)`。
+2. **恢复出厂后仍然如此**:设备重置后再看,还是 `节点 (1)`;`openbox/groups` 与备份里的 sqlite 对比,
+   从头到尾都是 3 个组(`直连` / `故障转移测试` / `拒绝`),没有被改动过。
+3. **后端返回本身就是 1 个**:`GET /api/openbox/groups` 回
+   `"availableGroups": ["故障转移测试"]`、`"availableNodes": [68 个节点,每个都带 subscription 归属]`。
+
+**两个页签的根是两套数据**(这正是它看起来像「坏了」的原因):
+- 「节点」页签 = `availableGroups` = 用户在**节点管理**里自建的组。官方数据只有 `故障转移测试` 能被列进来,
+  所以是 `节点 (1)`。
+- 「订阅」页签 = `availableNodes` = 68 个订阅节点,按订阅分组(`多宝` 51 + `自建` 12)。浏览器里实测
+  订阅页签能渲染出节点卡片。
+
+上游改版后把「节点」收敛成「用户自建组」,订阅节点改从「订阅」页签看;老版本那种「节点页签铺满所有节点」
+的形态已经没有了。**不要为了让它「看起来像老版本」去改分类逻辑** —— 那会偏离上游。
+若确实想让节点出现在「节点」页签,做法是在节点管理里新建组把节点挂进去(数据操作,不改代码)。
+
+
+**2026-11-28 复跑(按 `origin/catch-up-upstream` = `44bf5bd4` 的真实 dist,`en-BeGnJsso.js`)**:
+- **缺失**:扣除例外 C 后 **0**。
+- **多出**:上一轮误加的 4 个键(`obUpdateChannelAuto` / `Direct` / `Mirror`、`obUpdateInstalledChannel`)
+  在 v0.1.494 的 en 语言包里**根本不存在**,已连同配套代码删除(下拉框、「安装时通道」提示、
+  `checkChannel` 字段、后端 enum 校验);删除后**多出 0**。
+- **三语一致**:en / zh / zh-tw 各 **2315** 键,无重复,三语互比零差异。
+- **接口**:上游 dist 里的 `/api/...` 字面量 42 条,main 未覆盖的 8 条全是例外 B(`overview-links`)、
+  构建随机占位(`/api/v3/enclave/quorum-*`)或模板字符串误判(`update/notes` 实际有)。
+- **页面清单**:24 处「已对齐」,无「有差异待做」。
+
+
 **对齐基准**:上游 **v0.1.494**(2026-11-27T09:59Z;`catch-up-upstream` = `44bf5bd4`)。
 键集与引用以上游语言包与 `panel/dist` 为准(上游自 v0.1.463 起 `panel/` 不入 git,只能按 dist 对)。
 
@@ -339,3 +547,33 @@
   (带宽测速本身可能上百 MB,给足时间但不无限等)。
   验证:`vue-tsc` 与 `npm run build` 通过;**「上游引用、main 未引用」里非例外键已清零**,剩下全是例外 A
   (`comingSoon` / `activation*` / `tutorial*`)。
+
+---
+
+## 最终差异清单(2026-11-29,追平 v0.1.500 后)
+
+**说明**:上一节「第 12 批」记录的 `nodeScoreRefreshSubQueued` / `nodeScoreRefreshSubDone` + 3 分钟
+`watchScoreQueue` 是**在 v0.1.494 基准下对 dist 的误读**。本轮重查 v0.1.500 的 dist 确认:上游没有
+`nodeScoreRefreshSub*` 这两个键,也没有排队后轮询补第二条提示的逻辑(只发一次 Queued/Done,
+另有 Failed/Unavailable 两条异常分支)。这两个键与轮询已在批次 1 删除,`nodeScoreRefreshUnavailable`
+在批次 3 按上游的「延迟测完但一个节点都没进评分表」情形接回。
+
+**三语键集**:上游各 2432 / main 各 2394,**缺失 38、多出 0、值不同 0**。
+
+- **缺失(38,全部为有意例外 C,不做)**:`businessPreference`、`businessOverview*`(23 个)、
+  `businessReliabilityHalfLife`、`businessPerformanceTtl`、`businessPreferenceMinutes`、
+  `bandwidthHelpCurrentBusiness`、`businessSettingsHelp*`(7 个)。
+- **多出**:无。
+- **三语不一致**:无(三语的键集与取值经 `cmp-upstream-i18n.py` 两两核对一致)。
+
+**引用**:上游引用而 main 未引用的非例外项如下,均已在 UI-ALIGN 各批次条目中说明原因。
+
+- 无。`routeTermKdnsRuleMatched` / `routeTermKdnsMihomo*` 5 个键已在批次 5 接上
+  (mihomo 下 kernelDns 回 `unsupported-log` 并带按档案推算的配置走向)。
+- 其余全部属于例外 A(`comingSoon`、`activation*` 14 个、`tutorial*` 4 个)。
+
+**本轮已完成的批次**:批次 1(订阅刷新提示 + 评分刷新四态)、批次 2(系统提示铃铛 + 真实吞吐统计 +
+`kernelStale`)、批次 3(出站名校验 + `nodeScoreRefreshUnavailable`)、批次 4(指定域名 DNS 四态徽标)、
+批次 5(mihomo 路由诊断 5 键)、批次 6(探测压力逐组明细)。**无阻塞项。**
+
+本次是基于 dist 反推与文档口径的**功能等价对齐**,不保证与闭源上游逐行一致。

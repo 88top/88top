@@ -382,6 +382,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Kind:        initKind,
 		CoreService: cfg.CoreService, PanelName: cfg.PanelService, SingBox: cfg.SingBox,
 		Mihomo: cfg.Mihomo, KernelFile: cfg.RouterKernelFile(),
+		// 容器自检:只在 Docker 里跑时返回,不在容器里返回 nil(状态里就不出现 container)
+		Container: func(ctx context.Context) *system.ContainerCheck {
+			return system.ProbeContainer(ctx, system.ExecRunnerCap(64), firstLANIP(), "")
+		},
 	})
 	// 订阅保存 / 刷新后的 applied:与服务状态的 pendingRestart 同一个判断(内核在跑才算,判断不了当作没有)
 	pendingRestart := func(ctx context.Context) (bool, []string) {
@@ -396,7 +400,44 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		}
 		return false, nil
 	}
-	subsapi.Register(srv.Mux(), subsapi.Deps{Subs: subsSvc, Pending: pendingRestart})
+	// 列表接口要算「本订阅有多少节点还没进内核」:直接从**已部署的配置文件**解析出站 tag。
+	// 不用 KernelProxies(那个要问正在运行的内核的 Clash API,内核没在跑就读不到,而
+	// 「节点没同步进内核」恰恰就是内核没跟上配置的场景)。
+	deployedNodes := func(ctx context.Context) (map[string]struct{}, error) {
+		k, err := system.ReadRouterKernel(cfg.RouterKernelFile())
+		if err != nil {
+			return nil, err
+		}
+		file := filepath.Join(cfg.ConfigDir, "config.json")
+		if k == system.KernelMihomo {
+			file = cfg.MihomoConfigFile()
+		}
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]struct{}{}
+		// mihomo 是 YAML,结构不同;这里只处理 sing-box 的 JSON 形态,mihomo 下返回空集
+		// 让调用方按「算不出」处理(不误报),等 mihomo 的 tag 提取单独做。
+		if k == system.KernelMihomo {
+			return nil, errors.New("mihomo 配置暂不支持节点名提取")
+		}
+		var doc struct {
+			Outbounds []struct {
+				Tag string `json:"tag"`
+			} `json:"outbounds"`
+		}
+		if err := json.Unmarshal(b, &doc); err != nil {
+			return nil, err
+		}
+		for _, o := range doc.Outbounds {
+			if o.Tag != "" {
+				out[o.Tag] = struct{}{}
+			}
+		}
+		return out, nil
+	}
+	subsapi.Register(srv.Mux(), subsapi.Deps{Subs: subsSvc, Pending: pendingRestart, DeployedNodes: deployedNodes})
 
 	// 节点测速和 DNS 上游测试共用的临时目录:临时配置放在数据目录下的 tmp(0700),用完即删
 	probeDir := filepath.Join(cfg.DataDir, "tmp")
@@ -891,6 +932,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 系统资源(概览页「硬件负载」、侧边栏卡片、概览的「活跃终端」):CPU / 内存读 /proc,活跃终端取内核连接的来源 IP 并按邻居表的 MAC 合并
 	// 邻居表也给 route-test 用:请求带 sourceIp 时按那台终端的 MAC 判断 source_mac_address
 	neighbors := sysres.Neighbors("/proc", system.ExecRunner)
+	// 虚拟终端的实例(sysres 要按它的 MAC 把测试用的假终端排掉,terminal-test 也用它)
+	vterm := &system.VTermNet{Run: system.ExecRunner, StateFile: filepath.Join(cfg.StateDir(), "terminal-net.json")}
+
 	sysresapi.Register(srv.Mux(), sysresapi.Deps{Service: &sysres.Service{
 		Sources: func(ctx context.Context) ([]string, error) {
 			snap, err := singbox.KernelConnections(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
@@ -905,6 +949,13 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		},
 		Neighbors:  neighbors,
 		LocalAddrs: sysres.LocalAddrs,
+		// 虚拟终端(路由测试 / 终端测试临时建的那台)不是真终端:按它的 MAC 排掉。
+		VirtualIfMACs: func() []string {
+			if mac := vterm.CurrentMAC(context.Background()); mac != "" {
+				return []string{mac}
+			}
+			return nil
+		},
 	}})
 
 	// route-test 判断「DNS 规则是不是旧的」要按档案的站点集认归属(core normalizeRouting 的 activePolicies / fallback)
@@ -996,13 +1047,19 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 当前内核:推算类接口(terminal-test 的 firstLayer、penetration)按它选已部署的配置文件
 	kernelOf := func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) }
 	terminalProbe := system.RealTerminalProbe()
-	vterm := &system.VTermNet{Run: system.ExecRunner, StateFile: filepath.Join(cfg.StateDir(), "terminal-net.json")}
 	dnsFwd := &dnsforward.Service{
 		Mode:       dnssync.ModeFromProfile(profileSvc.Get),
 		Applied:    func(ctx context.Context) bool { return takeover.Status(ctx).Applied },
 		KernelAddr: takeover.KernelAddress(),
 	}
 	terminaltestapi.Register(srv.Mux(), terminaltestapi.Deps{Capability: terminalProbe.Capability, Terminal: vterm, Prober: &nsprobe.Exec{}, Conntrack: &conntrack.Reader{}, DNSForward: dnsFwd.Describe,
+		// 内核是 mihomo 时日志里没有 sing-box 那种 DNS 追踪记录,fillKernelDNS 会改走 unsupported-log
+		KernelKind: func(ctx context.Context) string {
+			if k, err := kernelOf(); err == nil {
+				return k
+			}
+			return ""
+		},
 		FirstLayer: terminaltestapi.NewFirstLayer(func() (map[string]any, error) {
 			return routetest.ReadDeployedConfig(cfg.ConfigDir, kernelOf)
 		}, dnsFwd.Mode, dnsFwd.Describe),
@@ -1030,6 +1087,20 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			// 内核此刻的代理列表:把 kernelDns.chain 补成「站点集 → 节点组 → 节点」;读不到就只给 detour
 			if proxies, err := singbox.KernelProxies(ctx, filepath.Join(cfg.ConfigDir, "config.json")); err == nil {
 				c.Proxies = proxies
+			}
+			return c, nil
+		},
+		// mihomo 下日志截不出 DNS 追踪记录,改按档案里的「指定域名 DNS」推算走向;
+		// 同时判断本次探测是否拿到 FakeIP 占位地址(上游用这个决定是显示「实测返回 FakeIP」还是「按配置对应」)
+		MihomoKernelDNS: func(ctx context.Context, domain string, probeIP string) (*kerneldns.Config, error) {
+			p, err := profileSvc.Get(ctx)
+			if err != nil {
+				return nil, err
+			}
+			c := &kerneldns.Config{MihomoConfigured: kerneldns.MihomoConfigured(p, domain)}
+			if probeIP != "" {
+				fake := kerneldns.IsFakeIP(probeIP)
+				c.ProbeFakeIP = &fake
 			}
 			return c, nil
 		},
@@ -1151,6 +1222,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			}
 			return names
 		},
+		// 路由器自己发起的连接(来源是本机 LAN / WAN 地址)要标出来,不当成局域网里的终端
+		Self: system.SelfKind,
 	})
 
 	// 内核控制接口(Clash API)的转发:/api/controller/ 是 REST,/api/controller-ws/ 是 WebSocket;
@@ -1243,6 +1316,14 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 
 	clientsapi.Register(srv.Mux(), clientsapi.Deps{
 		List: func() []system.Client { return system.ReadDHCPLeases(system.DHCPLeaseFiles, time.Now()) },
+		// 租约里没有的(静态 IP / 旁路由转发来的)也算已知终端:取最近 7 天流量里出现过的来源
+		Sources: func() []string {
+			if trafficStore == nil {
+				return nil
+			}
+			return trafficStore.RecentSources(7)
+		},
+		Self: system.SelfKind,
 	})
 
 	// 客户端 App 页的信息:路由器标识、局域网地址与网段、地区分流、路由器名称。只读网卡和档案,

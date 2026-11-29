@@ -33,6 +33,13 @@ const CONN_WINDOW_KEYS: &[&str] = &[
     "initConnReceiveWindow",
 ];
 const QUIC_MTU_KEYS: &[&str] = &["mtu", "quic-mtu", "quic_mtu"];
+const QUIC_DISABLE_MTU_DISCOVERY_KEYS: &[&str] = &[
+    "disable-mtu-discovery",
+    "disable_mtu_discovery",
+    "disable-path-mtu-discovery",
+    "disable_path_mtu_discovery",
+    "disablePathMTUDiscovery",
+];
 
 struct ProxySource {
     protocol: NodeProtocol,
@@ -205,17 +212,19 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
                 "mux",
                 "smux",
                 "multiplex",
-                "udp-over-tcp",
-                "udp_over_tcp",
             ],
         )
     {
         return Err("VLESS packet wrappers are unsupported for this protocol");
     }
+    reject_active_unless(
+        mapping,
+        &["udp-over-tcp", "udp_over_tcp"],
+        matches!(protocol, NodeProtocol::VMess | NodeProtocol::VLess),
+        "UDP-over-TCP is unsupported for this protocol",
+    )?;
 
     let udp = yaml_bool_alias(mapping, &["udp"])?;
-    // VMess has no UDP path: `udp: true` there is a capability claim honk
-    // cannot honor, not a restriction, so the node still imports for TCP.
     let udp_restrictable = matches!(
         protocol,
         NodeProtocol::Trojan | NodeProtocol::VMess | NodeProtocol::VLess | NodeProtocol::AnyTLS
@@ -251,13 +260,9 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
     )?;
     reject_active_unless(
         mapping,
-        &[
-            "disable-mtu-discovery",
-            "disable-path-mtu-discovery",
-            "disablePathMTUDiscovery",
-        ],
-        protocol == NodeProtocol::Hysteria2,
-        "Hysteria2 MTU discovery options are unsupported",
+        QUIC_DISABLE_MTU_DISCOVERY_KEYS,
+        supports_quic(protocol),
+        "QUIC MTU discovery options are unsupported for this protocol",
     )?;
     if !supports_quic(protocol)
         && (has_active(mapping, QUIC_MTU_KEYS)
@@ -319,6 +324,13 @@ fn apply_protocol(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str
         OutboundConfig::Vmess(config) => {
             config.uuid = yaml_text_alias(mapping, &["uuid"])?.or(password);
             config.encryption = fields::vmess_cipher_alias(mapping, &["encryption", "cipher"])?;
+            config.udp_over_tcp = options::parse_uot(mapping, NodeProtocol::VMess)?;
+            if config.udp_over_tcp
+                && yaml_u64_alias(mapping, &["alterId", "alter_id", "alter-id"])?
+                    .is_some_and(|id| id != 0)
+            {
+                return Err("unsupported legacy VMess alterId with udp-over-tcp");
+            }
         }
         OutboundConfig::Vless(config) => {
             config.uuid = yaml_text_alias(mapping, &["uuid"])?.or(password);
@@ -430,8 +442,7 @@ fn apply_stream(mapping: &Mapping, node: &mut Node, udp: Option<bool>) -> Result
             let network = if udp { "tcp,udp" } else { "tcp" }.to_string();
             match &mut node.outbound {
                 OutboundConfig::Trojan(config) => config.network = Some(network),
-                // VMess has no UDP path, so only an explicit restriction is
-                // representable; `udp: true` keeps the TCP node as-is.
+                // A general UDP capability claim does not opt a VMess peer into UoT.
                 OutboundConfig::Vmess(config) if !udp => config.network = Some(network),
                 OutboundConfig::Vless(config) => config.network = Some(network),
                 _ => {}
@@ -613,14 +624,6 @@ fn apply_quic(
                 yaml_duration_alias(mapping, &["hop-interval", "hop_interval", "mhop"])?;
             config.init_stream_recv_window = yaml_u64_alias(mapping, STREAM_WINDOW_KEYS)?;
             config.init_conn_recv_window = yaml_u64_alias(mapping, CONN_WINDOW_KEYS)?;
-            config.disable_mtu_discovery = yaml_bool_alias(
-                mapping,
-                &[
-                    "disable-mtu-discovery",
-                    "disable-path-mtu-discovery",
-                    "disablePathMTUDiscovery",
-                ],
-            )?;
         }
         OutboundConfig::Tuic(config) => {
             config.congestion = yaml_text_alias(
@@ -640,16 +643,18 @@ fn apply_quic(
         _ => {}
     }
 
+    if let Some(quic) = node.quic_mut()
+        && let Some(disabled) = yaml_bool_alias(mapping, QUIC_DISABLE_MTU_DISCOVERY_KEYS)?
+    {
+        quic.disable_mtu_discovery = disabled;
+    }
     if let Some(mtu) = yaml_u64_alias(mapping, QUIC_MTU_KEYS)? {
         let mtu = u16::try_from(mtu).map_err(|_| "QUIC MTU is invalid")?;
         if !(1200..=65527).contains(&mtu) {
             return Err("QUIC MTU is invalid");
         }
-        match &mut node.outbound {
-            OutboundConfig::Hysteria2(config) => config.quic.mtu = Some(mtu),
-            OutboundConfig::Tuic(config) => config.quic.mtu = Some(mtu),
-            OutboundConfig::Juicity(config) => config.quic.mtu = Some(mtu),
-            _ => {}
+        if let Some(quic) = node.quic_mut() {
+            quic.mtu = Some(mtu);
         }
     }
     Ok(())
