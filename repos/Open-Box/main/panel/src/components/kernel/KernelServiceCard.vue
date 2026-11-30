@@ -2,7 +2,8 @@
   <!-- 顶部总卡片:标识 / 平台 / 版本 / 状态 / 启停 / 更新 都在这一张里 -->
   <div class="kernel-top card bg-base-100 border-base-300/60 border">
     <div class="card-body gap-3 p-4 text-sm">
-      <!-- 标题行:Open-Box 标识 + 版本号;右边是需要注意的提示和「恢复出厂设置」 -->
+      <!-- 标题行:Open-Box 标识 + 版本号;右边是「系统提示」铃铛。「恢复出厂设置」按上游 v0.1.500
+           挪到最上面页签栏的最右边(见下面的 Teleport) -->
       <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
         <a
           href="https://github.com/timeflysoon/Open-Box"
@@ -27,9 +28,11 @@
         <div class="ml-auto flex items-center gap-2">
           <!-- 「系统提示」铃铛(上游 v0.1.499):没有告警时禁用并淡显,有告警时按最高等级着色 + 数字徽标;
                点开是高对比度汇总弹窗。位置与上游一致:后端设置顶部工具栏靠右。 -->
+          <!-- 悬浮提示挂在外层 div 上:禁用的 button 收不到鼠标事件,没有告警时提示就出不来 -->
           <div
             class="inline-flex"
             :class="alerts.length === 0 ? 'cursor-not-allowed' : ''"
+            v-tip="alertsAriaLabel"
           >
             <button
               type="button"
@@ -44,10 +47,18 @@
               :disabled="alerts.length === 0"
               :aria-label="alertsAriaLabel"
               aria-haspopup="dialog"
+              :aria-expanded="alertsOpen"
               @click="alertsOpen = true"
             >
+              <BellAlertIcon
+                v-if="alerts.length > 0"
+                class="h-[18px] w-[18px]"
+                stroke-width="1.75"
+                aria-hidden="true"
+              />
               <BellIcon
-                class="h-5 w-5"
+                v-else
+                class="h-[18px] w-[18px]"
                 stroke-width="1.75"
                 aria-hidden="true"
               />
@@ -58,9 +69,16 @@
               >{{ alerts.length > 99 ? '99+' : alerts.length }}</span>
             </button>
           </div>
-          <FactoryResetButton />
         </div>
       </div>
+
+      <!-- 恢复出厂设置(上游 v0.1.500):红色警示图标放到最上面页签栏的最右边 -->
+      <Teleport
+        defer
+        to="#settings-header-actions"
+      >
+        <FactoryResetButton />
+      </Teleport>
 
       <SystemAlertsDialog
         v-model="alertsOpen"
@@ -270,9 +288,13 @@
           {{ $t('kernelActionStop') }}
         </button>
         <KernelRestartButton />
-        <!-- 上游 v0.1.494:把「检查更新」并到「重启」后面,用分隔线隔开,布局更紧凑 -->
+        <!-- 上游 v0.1.494:把「检查更新」并到「重启」后面,用分隔线隔开,布局更紧凑。
+             上游(v0.1.500 实测)这根线是一个文字「|」(text-base-content/35,aria-hidden),不是 1px 色块 -->
         <template v-if="profile && patchProfile">
-          <div class="bg-base-content/20 h-5 w-px" />
+          <span
+            class="text-base-content/35 shrink-0 select-none"
+            aria-hidden="true"
+          >|</span>
           <button
             type="button"
             class="btn btn-sm"
@@ -336,6 +358,8 @@ import { DARK_THEME, theme } from '@/store/settings'
 import logoUrl from '@/assets/logo.png'
 import {
   ArrowTopRightOnSquareIcon,
+  BellAlertIcon,
+  BellIcon,
   CircleStackIcon,
   CpuChipIcon,
   ExclamationTriangleIcon,
@@ -347,6 +371,22 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
+
+// 本卡片自带冲突横幅:在屏幕上时不再弹右上角的冲突提示
+useConflictBannerPresence()
+
+// Geo 数据、安装通道都来自更新状态(同卡的更新区也会拉;这里没有就自己拉一次)
+onMounted(() => {
+  if (!updateInfo.value) void refreshUpdateInfo()
+})
+
+// status 仍作为 prop 保留给页面传入(刷新时序由页面掌握),卡片本身只读共享状态
+const props = defineProps<{
+  status: OpenboxServiceStatus | null
+  kernelVersion: OpenboxKernelVersion | null
+  profile?: OpenboxProfile | null
+  patchProfile?: (patch: Record<string, unknown>) => Promise<OpenboxProfile>
+}>()
 
 // 「系统提示」铃铛:数据全部来自已有接口(服务状态 / 故障转移状态 / 订阅列表 / 更新状态),
 // 不新增后端接口(与上游同一口径)。点「刷新」时把这几个源重新拉一遍。
@@ -433,22 +473,6 @@ const alertsAriaLabel = computed(() =>
     ? t('systemAlertsCount', { count: alerts.value.length })
     : t('systemAlertsEmpty'),
 )
-
-// 本卡片自带冲突横幅:在屏幕上时不再弹右上角的冲突提示
-useConflictBannerPresence()
-
-// Geo 数据、安装通道都来自更新状态(同卡的更新区也会拉;这里没有就自己拉一次)
-onMounted(() => {
-  if (!updateInfo.value) void refreshUpdateInfo()
-})
-
-// status 仍作为 prop 保留给页面传入(刷新时序由页面掌握),卡片本身只读共享状态
-const props = defineProps<{
-  status: OpenboxServiceStatus | null
-  kernelVersion: OpenboxKernelVersion | null
-  profile?: OpenboxProfile | null
-  patchProfile?: (patch: Record<string, unknown>) => Promise<OpenboxProfile>
-}>()
 
 const emit = defineEmits<{
   refresh: []

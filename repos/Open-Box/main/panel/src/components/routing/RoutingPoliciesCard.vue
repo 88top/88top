@@ -1,7 +1,7 @@
 <template>
   <!-- 和节点管理同一种排版:没有外层大卡片和标题,每个站点集一张独立卡片。
        「添加站点集」按钮在顶部页签栏右上角(RoutingPage 里 Teleport 过去)。 -->
-  <div class="flex flex-col gap-2">
+  <div class="app-card-gap flex flex-col">
     <p
       v-if="!rows.length"
       class="text-base-content/50 px-1 text-xs"
@@ -22,19 +22,20 @@
         class="text-base-content/20 h-4 w-4 shrink-0 cursor-not-allowed"
         v-tip="$t('routingPinnedNoDrag')"
       />
-      <CountryFlag
-        v-if="customPolicy.icon"
-        :code="customPolicy.icon"
-        :size="18"
-        :scale="customPolicy.iconScale"
-      />
-      <!-- 没设图标时留一个同样大小的空位,标题才对得齐 -->
-      <span
-        v-else
-        class="h-[18px] w-[18px] shrink-0"
-      />
       <div class="min-w-0 flex-1">
+        <!-- 与上游一致:图标和标题同在第一行,说明文字在下一行,从图标左边缘开始 -->
         <div class="flex items-center gap-2">
+          <CountryFlag
+            v-if="customPolicy.icon"
+            :code="customPolicy.icon"
+            :size="18"
+            :scale="customPolicy.iconScale"
+          />
+          <!-- 没设图标时留一个同样大小的空位,标题才对得齐 -->
+          <span
+            v-else
+            class="h-[18px] w-[18px] shrink-0"
+          />
           <span class="truncate text-base font-medium">{{ customPolicy.name }}</span>
           <span class="badge badge-ghost badge-sm shrink-0">{{ $t('routingCustomBadge') }}</span>
           <StatusBadge
@@ -44,7 +45,7 @@
             :off-text="$t('groupDisabledBadge')"
           />
         </div>
-        <div class="text-base-content/60 mt-0.5 truncate text-xs">
+        <div class="text-base-content/60 mt-0.5 truncate text-left text-xs">
           {{ customSummary }}
         </div>
       </div>
@@ -94,7 +95,7 @@
       handle=".drag-handle"
       ghost-class="opacity-40"
       item-key="id"
-      class="flex flex-col gap-2"
+      class="app-card-gap flex flex-col"
       @end="persist(rows)"
     >
       <template #item="{ element: policy }">
@@ -103,18 +104,18 @@
           :class="policy.enabled === false && 'opacity-50'"
         >
           <Bars3Icon class="drag-handle text-base-content/40 h-4 w-4 shrink-0 cursor-move" />
-          <CountryFlag
-            v-if="policy.icon"
-            :code="policy.icon"
-            :size="18"
-            :scale="policy.iconScale"
-          />
-          <span
-            v-else
-            class="h-[18px] w-[18px] shrink-0"
-          />
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2">
+              <CountryFlag
+                v-if="policy.icon"
+                :code="policy.icon"
+                :size="18"
+                :scale="policy.iconScale"
+              />
+              <span
+                v-else
+                class="h-[18px] w-[18px] shrink-0"
+              />
               <span class="truncate text-base font-medium">{{ policy.name }}</span>
               <StatusBadge
                 v-if="policy.enabled === false"
@@ -123,7 +124,7 @@
                 :off-text="$t('groupDisabledBadge')"
               />
             </div>
-            <div class="text-base-content/60 mt-0.5 truncate text-xs">
+            <div class="text-base-content/60 mt-0.5 truncate text-left text-xs">
               {{ conditionSummary(policy) }}
             </div>
           </div>
@@ -170,17 +171,17 @@
         class="text-base-content/20 h-4 w-4 shrink-0 cursor-not-allowed"
         v-tip="$t('routingPinnedNoDrag')"
       />
-      <CountryFlag
-        :code="fallbackIcon"
-        :size="18"
-        :scale="fallbackIconScale"
-      />
       <div class="min-w-0 flex-1">
         <div class="flex items-center gap-2">
+          <CountryFlag
+            :code="fallbackIcon"
+            :size="18"
+            :scale="fallbackIconScale"
+          />
           <span class="truncate text-base font-medium">{{ fallbackName }}</span>
           <span class="badge badge-ghost badge-sm shrink-0">{{ $t('routingFallbackBadge') }}</span>
         </div>
-        <div class="text-base-content/60 mt-0.5 truncate text-xs">
+        <div class="text-base-content/60 mt-0.5 truncate text-left text-xs">
           {{ $t('routingFallbackHint') }}
         </div>
       </div>
@@ -222,7 +223,7 @@
     >
       <div
         v-if="fallbackDraft"
-        class="flex flex-col gap-4"
+        class="app-card-gap flex flex-col"
       >
         <div class="flex items-end gap-2">
           <div class="flex flex-col gap-1">
@@ -282,7 +283,7 @@
       v-model="showDelete"
       :title="$t('routingPolicyDeleteTitle')"
     >
-      <div class="flex flex-col gap-4 p-2">
+      <div class="app-card-gap flex flex-col p-2">
         <p class="text-sm">
           {{ $t('routingPolicyDeleteConfirm', { name: pendingDelete?.name || '' }) }}
         </p>
@@ -322,7 +323,7 @@
       <template #toolbar>
         <div
           v-if="draft"
-          class="flex flex-col gap-4"
+          class="app-card-gap flex flex-col"
         >
           <div class="flex flex-wrap items-end gap-2">
             <div class="flex min-w-0 flex-col gap-1 max-sm:flex-1">
@@ -357,7 +358,7 @@
                拖完按类型归位,备注挂在「类型:值」上。站点集走哪条线路不在这儿定:在「代理」页点选。 -->
           <div class="flex items-center justify-between gap-2">
             <label class="text-xs font-medium">{{ $t('routingPolicyRulesLabel') }}</label>
-            <div class="flex items-center gap-1">
+            <div class="app-inline-gap flex items-center">
               <button
                 v-if="editingCustom"
                 type="button"
@@ -452,7 +453,7 @@
       <div
         v-if="draft"
         v-tab-content="editingCustom ? activeTab : undefined"
-        class="flex flex-col gap-4"
+        class="app-card-gap flex flex-col"
       >
         <p
           v-if="!visibleRules.length"
@@ -507,6 +508,16 @@
                 v-else-if="rule.type === 'ruleUrl'"
                 v-model="rule.value"
                 :placeholder="$t(placeholderKey(rule.type))"
+              />
+              <!-- 域名后缀 / 域名 / 域名关键词 / IP 段 / 端口这五类用标签输入(对齐上游 v0.1.500):
+                   一个值一个 chip、字号 text-sm,和上游外观一致 -->
+              <TagInput
+                v-else-if="TAG_INPUT_TYPES.includes(rule.type)"
+                :key="rule.key"
+                :model-value="splitTagsOf(rule.value)"
+                :placeholder="$t(placeholderKey(rule.type))"
+                :separator="SPLIT_PATTERN"
+                @update:model-value="(tags: string[]) => (rule.value = tags.join(','))"
               />
               <input
                 v-else
@@ -634,6 +645,7 @@ import CountryFlag from '@/components/common/CountryFlag.vue'
 import CountrySelect from '@/components/common/CountrySelect.vue'
 import IconScaleInput from '@/components/common/IconScaleInput.vue'
 import OutboundPicker, { type OutboundPickerOptions } from '@/components/common/OutboundPicker.vue'
+import TagInput from '@/components/common/TagInput.vue'
 import DialogWrapper from '@/components/common/DialogWrapper.vue'
 import GeoRuleValue from '@/components/routing/GeoRuleValue.vue'
 import RuleUrlValue from '@/components/routing/RuleUrlValue.vue'
@@ -717,7 +729,14 @@ const toggleEnabled = async (policy: OpenboxRoutingPolicy) => {
 
 const { t } = useI18n()
 
-type ConditionKey = 'rulesets' | 'ruleUrls' | 'domain' | 'domainSuffix' | 'domainKeyword' | 'ipCidr'
+type ConditionKey =
+  | 'rulesets'
+  | 'ruleUrls'
+  | 'domainSuffix'
+  | 'domain'
+  | 'domainKeyword'
+  | 'ipCidr'
+  | 'ports'
 const CONDITION_FIELDS: { key: ConditionKey; labelKey: string; placeholderKey: string }[] = [
   {
     key: 'rulesets',
@@ -748,6 +767,12 @@ const CONDITION_FIELDS: { key: ConditionKey; labelKey: string; placeholderKey: s
     key: 'ipCidr',
     labelKey: 'routingPolicyIpCidr',
     placeholderKey: 'routingPolicyIpCidrPlaceholder',
+  },
+  // 目标端口(对齐上游 v0.1.500):排在 ipCidr 之后,与上游弹窗顺序一致
+  {
+    key: 'ports',
+    labelKey: 'routingPolicyPort',
+    placeholderKey: 'routingPolicyRulePortPlaceholder',
   },
 ]
 
@@ -785,6 +810,13 @@ const RULE_TYPES: { type: RuleType; labelKey: string; placeholderKey: string }[]
     labelKey: 'routingPolicyIpCidr',
     placeholderKey: 'routingPolicyRuleIpCidrPlaceholder',
   },
+  // 目标端口:站点集与前置自定义分流都有(对齐上游 v0.1.500)。放行 WireGuard 的 51820 这类
+  // 「按端口分流」的场景;位置紧接 IP 段之后,与上游弹窗的下拉顺序一致。
+  {
+    type: 'port',
+    labelKey: 'routingPolicyPort',
+    placeholderKey: 'routingPolicyRulePortPlaceholder',
+  },
   {
     type: 'geosite',
     labelKey: 'routingPolicyGeosite',
@@ -807,13 +839,6 @@ const RULE_TYPES: { type: RuleType; labelKey: string; placeholderKey: string }[]
     labelKey: 'routingPolicyRulesets',
     placeholderKey: 'routingPolicyRulesetsPlaceholder',
   },
-  // 目标端口:只有前置自定义分流有(放行 WireGuard 的 51820 之类)。站点集是按站点分的,
-  // 端口条件放进去没有意义
-  {
-    type: 'port',
-    labelKey: 'routingPolicyPort',
-    placeholderKey: 'routingPolicyRulePortPlaceholder',
-  },
 ]
 // 和服务端 parsePortSpec 同一套写法:51820 / 1000-2000,逗号或空格分隔
 const PORT_SPEC_PATTERN = /^\d{1,5}(-\d{1,5})?([,\s]+\d{1,5}(-\d{1,5})?)*[,\s]*$/
@@ -826,7 +851,7 @@ const placeholderKey = (type: RuleType) =>
 const ruleTypeOptions = (current: RuleType) =>
   RULE_TYPES.filter(
     (r) =>
-      (r.type !== 'ruleset' || current === 'ruleset') && (r.type !== 'port' || editingCustom.value),
+      (r.type !== 'ruleset' || current === 'ruleset'),
   )
 
 interface RuleRow {
@@ -1134,6 +1159,11 @@ const noteKey = (row: RuleRow) => {
 // 在域名 / IP 这几类的值框里粘贴了一串(空格、逗号、顿号隔开),自动拆成一行一个;
 // 新行沿用这一行的类型和出口,备注留在第一行
 const SPLIT_PATTERN = /[\s,，;；、]+/
+
+// 这五类用标签输入(chip),与上游 v0.1.500 一致(geosite/geoip 有搜索下拉、ruleUrl 要自动解析,不走这里)
+const TAG_INPUT_TYPES: RuleType[] = ['domainSuffix', 'domain', 'domainKeyword', 'ipCidr', 'port']
+const splitTagsOf = (value: string) =>
+  value.split(SPLIT_PATTERN).map((x) => x.trim()).filter(Boolean)
 const SPLITTABLE = new Set<RuleType>(['domainSuffix', 'domain', 'domainKeyword', 'ipCidr'])
 const splitRule = (index: number) => {
   const row = rules.value[index]
@@ -1165,6 +1195,7 @@ const RULE_RANK: Partial<Record<RuleType, number>> = {
   domain: 3,
   domainKeyword: 4,
   ipCidr: 5,
+  port: 6,
 }
 const sortRules = () => {
   if (editingCustom.value) return
@@ -1186,6 +1217,8 @@ const openEditor = (policy: OpenboxRoutingPolicy | null) => {
     for (const type of ['domainSuffix', 'domain', 'domainKeyword', 'ipCidr'] as const) {
       for (const value of policy[type] || []) addRule(type, value, notes[`${type}:${value}`] || '')
     }
+    // 站点集端口(对齐上游:编辑时读 e.ports)
+    for (const value of policy.ports || []) addRule('port', value, notes[`port:${value}`] || '')
   }
   if (!rules.value.length) addRule()
   showEditor.value = true
@@ -1313,23 +1346,31 @@ const saveDraft = async () => {
     domainSuffix: [],
     domainKeyword: [],
     ipCidr: [],
+    ports: [],
   }
   // 备注挂在「类型:值」上;端口那档只有前置自定义分流有,不进这里
   const notes: Record<string, string> = {}
   for (const row of rules.value) {
     const value = row.value.trim()
     if (!value) continue
-    if (row.note.trim() && row.type !== 'port') notes[noteKey(row)] = row.note.trim()
+    if (row.note.trim()) notes[noteKey(row)] = row.note.trim()
     if (row.type === 'geosite' || row.type === 'geoip')
       collected.rulesets.push(`${row.type}-${value}`)
     else if (row.type === 'ruleset') collected.rulesets.push(value)
     else if (row.type === 'ruleUrl') collected.ruleUrls.push(value)
     // 端口这一档只有前置自定义分流有(见 ruleTypeOptions),站点集的行里不会出现
-    else if (row.type !== 'port') collected[row.type].push(value)
+    else if (row.type === 'port') collected.ports.push(value)
+    else collected[row.type].push(value)
   }
   // 规则集 tag 会被拼进 .srs 路径,和服务端同一道校验(路径穿越防线,不是排版讲究)
   if (collected.rulesets.some((tag) => !RULESET_TAG_PATTERN.test(tag))) {
     showNotification({ content: 'routingRulesetInvalidChars', type: 'alert-error' })
+    return
+  }
+
+  // 站点集端口也要校验(与前置自定义分流同一套):写错的端口原样进配置会让内核启动失败
+  if (collected.ports.some((v) => !PORT_SPEC_PATTERN.test(v))) {
+    showNotification({ content: 'routingCustomPortInvalid', type: 'alert-error' })
     return
   }
 

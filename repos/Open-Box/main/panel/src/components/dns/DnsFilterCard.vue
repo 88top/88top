@@ -19,7 +19,7 @@
               >{{ $t(status.settings.enabled ? 'dfEnabled' : 'dfDisabled') }}</span
             >
           </div>
-          <div class="flex shrink-0 items-center gap-1">
+          <div class="flex shrink-0 items-center app-inline-gap">
             <button
               v-tip="$t('dfUpdate')"
               type="button"
@@ -57,7 +57,7 @@
         <div
           v-for="list in status.settings.lists"
           :key="list.id"
-          class="flex items-center gap-2 py-2"
+          class="flex items-center gap-2 py-2 first:pt-0 last:pb-0"
           :class="!list.enabled && 'opacity-50'"
         >
           <input
@@ -140,7 +140,7 @@
         </div>
       </div>
       <div class="bg-base-content/10 h-px" />
-      <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <div class="flex flex-wrap items-center app-inline-gap gap-y-2">
         <span class="font-medium">{{ $t('dfAuto') }}</span>
         <input
           type="checkbox"
@@ -179,7 +179,7 @@
         </template>
         <span class="text-base-content/50 text-xs">{{ $t('dfAutoHint') }}</span>
       </div>
-      <div class="border-base-300/50 border-t pt-3">
+      <div class="border-base-300/50 border-t pt-[var(--app-card-space)]">
         <button
           type="button"
           class="inline-flex cursor-pointer items-center gap-1.5 font-medium"
@@ -197,8 +197,9 @@
         <div
           v-show="allowExpanded"
           id="dns-filter-allow-domains"
+          class="flex flex-col gap-2 pt-[var(--app-card-space)]"
         >
-          <p class="text-base-content/60 my-2 text-xs">{{ $t('dfAllowHint') }}</p>
+          <p class="text-base-content/60 text-xs">{{ $t('dfAllowHint') }}</p>
           <textarea
             v-model="allowText"
             class="textarea w-full font-mono text-xs"
@@ -208,7 +209,7 @@
           />
           <button
             type="button"
-            class="btn btn-sm mt-2"
+            class="btn btn-sm w-fit"
             :disabled="busy || saving"
             @click="saveAllow"
           >

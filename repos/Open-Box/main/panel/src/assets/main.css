@@ -103,7 +103,7 @@ html.apple-mobile-ui {
   background-color: color-mix(in oklab, var(--color-base-content) 14%, var(--color-base-100));
   background-image: none;
   border: none;
-  box-shadow: none;
+  box-shadow: inset 0 0 0 1px var(--app-card-border);
   color: var(--color-primary);
   flex-shrink: 0;
   padding: 0;
@@ -117,7 +117,7 @@ html.apple-mobile-ui {
   width: var(--sw-thumb-w);
   height: var(--sw-thumb-h);
   aspect-ratio: auto;
-  border-radius: max(calc(var(--app-radius-field, 0.5rem) - 2px), 2px);
+  border-radius: max(calc(var(--app-radius-field, 0.5rem) - 2px), 0px);
   translate: var(--sw-thumb-x) 0;
   transition:
     translate 0.25s var(--ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
@@ -141,6 +141,11 @@ html.apple-mobile-ui {
 #app-content .toggle:checked:before,
 #app-content .toggle[aria-checked='true']:before {
   background-color: #fff;
+}
+
+/* 深色主题(forest)下开着的开关用上游的深绿,不用主题色 */
+[data-theme='forest'] #app-content .toggle:is(:checked, [aria-checked='true']) {
+  background-color: var(--app-green-control);
 }
 
 #app-content .toggle:not(:disabled):active {
@@ -290,12 +295,10 @@ body:has(.sortable-chosen) * {
    !important 是为了压过上面 custom-background 里把所有 .badge 刷成 base-200 的规则。 */
 .status-badge.status-on {
   background-color: color-mix(in srgb, var(--color-success) 18%, transparent) !important;
-  border-color: color-mix(in srgb, var(--color-success) 30%, transparent) !important;
   color: var(--color-success) !important;
 }
 .status-badge.status-off {
   background-color: color-mix(in srgb, var(--color-error) 15%, transparent) !important;
-  border-color: color-mix(in srgb, var(--color-error) 30%, transparent) !important;
   color: var(--color-error) !important;
 }
 
@@ -439,6 +442,15 @@ body:has(.sortable-chosen) * {
     @apply border-0;
   }
   @apply border-separate border-spacing-0;
+}
+
+/* 表格行与行之间的分割线(上游 v0.1.500 同一条全局规则):tbody 里除最后一行外,每个单元格带 1px 底边。
+   上面 @utility table 把 tr/th/td 的边框清零,这里再单独补回底边;颜色取 --app-table-divider。 */
+.table {
+  --app-table-divider: var(--app-divider-color, color-mix(in srgb, var(--color-base-content) 14%, transparent));
+}
+.table > tbody > tr:not(:last-child, .connection-table-spacer) > :is(th, td) {
+  border-bottom: 1px solid var(--app-table-divider);
 }
 
 @utility modal {
@@ -909,6 +921,27 @@ div::-webkit-scrollbar-thumb:hover {
   column-gap: var(--app-space, 0.5rem) !important;
 }
 
+/* 停用的订阅 / 节点组卡片:底色按不透明度变淡、标题变灰、图标去色(上游 v0.1.500) */
+#app-content .card-inactive {
+  background-color: var(--color-base-100);
+}
+@supports (color: color-mix(in lab, red, red)) {
+  #app-content .card-inactive {
+    background-color: color-mix(in oklab, var(--color-base-100) var(--app-inactive-card-opacity, 55%), transparent);
+  }
+}
+#app-content .card-inactive .item-title {
+  color: var(--color-base-content);
+}
+@supports (color: color-mix(in lab, red, red)) {
+  #app-content .card-inactive .item-title {
+    color: color-mix(in srgb, var(--color-base-content) 68%, var(--color-base-100));
+  }
+}
+#app-content .card-inactive .item-icon {
+  filter: grayscale();
+}
+
 .app-inline-offset {
   margin-left: var(--app-space, 0.5rem) !important;
 }
@@ -1142,6 +1175,7 @@ dialog .overflow-y-scroll,
 }
 #app-content .seg-copy > *,
 #app-content .seg-copy-menu > li > * {
+  white-space: nowrap;
   box-shadow: none !important;
   color: var(--seg-fg) !important;
   background: transparent !important;
@@ -1382,4 +1416,160 @@ body[data-theme='forest'] #app-content .mobile-bottom-nav {
   #app-content select.select:disabled:not([multiple]) {
     --app-select-chevron-color: color-mix(in oklab, currentColor 40%, transparent);
   }
+}
+
+/* ===== 系统提示铃铛(上游 v0.1.499/500)=====
+   铃铛按钮、右上角数字徽标用到的 --app-alert-* 色变量和 system-alert-trigger / count 类。
+   main 之前只有对话框里的 icon / badge 类,这些缺失导致铃铛按钮没有底色、徽标没有背景。
+   数值取自上游 v0.1.500 的 dist CSS:浅色主题一套,深色主题(dark / forest 等)另一套。 */
+:root,
+[data-theme] {
+  --app-alert-warning-fg: #a14907;
+  --app-alert-warning-bg: #d9770624;
+  --app-alert-warning-bg-hover: #d9770638;
+  --app-alert-warning-border: #b453094d;
+  --app-alert-warning-badge-bg: #b45309;
+  --app-alert-warning-badge-fg: #fff;
+  --app-alert-error-fg: #b91c1c;
+  --app-alert-error-bg: #dc26261f;
+  --app-alert-error-bg-hover: #dc262633;
+  --app-alert-error-border: #b91c1c47;
+  --app-alert-error-badge-bg: #dc2626;
+  --app-alert-error-badge-fg: #fff;
+}
+:is(
+    [data-theme='dark'],
+    [data-theme='dark-legacy'],
+    [data-theme='synthwave'],
+    [data-theme='halloween'],
+    [data-theme='forest'],
+    [data-theme='aqua'],
+    [data-theme='black'],
+    [data-theme='luxury'],
+    [data-theme='dracula'],
+    [data-theme='business'],
+    [data-theme='night'],
+    [data-theme='coffee'],
+    [data-theme='dim'],
+    [data-theme='sunset'],
+    [data-theme='abyss'],
+    [data-theme='silk']
+  ) {
+  --app-alert-warning-fg: #fbbf24;
+  --app-alert-warning-bg: #fbbf2429;
+  --app-alert-warning-bg-hover: #fbbf243d;
+  --app-alert-warning-border: #fbbf2457;
+  --app-alert-warning-badge-bg: #f59e0b;
+  --app-alert-warning-badge-fg: #1c1917;
+  --app-alert-error-fg: #fca5a5;
+  --app-alert-error-bg: #f8717129;
+  --app-alert-error-bg-hover: #f871713d;
+  --app-alert-error-border: #f871715c;
+  --app-alert-error-badge-bg: #dc2626;
+  --app-alert-error-badge-fg: #fff;
+}
+.system-alert-trigger-error {
+  --system-alert-fg: var(--app-alert-error-fg);
+  --system-alert-bg: var(--app-alert-error-bg);
+  --system-alert-bg-hover: var(--app-alert-error-bg-hover);
+  --system-alert-border: var(--app-alert-error-border);
+}
+.system-alert-trigger-warning {
+  --system-alert-fg: var(--app-alert-warning-fg);
+  --system-alert-bg: var(--app-alert-warning-bg);
+  --system-alert-bg-hover: var(--app-alert-warning-bg-hover);
+  --system-alert-border: var(--app-alert-warning-border);
+}
+.system-alert-trigger:not(:disabled, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  background-color: var(--system-alert-bg);
+  border-color: var(--system-alert-border);
+}
+.system-alert-trigger:is(:focus-visible, :active):not(:disabled, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  background-color: var(--system-alert-bg-hover);
+  border-color: var(--system-alert-border);
+}
+.system-alert-trigger:hover:not(:disabled, :active, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  border-color: var(--system-alert-border);
+  background-color: var(--system-alert-bg-hover) !important;
+}
+.system-alert-count-error {
+  background-color: var(--app-alert-error-badge-bg);
+  color: var(--app-alert-error-badge-fg);
+}
+.system-alert-count-warning {
+  background-color: var(--app-alert-warning-badge-bg);
+  color: var(--app-alert-warning-badge-fg);
+}
+/* 系统提示对话框里的等级图标和等级徽标(上游 v0.1.500):颜色取 --app-alert-* 变量。
+   徽标要 !important:面板开了背景图时 custom-background 会把所有 .badge 刷成半透明 base-200,
+   不加权重浅红 / 浅橙底就被盖掉变成无底色 */
+.system-alert-icon-warning {
+  color: var(--app-alert-warning-fg);
+}
+.system-alert-icon-error {
+  color: var(--app-alert-error-fg);
+}
+#app-content .badge.system-alert-badge-warning,
+.badge.system-alert-badge-warning {
+  color: var(--app-alert-warning-fg) !important;
+  background-color: var(--app-alert-warning-bg) !important;
+  border: 1px solid var(--app-alert-warning-border) !important;
+}
+#app-content .badge.system-alert-badge-error,
+.badge.system-alert-badge-error {
+  color: var(--app-alert-error-fg) !important;
+  background-color: var(--app-alert-error-bg) !important;
+  border: 1px solid var(--app-alert-error-border) !important;
+}
+
+/* ---- 主题色与分隔线(对齐上游 v0.1.500) ---- */
+:root,
+[data-theme] {
+  --color-warning: var(--app-latency-medium);
+}
+[data-theme='emerald'] {
+  --app-light-green-control: oklch(76.662% 0.135 153.45);
+}
+:is([data-theme='emerald'], [data-theme='forest']) {
+  --color-primary: var(--color-success);
+  --color-primary-content: var(--color-success-content);
+  --app-toolbar-border: color-mix(in srgb, var(--color-base-content) 14%, transparent);
+}
+[data-theme='emerald'] {
+  --app-divider-color: var(--app-toolbar-border);
+}
+[data-theme='emerald'] .tabs {
+  --color-primary: var(--app-light-green-control);
+  --color-primary-content: oklch(33.387% 0.04 162.24);
+}
+[data-theme='emerald'] :is(.seg-card, .proxy-node-card-active, .btn-primary:not(.btn-outline, .btn-soft, .btn-ghost, .btn-link)) {
+  --color-primary: var(--app-light-green-control);
+}
+[data-theme='forest'] :is(.tabs, .btn-primary:not(.btn-outline, .btn-soft, .btn-ghost, .btn-link)) {
+  --color-primary: var(--app-green-control);
+}
+:is([data-theme='emerald'], [data-theme='forest'])
+  #app-content
+  :is(.setting-item, hr, :is(.border-t, .border-b)[class*='border-base-'], :is(.divide-y, .divide-x)[class*='divide-base-'] > :not(:last-child)) {
+  border-color: var(--app-divider-color);
+}
+:is([data-theme='emerald'], [data-theme='forest']) #app-content .before\:border-t[class*='before:border-base-']::before,
+:is([data-theme='emerald'], [data-theme='forest']) #app-content .after\:border-b[class*='after:border-base-']::after {
+  border-color: var(--app-divider-color);
+}
+
+/* 告警铃铛带底色和边框:要压过通用的 ghost 圆按钮透明样式 */
+#app-content .btn.btn-ghost.btn-circle.system-alert-trigger:not(:disabled, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  background-color: var(--system-alert-bg);
+  border-color: var(--system-alert-border);
+}
+#app-content .btn.btn-ghost.btn-circle.system-alert-trigger:is(:focus-visible, :active):not(:disabled, [aria-disabled='true']),
+body[data-theme] #app-content .btn.btn-ghost.btn-circle.system-alert-trigger:hover:not(:disabled, :active, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  background-color: var(--system-alert-bg-hover) !important;
+  border-color: var(--system-alert-border);
 }

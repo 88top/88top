@@ -74,6 +74,7 @@
             :key="sub.id"
             :subscription="sub"
             :refreshing="refreshingSubId === sub.id"
+            editable
             @refresh="handleSubscriptionRefresh(sub.id)"
             @edit="requestEdit(sub)"
           />
@@ -229,7 +230,10 @@ const documentVisible = useDocumentVisibility()
 // 一次服务端历史的版本号(一个很小的 JSON),变了才重新拉节点数据(顺带拉整份历史)。
 useIntervalFn(async () => {
   if (documentVisible.value !== 'visible') return
-  if (await pollLatencyHistoryVersion()) void fetchProxies()
+  if (await pollLatencyHistoryVersion()) {
+    void fetchProxies()
+    void loadNodeScores(true)
+  }
 }, 15_000)
 const autoRefreshTimer = ref<number>()
 const scrollStatus = useSessionStorage('cache/proxies-scroll-status', {

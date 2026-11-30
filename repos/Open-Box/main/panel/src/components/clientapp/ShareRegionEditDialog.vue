@@ -5,11 +5,11 @@
     :title="$t(group ? 'shareRegionsEditTitle' : 'shareRegionsAddTitle')"
     box-class="h-[90dvh] w-full max-w-4xl"
   >
-    <!-- 页签和规则页的提示行都放工具栏槽,和上游 v0.1.397 一样:同一个 gap-4 容器,与下面内容区只隔一个卡片间距 -->
+    <!-- 页签和规则页的提示行都放工具栏槽,和上游 v0.1.500 一样:同一个 app-card-gap 容器,与下面内容区只隔一个卡片间距 -->
     <template #toolbar>
       <div
         v-if="form"
-        class="flex flex-col gap-4 text-sm"
+        class="app-card-gap flex flex-col text-sm"
       >
         <div
           role="tablist"
@@ -32,7 +32,7 @@
             <p class="text-base-content/60 text-xs">
               {{ $t(form.rules.length || lanSubnets.length ? 'shareRegionsRulesHint' : 'shareRegionsNoRules') }}
             </p>
-            <div class="flex shrink-0 items-center gap-1">
+            <div class="flex shrink-0 items-center app-inline-gap">
               <button
                 type="button"
                 class="btn btn-ghost btn-xs"
@@ -58,12 +58,12 @@
 
     <div
       v-if="form"
-      class="flex flex-col gap-4 text-sm"
+      class="app-card-gap flex flex-col text-sm"
     >
       <!-- 名称与地区 -->
       <div
         v-show="tab === 'name'"
-        class="flex flex-col gap-4"
+        class="app-card-gap flex flex-col"
       >
         <div class="flex flex-col gap-1">
           <label class="text-xs font-medium">{{ $t('shareRegionsNameLabel') }}</label>
@@ -169,7 +169,7 @@
       <!-- 规则 -->
       <div
         v-show="tab === 'rules'"
-        class="flex flex-col gap-4"
+        class="app-card-gap flex flex-col"
       >
         <div class="flex flex-col gap-2">
           <!-- 路由器自动加的「家里局域网 → 经路由器」,只读(规则里已经有同一网段就不重复显示) -->
@@ -245,13 +245,16 @@
                     v-model="element.value"
                     :placeholder="$t('routingPolicyRuleUrlPlaceholder')"
                   />
-                  <input
+                  <!-- 域名 / 关键词 / IP 段:标签输入(回车、逗号、空格拆成标签),值仍以逗号拼在 element.value 里 -->
+                  <TagInput
                     v-else
-                    v-model="element.value"
-                    type="text"
-                    class="input input-sm min-w-0 flex-1 font-mono text-xs"
+                    :key="element.type"
+                    :ref="(el: unknown) => setTagInput(element.key, el)"
+                    :model-value="splitTags(element.value, ADDRESS_SEPARATOR)"
+                    :label="$t(placeholderOf(element.type))"
                     :placeholder="$t(placeholderOf(element.type))"
-                    @change="splitRuleRow(index)"
+                    :separator="ADDRESS_SEPARATOR"
+                    @update:model-value="(tags: string[]) => (element.value = tags.join(','))"
                   />
                 </div>
                 <select
@@ -351,11 +354,13 @@ import ShareRegionDnsList from '@/components/clientapp/ShareRegionDnsList.vue'
 import CountryFlag from '@/components/common/CountryFlag.vue'
 import CountrySelect from '@/components/common/CountrySelect.vue'
 import DialogWrapper from '@/components/common/DialogWrapper.vue'
+import TagInput from '@/components/common/TagInput.vue'
 import GeoRuleValue from '@/components/routing/GeoRuleValue.vue'
 import RuleUrlValue from '@/components/routing/RuleUrlValue.vue'
 import { countryName, findCountry } from '@/constant/countries'
 import { WAN_UPSTREAM, regionDnsDefaults } from '@/constant/shareRegionDns'
 import { showNotification } from '@/helper/notification'
+import { ADDRESS_SEPARATOR, splitTags } from '@/helper/tagInput'
 import {
   Bars3Icon,
   LockClosedIcon,
@@ -535,7 +540,14 @@ const excludeOf = (index: number) => {
     .map((r) => r.value)
 }
 
-// 在域名 / IP 这几类的值框里粘贴了一串(空格、逗号、顿号隔开),自动拆成一行一个;新行沿用这一行的类型和走向
+// 规则行的标签输入:还没回车提交的那半行文字放在各自的 pending 里,保存前统一 commit() 收进标签
+const tagInputs = new Map<number, { commit: () => string[] }>()
+const setTagInput = (key: number, el: unknown) => {
+  if (el) tagInputs.set(key, el as { commit: () => string[] })
+  else tagInputs.delete(key)
+}
+
+// 一行里带了多个值(空格、逗号、顿号隔开)时,保存前自动拆成一行一个;新行沿用这一行的类型和走向
 const SPLIT_PATTERN = /[\s,，;；、]+/
 const splitRuleRow = (index: number) => {
   const rules = form.value?.rules
@@ -642,6 +654,7 @@ const submit = () => {
     showNotification({ content: 'shareRegionsDnsSystemNotInCn', type: 'alert-error' })
     return
   }
+  tagInputs.forEach((input) => input.commit())
   for (let i = 0; i < f.rules.length; i++) splitRuleRow(i)
   const rules = f.rules
     .map((r) => ({ type: r.type, value: r.value.trim(), action: r.action }))

@@ -185,6 +185,48 @@ M0 完成;M1–M5 代码和单元测试基本完成,标 [~] 的待真机或云�
 
 ## 全局记录(跨区事项:开工 tag、上游版本、陌生提交对账、工作流恢复、停止条件)
 
+- 2026-11-29 全局(**推送流程:多人协作下每次推送前都先拉**):
+  维护者明确要求「每次推送前都先 fetch + rebase 到最新 origin/main」,不要假设远端没动。
+  **标准流程(以后每批都照这个走)**:
+  ```
+  git fetch origin --prune
+  git status -sb
+  git rev-list --left-right --count origin/main...HEAD   # 看落后/领先几个
+  git pull --rebase origin main                          # 落后就先 rebase
+  # 本地验证:go build / go test / gofmt / go vet(或前端 vue-tsc + build)
+  git push origin main
+  ```
+  **为什么重要**:本轮已经因此撞了一次——`d3a767f1` 推的时候远端多了 `e2ad6d66`,
+  被 fast-forward 检查拒绝;而在此之前我还把那个提交误判成「陌生提交」停了一轮。
+  多人协作下维护者随时会推,先拉一次的成本远低于事后 rebase 或误判。
+
+- 2026-11-29 全局(**触发停止条件:main 出现陌生提交** `e2ad6d66`):
+  作者 **`Open-Box Bot <bot@timeflysoon.invalid>`**(不是维护者 `timeflysoon`,也不以 `ci:` 开头),
+  提交说明「panel(kernel): 后端设置顶部三处与上游 v0.1.500 对齐」。
+  **对账结果(内容已逐项看过)**:
+  - 改动 3 个文件:`panel/src/assets/main.css`(+86)、`kernel/KernelServiceCard.vue`(+20)、
+    `kernel/OpenboxUpdateCard.vue`(+92/-40)
+  - **没有回退本任务的修复**:`defineExpose` 仍在 `check` 定义之后(TDZ 修复保持);
+    铃铛与告警代码在;`BellIcon` / `BellAlertIcon` 都已 import
+  - 它做的三件事恰好是**补我之前漏掉的**:①铃铛按钮缺 `BellIcon` import 与
+    `system-alert-trigger` / `system-alert-count` 样式、`--app-alert-*` 色变量;
+    ②有告警用 `BellAlertIcon`、无告警用 `BellIcon`;③自动更新开关的关闭态布局
+  - 明确写着「不涉及『使用教程』按钮(教程键与教程视频不做)」,**没有触碰例外 A**
+  **处置**:一度按【停止条件】停下并记录了本小节。**维护者随后确认这个提交是他本人推的界面修复**
+  (原话:「我自己推送的,修改界面的,对齐上游」),按「维护者提交」处理,不算陌生提交。
+  已在本地 `git rebase origin/main` 接上,继续推送与收尾。
+  **保留这条记录的原因**:下一次再遇到 `Open-Box Bot` 的提交时,可以先看这里——
+  它的作者不是 `timeflysoon`,也不以 `ci:` 开头,按字面判据会被当成陌生提交,
+  但实际可能是维护者的自动化/手动产物;停一次、确认一次即可,不必重复误判。
+
+- 2026-11-29 全局(**维护者提交对账**:`20a8e8d8` / `20a8e8d8ad705d50086e333c34619482c7288893`):
+  作者 `timeflysoon <timeflysoon@qq.com>`,提交说明「Replace with upstream 97b0b9c3, keep panel frontend
+  and self-maintained dirs」。**对账结果:只改 `.upstream-synced` 一行**(`v0.1.493` → `v0.1.500`),
+  没有删改任何代码、没有动 `.github/workflows/`、没有删除 `panel/` 或 `backend/`。
+  已确认本任务的提交(`a99758d9` 等)仍是它的祖先,历史未被改写。
+  **处理**:属维护者提交,不算陌生提交,已在本地 `git rebase origin/main` 后继续推送,
+  无需恢复工作流、无需回退。
+
 - 2026-11-29 全局(**增量对齐上游 v0.1.495~v0.1.500 开工**):
   **起点对账**:本轮从快照 CHECKPOINT `a0b1a102`(v0.1.494)开工。`git merge-base --is-ancestor` 通过,
   `git log a0b1a102..origin/main` 的 12 个提交全部是本任务上一轮的整理类提交(README / HANDOFF / DESIGN /
@@ -579,6 +621,7 @@ M0 完成;M1–M5 代码和单元测试基本完成,标 [~] 的待真机或云�
 - 2026-11-26 backend: 真机验证 `dns-filter/apply`,转 `[x]`。在官方 mihomo 内核下走完整链路:PUT 打开开关(要带完整 lists)、apply 回 `{ok:true,stage:running,kernel:mihomo,applied.key:613638b436aace0c}`;anti-AD 名单真实下载 2.1MB、编出 block/allow 两份 `.srs`、`data/mihomo/filter-613638b436aace0c.json` 2.0MB,并通过 mihomo 的 `openbox-dns-policy.filter` 接入(mihomo 这条不走 rule-providers,按 provider 名找会误判成没生效);summary 变 `{enabled:true,connected:true,queries:4}`。**注意**:这批把设备的 DNS 过滤打开了(anti-AD 生效中),若不需要可从面板关掉。**同批还发现**:`dns-filter` 的 `PUT` 必须带完整 `lists` 数组,只传 `enabled` 会被「过滤名单格式无效」拒掉——这是校验口径,不是缺陷,已记进条目。
 - 2026-11-26 backend: 真机验证 `route-test` 的 `exit.noDomain`,转 `[x]`(含对照组)。IP 目标 `172.19.0.2:53` 回 `{rule:"RuleSet(geoip-private)",noDomain:true}`,域名目标 `www.baidu.com` 回 `{rule:"RuleSet(geosite-cn)",noDomain:null}`,一真一假证明这个标记不是恒真;`198.18.0.2` 未命中规则也不提示。**另**核查 `penetration`:`resolved` 验通(google 八条 AAAA、baidu 四条含 223.109.82.212、cloudflare 四条含 104.16.123.96,`pickDest` 取首个 v4 正确),但 `matched.viaIp` 为空——根因是 `penetration` 写死读 `<ConfigDir>/config.json`,而设备上那份是 **11-18 的旧 sing-box 配置**(实际生效的 `mihomo.yaml` 是 11-26),按旧规则匹配新流量自然对不上,与说明 11 同族。`viaIp` 的语义本身已核实(只在该规则按 IP 条件命中域名解析出的地址时才有值),不改代码,已记入说明。
 ## 日志(新的在最上面)
+- 2026-11-29 panel: 节点延迟取值对齐上游 v0.1.500(修订阅卡节点整片变灰,上游同一后端下正常)。**做法**:上游 dist 与 main 构建产物连本地后端,控制接口与延迟历史接口喂同一份假数据,只比页面渲染结果。**规则**:后端延迟历史里有该节点记录时以最新一笔为准(0 = 超时),没有才看内核 `history`;「独立延迟测试」且非 sing-box 时只看内核按地址分开的记录。手动测速的成功结果在服务端没读到时由面板补报。**验过**:两种内核标识各 11 个场景、节点组 5 个场景与上游一致;手动测速 8 个用例(只测 main,模拟接口)通过。**需真机**。**仍有差异**:① 上游页面加载时没有看到对失效自动组发 `/group/<名>/delay` 补测,main 仍会发;② 上游手动测速走 `POST /api/openbox/nodes/latency`,main 仍直接调内核;③ 自研后端的延迟历史只采集内核里的成功记录,定时测速失败不会记成超时,配自研后端时失败节点可能一直显示上次的成功值;上游后端的做法未能核对。
 - 2026-11-27 sync: 对齐上游 **v0.1.492**(`135b2d40`)。**上游文件**:`openwrt`/`debian`/`docker`/`templates` 从 491 到 492 **未改动**,变化全在闭源二进制与面板。**前端键集**:三语仍各 **2339** 键、main **2301**,缺 38 全属例外 C、多 0、**值不同 10 → 0**(10 处文案已按上游逐字替换:`bandwidthSharedHelp`、`qualityBandwidthHelp`、`qualityDetailScope`、`bandwidthOn_{urltest,failover,loadbalance}`、`qualityBandwidthFailedTip`、`qualityBandwidthFailedUnweightedTip`、`nodeScoreWeightsHelpIntro`、`qualityModelHelp`)。这 10 处对应 492 的两项实质变化:① **失败记录按距今时间以 2 个周期为半衰期衰减**计入等效失败次数(久远失败自然淡化);② 判定「带宽失败」的条件多了**最新连续 3 次测速失败**。**版本钉**:`.upstream-synced`→492、`OPENBOX_UPSTREAM=492`、`KERNEL_SOURCE_BASE` 指到 v0.1.492、`core/UPSTREAM_VERSION`→492(此前它一直停在 v0.1.354,与另外两处不一致,本次一并订正);**两个源码包摘要都变了**——`SINGBOX_SOURCE_SHA256` `0d9b5575…`→**`9191eecce9…`**、`MIHOMO_SOURCE_SHA256` `ea1b7bab…`→**`8470e20c37…`**(取自资产自带 `.sha256`);Geo 摘要未变(`7aac9583…`),补丁号仍 `openbox-61` / `openbox.23`。
 - 2026-11-27 backend: 清理误提交的 18 MB 二进制。维护者的只读审核发现 `backend/obox-be5` 是一个 Linux x86-64 静态 ELF 可执行文件(18,331,908 字节),被混在 `a45e920`(节点分组弹窗那批面板提交)里进来,仓库里**没有任何地方引用它**,`backend/.gitignore` 也没覆盖。已 `git rm --cached` 删除,并在 `backend/.gitignore` 补 `obox-be5` 与 `/obox-*`(本地调试编出来的二进制一律不入库)。历史里的 18 MB 删不掉(规则禁止改写历史),这条只保证以后不再进来。**顺带核对(此处原结论有误,已更正,见下一条)**:`scripts/native-arm64/openbox-core`(3.5 MB)**不是自研 core 的构建**,是上游源码编出来的 arm64 二进制;按文档它属「M6-8 真机联调通过后再清理」的遗留物,保留。
 - 2026-11-26 docs: 更正上一条里对 `scripts/native-arm64/openbox-core` 的结论。**它是上游构建,不是自研 core**。依据:(1) `go version -m` 读出的构建信息:模块路径 `openbox/routercore`,依赖 `openbox/engine => ../../core/engine`;自研 core 的模块是 `github.com/timeflysoon/Open-Box/core`,对不上;(2) catch-up-upstream 上由旧版 Sync 工作流(v0.1.447~v0.1.462)同步的同名文件(sha256 `70cf9930…`)有同样的模块路径和依赖布局,Go 1.25.12 / arm64 / `-trimpath` 也一致;(3) `core-build.json` 的 `implementation:"go-native"` 是上游的标签,sha256 与清单一致只说明文件和清单配套,证明不了出处;(4) main 上这份(sha256 `89de691f…`,3,604,628 字节)与 catch-up-upstream 上那份不是同一个文件,随 `a45e920` 手动带入 main;`sync-main.sh` 把 `scripts` 放在 KEEP 里取 main 的版本,现行 `sync-upstream.yml` 也不再写这个目录。**影响**:它只给 `scripts/build-release.sh` 的 arm64 打包用,没有用它对齐任何实现,不算违反「不用官方 openbox-core 二进制来对齐实现」;但 main 的 arm64 发布包会带上游编译的 core,与「自研 core 取代它」的目标不一致,:是否在 M6 打包前改用 `core/` 的 arm64 自编译构建替换。`scripts/build-release.sh` 里「arm64 内核由 Sync upstream 取来」的注释已过时(现行工作流不再同步它),本条只改文档,没改脚本。仍不删除,清理照旧等 M6-8 真机联调通过后单独一个提交。此外仍无法确定这份文件出自上游哪个版本的包。
@@ -749,3 +792,5 @@ M0 完成;M1–M5 代码和单元测试基本完成,标 [~] 的待真机或云�
 **口径说明**:以上是基于上游面板 `panel/dist` 反推、加上 HANDOFF / STATUS 文档口径做的**功能等价对齐**,不保证与闭源上游逐行一致。
 
 **本次任务范围说明(2026-11-25)**:本次为「main 全量对齐上游 v0.1.486」的续跑,已完成的批次见上面日志(同步树差异、`versions.env` 钉版本、两处真机发现的缺陷修复、以及若干 `[~]` 转 `[x]` 的真机核验)。**未完成**的是上面「未完成 / 跳过的条目及原因」第 6 条列出的那几项,它们共同的特征是**会打断设备上正在使用的网络或系统时间**(内核切换、core 启停、DNS 接管、时区写入、真升级、双内核回滚演练),以及 `POST /deploy` 在 mihomo 内核下走 mihomo 装配这一条(代码未接)。
+- 2026-11-28 core(mihomo): 自动组(url-test / load-balance)显式写 `lazy: false`。**现象**:订阅管理页节点圆点过一阵就变灰,上游 v0.1.500 长期是绿的。**根因**(读上游内核源码 mihomo-v1.19.34-openbox.27 的 `adapter/outboundgroup/parser.go` 与 `adapter/provider/healthcheck.go`):内核对自动组默认 `lazy: true`,组上最近没有流量就跳过定时检测,只在启动时测一次;启动那一轮没测完或失败(网络还没好)后不再重测,节点停在没有延迟记录的灰色。面板读的是内核 `/proxies` 的 history,控制接口转发不改写数据,所以问题在内核配置而不在前端。**改了什么**:`core/internal/mihomo/groups.go` 给 url-test / load-balance 组写 `lazy: false`,`openbox-health-check-interval` 照旧;`groups_test.go` 期望值同步。**需要**:重新编译 `openbox-core` 并在真机重新部署后验证(沙箱只跑了 core 单测,没有真机)。
+- 2026-11-29 backend + panel(**后端设置页对齐上游 v0.1.500**): ① 档案 `bandwidth` 的自定义测速地址键改为 `customUrl`(上游面板发的就是它;原 `endpointCustomUrl` 读到时自动改名)。② 带宽样本按测速站点隔离(`internal/bandwidth/basis.go`):切换站点重新累计,切回沿用。③ 自定义地址校验收紧,前后端同一套规则。④ 面板:自定义地址常显、保留时长改步进器、可接受状态码改标签输入、评分权重滑块与说明按钮、分隔线、主题色、告警铃铛对齐上游。⑤ 上游同页的「业务优选」(例外 C)、「使用教程」(例外 A)不做。**未做**:上游全局样式层的其余部分(圆角、悬停色等)尚未逐页比对。

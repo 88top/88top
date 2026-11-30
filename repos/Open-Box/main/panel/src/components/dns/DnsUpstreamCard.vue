@@ -6,7 +6,7 @@
       <div class="flex flex-col gap-1">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 class="text-base font-semibold">{{ $t('dnsUpstreamTitle') }}</h2>
-          <div class="flex shrink-0 items-center gap-1">
+          <div class="flex shrink-0 items-center app-inline-gap">
             <button
               v-tip="$t('dnsUpstreamRestore')"
               type="button"
@@ -57,7 +57,7 @@
         <div
           v-for="row in rows"
           :key="row.key"
-          class="flex items-center gap-2 py-2"
+          class="flex items-center gap-2 py-2 first:pt-0 last:pb-0"
         >
           <span class="badge badge-sm shrink-0">{{ sideName(row.side) }}</span>
           <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 font-mono text-xs">
@@ -131,8 +131,8 @@
       v-model="confirmOpen"
       :title="confirmTitle"
     >
-      <div class="flex flex-col gap-3">
-        <p class="text-sm">{{ confirmMessage }}</p>
+      <p class="text-sm">{{ confirmMessage }}</p>
+      <template #footer>
         <div class="flex justify-end gap-2">
           <button
             type="button"
@@ -149,7 +149,7 @@
             {{ $t('confirm') }}
           </button>
         </div>
-      </div>
+      </template>
     </DialogWrapper>
 
     <DialogWrapper
@@ -203,7 +203,7 @@
                 v-for="s in SIDES"
                 :key="s"
                 role="tab"
-                class="tab"
+                class="tab whitespace-nowrap"
                 :class="draft.side === s && 'tab-active'"
                 @click="draft.side = s"
               >{{ sideName(s) }}</a>
@@ -294,9 +294,9 @@
             v-tip="$t('dnsUpstreamTest')"
             type="button"
             class="btn btn-ghost btn-square btn-sm shrink-0"
-            :disabled="busy || !draftValid"
+            :disabled="busy"
             :aria-label="$t('dnsUpstreamTest')"
-            @click="draft && runTest(draft, 'draft')"
+            @click="testDraft"
           >
             <span
               v-if="testingKey === 'draft'"
@@ -392,7 +392,7 @@
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            :disabled="busy || !draftValid"
+            :disabled="busy"
             @click="saveEditor"
           >
             <span
@@ -744,7 +744,7 @@ const confirmOpen = ref(false)
 const confirmTitle = ref('')
 const confirmMessage = ref('')
 let confirmResolve: ((ok: boolean) => void) | null = null
-const askConfirm = (message: string, title = '') =>
+const askConfirm = (message: string, title = t('confirm')) =>
   new Promise<boolean>((resolve) => {
     confirmTitle.value = title
     confirmMessage.value = message
@@ -913,28 +913,65 @@ const openEditor = (row: Row | null) => {
     : { side: 'proxy', wan: false, server: '', protocol: 'tcp', port: DEFAULT_PORT, bootstrap: defaultBootstrap() }
   editorOpen.value = true
 }
+// 弹窗里的校验提示(与上游一致:弹通知,同一个 key 只留一条)
+const notifyEditorError = (content: string, params?: Record<string, string>) =>
+  showNotification({ content, ...(params ? { params } : {}), key: 'dns-upstream-error', type: 'alert-error' })
+// 不能测试 / 保存时,告诉用户具体哪里不对(与上游同一顺序)
+const invalidReason = (u: Upstream) => {
+  if (u.wan) return 'dnsUpstreamInvalid'
+  const n = normalizeUpstream(u)
+  if (n.protocol === 'https') {
+    if (!dohHost(n)) return 'dnsUpstreamInvalidDohHost'
+    if (!isPort(n.port)) return 'dnsUpstreamInvalidPort'
+  } else if (n.protocol === 'tls') {
+    const dot = /^tls:\/\//i.test(n.server.trim()) ? parseTlsUrl(n.server, n.port) : null
+    if (!(dot || (n.server !== WAN && isDnsHost(stripBrackets(n.server))))) return 'dnsUpstreamInvalidDotHost'
+    if (!isPort(dot ? dot.port : n.port)) return 'dnsUpstreamInvalidPort'
+  } else {
+    if (!isIp(n.server)) return 'dnsUpstreamInvalid'
+    if (!isPort(n.port)) return 'dnsUpstreamInvalidPort'
+  }
+  if (needsBootstrap(n) && n.bootstrap.server !== WAN) {
+    if (!n.bootstrap.server.trim()) return 'subscriptionNodeDnsNeedBootstrap'
+    if (!isIp(n.bootstrap.server)) return 'subscriptionNodeDnsInvalidBootstrap'
+    if (!isPort(n.bootstrap.port)) return 'dnsUpstreamInvalidPort'
+  }
+  return 'dnsUpstreamInvalid'
+}
+// 弹窗里的测试按钮:填对了就测,没填对弹出原因
+const testDraft = () => {
+  const d = draft.value
+  if (!d) return
+  if (draftValid.value) void runTest(d, 'draft')
+  else notifyEditorError(invalidReason(d))
+}
+
 const saveEditor = async () => {
   const d = draft.value
-  if (!d || !draftValid.value) return
+  if (!d) return
+  if (!draftValid.value) {
+    notifyEditorError(invalidReason(d))
+    return
+  }
   if (d.wan && !wanAllowed(d.side)) {
-    editorError.value = t('dnsUpstreamWanNotInCn')
+    notifyEditorError('dnsUpstreamWanNotInCn')
     return
   }
   const current = editing.value
   // 把这一条从原来那一侧挪走以后,原来那一侧不能空(路由器在中国大陆时代理 DNS)
   if (current && current.side !== d.side && !wanAllowed(current.side) && countOf(current.side) <= 1) {
-    editorError.value = t('dnsUpstreamLastOne')
+    notifyEditorError('dnsUpstreamLastOne')
     return
   }
   const duplicate = rows.value
     .filter((r) => r.key !== current?.key)
     .some((r) => r.side === d.side && (d.wan ? r.wan : !r.wan && serverText(r) === serverText(d)))
   if (duplicate) {
-    editorError.value = t('dnsUpstreamExtraDuplicate')
+    notifyEditorError('dnsUpstreamExtraDuplicate')
     return
   }
   if (!current && countOf(d.side) > MAX_EXTRAS) {
-    editorError.value = t('dnsUpstreamTooMany', { max: MAX_EXTRAS + 1 })
+    notifyEditorError('dnsUpstreamTooMany', { max: String(MAX_EXTRAS + 1) })
     return
   }
   busy.value = true

@@ -1,5 +1,5 @@
 <template>
-  <div class="flex h-full min-h-0 flex-col gap-3">
+  <div class="app-card-gap grid h-full min-h-0 flex-1 grid-rows-[minmax(0,max-content)_minmax(4rem,1fr)]">
     <!-- Nothing to preview yet -->
     <div
       v-if="!hasSource"
@@ -10,24 +10,11 @@
     </div>
 
     <template v-else>
-      <div class="flex items-center gap-2">
-        <span
-          v-if="loading"
-          class="loading loading-spinner loading-xs"
-        />
-        <span
-          v-if="statusText"
-          class="text-sm font-medium"
-        >
-          {{ statusText }}
-        </span>
-        <span
-          v-if="preview"
-          class="badge badge-outline badge-sm uppercase"
-        >
-          {{ preview.format }}
-        </span>
-      </div>
+      <!-- 加载中只留一个转圈(文字给读屏用);格式徽章和地区分组标签上游 v0.1.500 没有 -->
+      <template v-if="loading && !preview">
+        <span class="loading loading-spinner loading-xs" />
+        <span class="sr-only">{{ $t('subscriptionPreviewLoading') }}</span>
+      </template>
 
       <p
         v-if="error"
@@ -37,23 +24,9 @@
       </p>
 
       <template v-if="preview && !error">
-        <!-- Region/type groups summary -->
-        <div
-          v-if="preview.groups.length"
-          class="flex flex-wrap gap-1.5"
-        >
-          <span
-            v-for="group in preview.groups"
-            :key="group.name"
-            class="badge badge-soft badge-info badge-sm"
-          >
-            {{ group.name }} × {{ group.nodeTags.length }}
-          </span>
-        </div>
-
         <!-- 有效 / 过滤 合并成同一张表的两个页签:它们是同一份订阅的两种去向,
              分成两个方框看要来回找,而且过滤那块原本挤在表格上面把表压得更矮。 -->
-        <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-h-0 flex-wrap items-center justify-between gap-2 overflow-y-auto overscroll-contain">
           <div
             role="tablist"
             v-segmented
@@ -88,18 +61,18 @@
           <button
             v-if="listTab === 'kept'"
             type="button"
-            class="btn btn-sm"
+            class="btn btn-xs"
             :disabled="!overrideCount"
             @click="emit('resetOverrides')"
           >
-            <ArrowUturnLeftIcon class="h-4 w-4" />
+            <ArrowUturnLeftIcon class="size-3.5" />
             {{ $t('subscriptionResetNames') }}
           </button>
 
           <button
             v-if="listTab === 'kept'"
             type="button"
-            class="btn btn-sm"
+            class="btn btn-xs"
             :disabled="testingAll || !preview.preview.length || !source"
             @click="testAll"
           >
@@ -109,7 +82,7 @@
             />
             <BoltIcon
               v-else
-              class="h-4 w-4"
+              class="size-3.5"
             />
             {{ $t('subscriptionLatencyTestAll') }}
           </button>
@@ -117,23 +90,20 @@
 
         <!-- The hero: original -> renamed mapping table -->
         <!-- app-plain-table:关掉连接表那层 tbody::before 毛玻璃,否则整张表的文字都会被糊掉 -->
-        <div class="app-plain-table border-base-content/10 min-h-0 flex-1 overflow-hidden rounded-lg border">
+        <div class="app-plain-table border-base-content/10 min-h-0 overflow-y-auto overscroll-contain rounded-lg border">
           <div
             v-if="rows.length === 0"
-            class="text-base-content/50 p-4 text-center text-sm"
+            class="text-base-content/50 p-4 text-center text-xs"
           >
             {{ $t('subscriptionPreviewNoNodes') }}
           </div>
-          <div
-            v-else
-            class="max-h-80 overflow-y-auto"
-          >
+          <div v-else>
             <!-- table-sm 而不是 table-xs:节点名是这张表的主要内容,xs 太小看不清 -->
             <table class="table table-sm table-pin-rows">
               <thead>
                 <tr>
-                  <th class="w-5/12">{{ $t('subscriptionRenameOriginalColumn') }}</th>
-                  <th>{{ $t('subscriptionRenameNewColumn') }}</th>
+                  <th class="w-5/12 text-xs">{{ $t('subscriptionRenameOriginalColumn') }}</th>
+                  <th class="text-xs">{{ $t('subscriptionRenameNewColumn') }}</th>
                 </tr>
               </thead>
               <tbody>
@@ -141,27 +111,27 @@
                   v-for="(entry, index) in rows"
                   :key="`${entry.originalTag}-${index}`"
                 >
-                  <td class="text-base-content/70 max-w-0 truncate pr-4 text-sm">
+                  <td class="text-base-content/70 max-w-0 truncate pr-4 text-xs">
                     {{ entry.originalTag }}
                     <span
                       v-if="rateMap.get(entry.originalTag) != null"
-                      class="badge badge-ghost badge-sm ml-1"
+                      class="badge badge-ghost badge-xs ml-1"
                     >{{ rateMap.get(entry.originalTag) }}×</span>
                   </td>
-                  <td class="max-w-0">
+                  <td class="max-w-0 text-xs">
                     <!-- 过滤页签下这条根本不会导入,没有"新名"可言,也不该能改 -->
                     <span
                       v-if="listTab === 'excluded'"
-                      class="text-base-content/40 text-sm"
+                      class="text-base-content/40"
                     >
                       {{ $t('subscriptionPreviewNotImported') }}
                     </span>
                     <!-- 禁用页签:唯一有意义的操作就是把它放回来 -->
                     <span
                       v-else-if="listTab === 'disabled'"
-                      class="flex items-center gap-1"
+                      class="app-inline-gap flex items-center"
                     >
-                      <span class="text-base-content/40 text-sm">{{ $t('subscriptionPreviewNotImported') }}</span>
+                      <span class="text-base-content/40">{{ $t('subscriptionPreviewNotImported') }}</span>
                       <!-- ml-auto:让这颗图标落在和"有效"页那两颗图标同一条右边线上,
                            页签之间来回切时按钮不会跳位置。 -->
                       <button
@@ -171,14 +141,14 @@
                         v-tip="$t('subscriptionNodeEnable')"
                         @click="emit('toggleDisabled', { originalTag: entry.originalTag, disabled: false })"
                       >
-                        <CheckCircleIcon class="h-4 w-4" />
+                        <PowerIcon class="size-3.5" />
                       </button>
                     </span>
                     <span
                       v-else
-                      class="flex flex-wrap items-center gap-1"
+                      class="app-inline-gap flex flex-wrap items-center gap-y-1"
                     >
-                      <ArrowRightIcon class="text-base-content/30 h-3 w-3 shrink-0" />
+                      <ArrowRightIcon class="text-base-content/30 size-2.5 shrink-0" />
                       <!-- 没在编辑这一行时,一律显示服务端算出来的最终名字:手工改过的
                            名字也可能被再加工(比如套上订阅名前缀),显示本地存的原始值
                            会和真正写进配置的名字对不上。
@@ -186,43 +156,60 @@
                            的内容顶掉、光标也跳走。 -->
                       <input
                         type="text"
-                        class="input input-sm max-w-[360px] min-w-32 flex-1 text-sm font-medium"
+                        class="input input-sm max-w-[360px] min-w-32 flex-1 text-xs! font-medium"
                         :value="editingTag === entry.originalTag ? draft : entry.newTag"
                         @focus="startEdit(entry)"
                         @blur="editingTag = null"
                         @input="onRename(entry, ($event.target as HTMLInputElement).value)"
                       />
-                      <!-- 独立测速:结果就地显示在胶囊里(闪电 = 没测过,点一下测这个节点) -->
-                      <LatencyPill
-                        v-tip="latencyTitle(entry.originalTag)"
-                        class="w-20"
-                        :ms="latency[entry.originalTag]?.ok ? latency[entry.originalTag].ms : undefined"
-                        :error="latency[entry.originalTag] && !latency[entry.originalTag].ok ? latencyText(entry.originalTag) : undefined"
-                        :loading="testingAll || testing.has(entry.originalTag)"
-                        :disabled="!source"
-                        :test-label="`${$t('subscriptionLatencyTestOne')}: ${entry.originalTag}`"
-                        @click.stop="testOne(entry.originalTag)"
-                      />
-                      <!-- 分享:链接由服务端按来源重新解析后生成(含密码的节点配置不经浏览器),弹窗给链接和二维码 -->
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-square btn-sm shrink-0"
-                        :disabled="!source"
-                        :aria-label="`${$t('subscriptionNodeShare')}: ${entry.originalTag}`"
-                        v-tip="$t('subscriptionNodeShare')"
-                        @click.stop="shareNode(entry, index)"
-                      >
-                        <ShareIcon class="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-square btn-sm shrink-0 hover:text-error"
-                        :aria-label="$t('subscriptionNodeDisable')"
-                        v-tip="$t('subscriptionNodeDisable')"
-                        @click="emit('toggleDisabled', { originalTag: entry.originalTag, disabled: true })"
-                      >
-                        <NoSymbolIcon class="h-4 w-4" />
-                      </button>
+                      <span class="app-inline-gap ml-auto inline-flex shrink-0 items-center">
+                        <!-- 测速结果:毫秒数按阈值着色;失败显示原因(悬停看详情);没测过留空占位 -->
+                        <span
+                          v-tip="latencyTitle(entry.originalTag)"
+                          :class="[
+                            'max-w-28 min-w-[6ch] truncate text-right text-[0.6875rem] tabular-nums',
+                            latency[entry.originalTag] && !latency[entry.originalTag].ok ? 'text-error' : getColorForLatency(latency[entry.originalTag]?.ms ?? 0),
+                          ]"
+                        >{{ latencyText(entry.originalTag) }}</span>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-square btn-sm text-success hover:text-error shrink-0"
+                          :aria-label="$t('subscriptionNodeDisable')"
+                          v-tip="$t('subscriptionNodeDisable')"
+                          @click="emit('toggleDisabled', { originalTag: entry.originalTag, disabled: true })"
+                        >
+                          <PowerIcon class="size-3.5" />
+                        </button>
+                        <!-- 独立测速:点一下测这个节点,测完结果显示在左边 -->
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-square btn-sm shrink-0"
+                          :disabled="!source || testingAll || testing.has(entry.originalTag)"
+                          :aria-label="`${$t('subscriptionLatencyTestOne')}: ${entry.originalTag}`"
+                          v-tip="$t('subscriptionLatencyTestOne')"
+                          @click.stop="testOne(entry.originalTag)"
+                        >
+                          <span
+                            v-if="testingAll || testing.has(entry.originalTag)"
+                            class="loading loading-spinner loading-xs"
+                          />
+                          <BoltIcon
+                            v-else
+                            class="size-3.5"
+                          />
+                        </button>
+                        <!-- 分享:链接由服务端按来源重新解析后生成(含密码的节点配置不经浏览器),弹窗给链接和二维码 -->
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-square btn-sm shrink-0"
+                          :disabled="!source"
+                          :aria-label="`${$t('subscriptionNodeShare')}: ${entry.originalTag}`"
+                          v-tip="$t('subscriptionNodeShare')"
+                          @click.stop="shareNode(entry, index)"
+                        >
+                          <ShareIcon class="size-3.5" />
+                        </button>
+                      </span>
                     </span>
                   </td>
                 </tr>
@@ -246,17 +233,16 @@
 <script setup lang="ts">
 import type { OpenboxLatencyResult, OpenboxRenameOptions, OpenboxSubscriptionNodeDns, OpenboxSubscriptionPreview, OpenboxSubscriptionUrlEntry, OpenboxSkippedNode } from '@/api/openbox'
 import { shareSubscriptionNode, testNodeLatency } from '@/api/openbox'
-import LatencyPill from '@/components/common/LatencyPill.vue'
 import SubscriptionNodeShareDialog from '@/components/subscription/SubscriptionNodeShareDialog.vue'
+import { getColorForLatency } from '@/helper'
 import { latencyReasonText } from '@/helper/latencyReason'
 import { showNotification } from '@/helper/notification'
 import {
   ArrowRightIcon,
   ArrowUturnLeftIcon,
   BoltIcon,
-  CheckCircleIcon,
   MagnifyingGlassIcon,
-  NoSymbolIcon,
+  PowerIcon,
   ShareIcon,
 } from '@heroicons/vue/24/outline'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
@@ -454,8 +440,4 @@ const shareNode = async (entry: { originalTag: string; newTag: string }, index: 
   }
 }
 
-const statusText = computed(() => {
-  if (props.loading && !props.preview) return t('subscriptionPreviewLoading')
-  return ''
-})
 </script>

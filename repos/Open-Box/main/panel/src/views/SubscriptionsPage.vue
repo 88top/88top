@@ -102,7 +102,7 @@
           handle=".drag-handle"
           ghost-class="opacity-40"
           item-key="id"
-          class="flex flex-col gap-2"
+          class="app-card-gap flex flex-col"
           @end="persistOrder"
         >
           <template #item="{ element: sub }">
@@ -110,6 +110,7 @@
               :subscription="sub"
               :max-total="maxTotal"
               :refreshing="refreshingId === sub.id"
+              editable
               deletable
               sortable
               toggleable
@@ -193,6 +194,7 @@ import {
 } from '@heroicons/vue/24/outline'
 import { showNotification } from '@/helper/notification'
 import { loadOpenboxNodeGroups } from '@/store/openboxSiteSets'
+import { loadNodeScores } from '@/store/nodeScore'
 import { fetchProxies } from '@/store/proxies'
 import { computed, onMounted, ref, useTemplateRef } from 'vue'
 import Draggable from 'vuedraggable'
@@ -265,6 +267,7 @@ useSubscriptionUpdates({
   },
   reloadNodes: async () => {
     await Promise.all([loadOpenboxNodeGroups(), fetchProxies()])
+    void loadNodeScores(true)
   },
 })
 

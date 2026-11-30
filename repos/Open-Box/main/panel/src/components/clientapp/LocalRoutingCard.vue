@@ -1,6 +1,6 @@
 <template>
   <!-- 本地分流(客户端):一行 = 设备图标 + 名称 + 最后同步 + 开关 / 二维码 / 复制链接 / 导出文件 -->
-  <div class="card">
+  <div class="card bg-base-100 border-base-300/60 relative border">
     <div class="app-card-inset flex flex-col gap-3">
       <div class="flex flex-col gap-1">
         <h2 class="text-base font-semibold">{{ $t('clientConfigTitle') }}</h2>
@@ -15,7 +15,7 @@
       </div>
       <div
         v-else-if="issue"
-        class="flex items-center gap-2 py-2"
+        class="flex items-center gap-2"
       >
         <DevicePhoneMobileIcon class="text-base-content/50 h-4 w-4 shrink-0" />
         <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5 text-sm">
