@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "15feed9ea7474b9fde779c219b888cbd70e4707e"
+      "remote_sha": "267379456ae3bcedbd148d4b158cb72b792ddfc2"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "9f1ec2bc77e35f6153156e8a19e0c696811fea49"
+      "remote_sha": "f5dbfe945f0254b488eea7ec91e16aef88ced738"
     }
   },
   "timeflysoon/dae": {
@@ -223,7 +223,7 @@
   },
   "timeflysoon/gopeed": {
     "main": {
-      "remote_sha": "82ca3ea0147978aa3b06762efb763d9974c97992"
+      "remote_sha": "96732b5725e2b3c45b1bcb49a024b08a8c0bd9c2"
     }
   },
   "timeflysoon/img-installer": {
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "aaaea65f7cc76920ad94e529d6acaf3672d6fe06"
+      "remote_sha": "3c19026a7c8c3cc0f56fffac16813ceecdd638f0"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -304,13 +304,13 @@
       "remote_sha": "4178770badecb1b349fbcd62c737e0d7a2079729"
     },
     "meta": {
-      "remote_sha": "392a6fcbabfda5d4d4e3948e723aa29f312ba926"
+      "remote_sha": "013293aee016d9d2e9d4999cffbae91445dd38f3"
     },
     "release": {
-      "remote_sha": "19fd15498741110af057e109481799d7cce10347"
+      "remote_sha": "a2d2ba3b94194416725aec849e9b5d74c4209f82"
     },
     "sing": {
-      "remote_sha": "a21da30d247e3a23b4193191da62e5e444a5dcda"
+      "remote_sha": "92c963c42623e576d128b7a6b18bfa882d380107"
     }
   },
   "timeflysoon/quickstart": {
@@ -345,7 +345,7 @@
       "remote_sha": "d1ffe2b87a9c57b53088ab9aee1f4f679096b640"
     },
     "main": {
-      "remote_sha": "9e4743f84400d3a76d95276faa2c6648ff71d0db"
+      "remote_sha": "d6b5e1b7dfd891ce09ce62ed6214e63b2e5d2d31"
     },
     "translations-deadend": {
       "remote_sha": "e483486dff5deef147fed8605b5dfaa1010649f6"
@@ -353,7 +353,7 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "6303faf39f33847bac6a400f7e2a4a2e0e6a4b76"
+      "remote_sha": "1b8f3058e0e4c0982c2d5bffd6df31844a46efbe"
     }
   },
   "timeflysoon/store": {
@@ -376,10 +376,10 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "392a6fcbabfda5d4d4e3948e723aa29f312ba926"
+      "remote_sha": "013293aee016d9d2e9d4999cffbae91445dd38f3"
     },
     "release": {
-      "remote_sha": "19fd15498741110af057e109481799d7cce10347"
+      "remote_sha": "a2d2ba3b94194416725aec849e9b5d74c4209f82"
     }
   },
   "timeflysoon/turboacc": {
@@ -392,7 +392,7 @@
   },
   "timeflysoon/v2rayN": {
     "master": {
-      "remote_sha": "b8611c4ae9fcd2750d04642268624b0c1e079aea"
+      "remote_sha": "22f6be67edf1d32fc944ab18782ff5f676081db0"
     },
     "v7_16": {
       "remote_sha": "654d7d83d09d1683c60501c9fa853a19c3dd9d6b"
@@ -400,7 +400,7 @@
   },
   "timeflysoon/v2rayNG": {
     "master": {
-      "remote_sha": "c464c0db77664c13acdf62223e442459e7faea59"
+      "remote_sha": "2c85c05265ea2639dc0cbd9870163522c7aae4f6"
     },
     "v1_10_32": {
       "remote_sha": "bd6b67cbfc71caa7ed94d2c64e8ac7756af61276"
@@ -408,7 +408,7 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "054f86ca3682dc72d8e3a35daf3f4969c80c902c"
+      "remote_sha": "5cc062466d7be94cd256b0ac2d0623c94ae6c977"
     }
   },
   "timeflysoon/weasel": {
@@ -467,10 +467,10 @@
       "remote_sha": "97b0b9c3772b536aca885d1ccd4ea4219e651633"
     },
     "main": {
-      "remote_sha": "5afffaf9f5fd10d36a8f94f2c5539b057537a44e"
+      "remote_sha": "b00f43103ce462729ff24df24efbf1e629500986"
     },
     "backup": {
-      "remote_sha": "f42122e8b1b6e49d6ac88a84fc26ebb2480d17db"
+      "remote_sha": "83156abbbd46f6572d1a93d7798341993d576c9c"
     }
   },
   "timeflysoon/singbox_ruleset": {
@@ -480,7 +480,7 @@
   },
   "timeflysoon/honk": {
     "main": {
-      "remote_sha": "2906442929ee5e7ad9d9645f38f6e15386fa0d1c"
+      "remote_sha": "8b0687bc0212713c0e22d6ad0d0d1575f1873e22"
     }
   },
   "timeflysoon/RunFilesBuilder": {

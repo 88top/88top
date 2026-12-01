@@ -1,5 +1,5 @@
 <template>
-  <div class="flex h-full min-h-0 flex-col gap-3">
+  <div class="app-card-gap grid h-full min-h-0 flex-1 grid-rows-[minmax(0,max-content)_minmax(4rem,1fr)]">
     <!-- Nothing to preview yet -->
     <div
       v-if="!hasSource"
@@ -10,21 +10,11 @@
     </div>
 
     <template v-else>
-      <div class="flex items-center gap-2">
-        <span
-          v-if="loading"
-          class="loading loading-spinner loading-xs"
-        />
-        <span class="text-sm font-medium">
-          {{ statusText }}
-        </span>
-        <span
-          v-if="preview"
-          class="badge badge-outline badge-sm uppercase"
-        >
-          {{ preview.format }}
-        </span>
-      </div>
+      <!-- 加载中只留一个转圈(文字给读屏用);格式徽章和地区分组标签上游 v0.1.500 没有 -->
+      <template v-if="loading && !preview">
+        <span class="loading loading-spinner loading-xs" />
+        <span class="sr-only">{{ $t('subscriptionPreviewLoading') }}</span>
+      </template>
 
       <p
         v-if="error"
@@ -34,45 +24,13 @@
       </p>
 
       <template v-if="preview && !error">
-        <!-- Region/type groups summary -->
-        <div
-          v-if="preview.groups.length"
-          class="flex flex-wrap gap-1.5"
-        >
-          <span
-            v-for="group in preview.groups"
-            :key="group.name"
-            class="badge badge-soft badge-info badge-sm"
-          >
-            {{ group.name }} × {{ group.nodeTags.length }}
-          </span>
-        </div>
-
-        <!-- Skipped entries -->
-        <div
-          v-if="preview.skipped.length"
-          class="border-warning/30 bg-warning/10 flex flex-col gap-1 rounded-lg border px-3 py-2"
-        >
-          <p class="text-warning text-xs font-medium">
-            {{ $t('subscriptionSkippedSummary', { count: preview.skipped.length }) }}
-          </p>
-          <ul class="text-base-content/70 flex max-h-24 flex-col gap-0.5 overflow-y-auto text-xs">
-            <li
-              v-for="(item, index) in preview.skipped"
-              :key="`${item.name}-${index}`"
-              class="truncate"
-            >
-              {{ skippedText(item) }}
-            </li>
-          </ul>
-        </div>
-
         <!-- 有效 / 过滤 合并成同一张表的两个页签:它们是同一份订阅的两种去向,
              分成两个方框看要来回找,而且过滤那块原本挤在表格上面把表压得更矮。 -->
-        <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-h-0 flex-wrap items-center justify-between gap-2 overflow-y-auto overscroll-contain">
           <div
             role="tablist"
-            class="tabs-box tabs tabs-sm"
+            v-segmented
+            class="tabs-box tabs tabs-xs"
           >
             <a
               role="tab"
@@ -103,21 +61,19 @@
           <button
             v-if="listTab === 'kept'"
             type="button"
-            class="btn btn-sm"
+            class="btn btn-xs"
             :disabled="!overrideCount"
-            v-tip="$t('subscriptionResetNamesHint', { count: overrideCount })"
             @click="emit('resetOverrides')"
           >
-            <ArrowUturnLeftIcon class="h-4 w-4" />
+            <ArrowUturnLeftIcon class="size-3.5" />
             {{ $t('subscriptionResetNames') }}
           </button>
 
           <button
             v-if="listTab === 'kept'"
             type="button"
-            class="btn btn-sm"
+            class="btn btn-xs"
             :disabled="testingAll || !preview.preview.length || !source"
-            v-tip="$t('subscriptionLatencyHint')"
             @click="testAll"
           >
             <span
@@ -126,7 +82,7 @@
             />
             <BoltIcon
               v-else
-              class="h-4 w-4"
+              class="size-3.5"
             />
             {{ $t('subscriptionLatencyTestAll') }}
           </button>
@@ -134,25 +90,20 @@
 
         <!-- The hero: original -> renamed mapping table -->
         <!-- app-plain-table:关掉连接表那层 tbody::before 毛玻璃,否则整张表的文字都会被糊掉 -->
-        <div class="app-plain-table border-base-content/10 min-h-0 flex-1 overflow-hidden rounded-lg border">
+        <div class="app-plain-table border-base-content/10 min-h-0 overflow-y-auto overscroll-contain rounded-lg border">
           <div
             v-if="rows.length === 0"
-            class="text-base-content/50 p-4 text-center text-sm"
+            class="text-base-content/50 p-4 text-center text-xs"
           >
             {{ $t('subscriptionPreviewNoNodes') }}
           </div>
-          <div
-            v-else
-            class="max-h-80 overflow-y-auto"
-          >
+          <div v-else>
             <!-- table-sm 而不是 table-xs:节点名是这张表的主要内容,xs 太小看不清 -->
             <table class="table table-sm table-pin-rows">
               <thead>
                 <tr>
-                  <!-- 原名只是个参照,新名那一列要装下输入框 + 延迟 + 两颗图标,
-                       所以不再对半分:原名压到 1/3,省下的宽度全给输入框。 -->
-                  <th class="w-1/3">{{ $t('subscriptionRenameOriginalColumn') }}</th>
-                  <th>{{ $t('subscriptionRenameNewColumn') }}</th>
+                  <th class="w-5/12 text-xs">{{ $t('subscriptionRenameOriginalColumn') }}</th>
+                  <th class="text-xs">{{ $t('subscriptionRenameNewColumn') }}</th>
                 </tr>
               </thead>
               <tbody>
@@ -160,21 +111,27 @@
                   v-for="(entry, index) in rows"
                   :key="`${entry.originalTag}-${index}`"
                 >
-                  <td class="text-base-content/70 max-w-0 truncate text-sm">{{ entry.originalTag }}</td>
-                  <td class="max-w-0">
+                  <td class="text-base-content/70 max-w-0 truncate pr-4 text-xs">
+                    {{ entry.originalTag }}
+                    <span
+                      v-if="rateMap.get(entry.originalTag) != null"
+                      class="badge badge-ghost badge-xs ml-1"
+                    >{{ rateMap.get(entry.originalTag) }}×</span>
+                  </td>
+                  <td class="max-w-0 text-xs">
                     <!-- 过滤页签下这条根本不会导入,没有"新名"可言,也不该能改 -->
                     <span
                       v-if="listTab === 'excluded'"
-                      class="text-base-content/40 text-sm"
+                      class="text-base-content/40"
                     >
                       {{ $t('subscriptionPreviewNotImported') }}
                     </span>
                     <!-- 禁用页签:唯一有意义的操作就是把它放回来 -->
                     <span
                       v-else-if="listTab === 'disabled'"
-                      class="flex items-center gap-1"
+                      class="app-inline-gap flex items-center"
                     >
-                      <span class="text-base-content/40 text-sm">{{ $t('subscriptionPreviewNotImported') }}</span>
+                      <span class="text-base-content/40">{{ $t('subscriptionPreviewNotImported') }}</span>
                       <!-- ml-auto:让这颗图标落在和"有效"页那两颗图标同一条右边线上,
                            页签之间来回切时按钮不会跳位置。 -->
                       <button
@@ -184,22 +141,14 @@
                         v-tip="$t('subscriptionNodeEnable')"
                         @click="emit('toggleDisabled', { originalTag: entry.originalTag, disabled: false })"
                       >
-                        <CheckCircleIcon class="h-4 w-4" />
+                        <PowerIcon class="size-3.5" />
                       </button>
                     </span>
                     <span
                       v-else
-                      class="flex items-center gap-1"
+                      class="app-inline-gap flex flex-wrap items-center gap-y-1"
                     >
-                      <ArrowRightIcon class="text-base-content/30 h-3 w-3 shrink-0" />
-                      <!-- 国旗跟着**新名**走:这一列才是最终写进配置的名字,国旗贴在它
-                           前面,一眼就是"这条节点是哪个国家的"。放在原名那列的话,中间
-                           隔着大半个表格,反而看不出对应关系。 -->
-                      <CountryFlag
-                        :code="entry.regionCode || ''"
-                        :size="16"
-                        :title="entry.regionCode || ''"
-                      />
+                      <ArrowRightIcon class="text-base-content/30 size-2.5 shrink-0" />
                       <!-- 没在编辑这一行时,一律显示服务端算出来的最终名字:手工改过的
                            名字也可能被再加工(比如套上订阅名前缀),显示本地存的原始值
                            会和真正写进配置的名字对不上。
@@ -207,50 +156,60 @@
                            的内容顶掉、光标也跳走。 -->
                       <input
                         type="text"
-                        class="input input-sm w-full text-sm font-medium"
+                        class="input input-sm max-w-[360px] min-w-32 flex-1 text-xs! font-medium"
                         :value="editingTag === entry.originalTag ? draft : entry.newTag"
                         @focus="startEdit(entry)"
                         @blur="editingTag = null"
                         @input="onRename(entry, ($event.target as HTMLInputElement).value)"
                       />
-                      <!-- 独立测速:结果就地显示在按钮旁,不另开一列——一列只为几个数字
-                           占掉的宽度,比把数字挤在按钮边上更浪费。
-                           这一格固定宽度且常驻(没测过就写「未测速」):否则有结果的行会把
-                           输入框挤窄,同一列里的文本框宽度参差不齐。 -->
-                      <span
-                        :class="[
-                          'w-16 shrink-0 text-right text-xs whitespace-nowrap',
-                          latencyClass(entry.originalTag),
-                        ]"
-                      >
-                        {{ latencyText(entry.originalTag) }}
-                      </span>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-square btn-sm shrink-0"
-                        :disabled="testingAll || testing.has(entry.originalTag)"
-                        :aria-label="$t('subscriptionLatencyTestOne')"
-                        v-tip="$t('subscriptionLatencyHint')"
-                        @click="testOne(entry.originalTag)"
-                      >
+                      <span class="app-inline-gap ml-auto inline-flex shrink-0 items-center">
+                        <!-- 测速结果:毫秒数按阈值着色;失败显示原因(悬停看详情);没测过留空占位 -->
                         <span
-                          v-if="testing.has(entry.originalTag)"
-                          class="loading loading-spinner loading-xs"
-                        />
-                        <BoltIcon
-                          v-else
-                          class="h-4 w-4"
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-square btn-sm shrink-0 hover:text-error"
-                        :aria-label="$t('subscriptionNodeDisable')"
-                        v-tip="$t('subscriptionNodeDisable')"
-                        @click="emit('toggleDisabled', { originalTag: entry.originalTag, disabled: true })"
-                      >
-                        <NoSymbolIcon class="h-4 w-4" />
-                      </button>
+                          v-tip="latencyTitle(entry.originalTag)"
+                          :class="[
+                            'max-w-28 min-w-[6ch] truncate text-right text-[0.6875rem] tabular-nums',
+                            latency[entry.originalTag] && !latency[entry.originalTag].ok ? 'text-error' : getColorForLatency(latency[entry.originalTag]?.ms ?? 0),
+                          ]"
+                        >{{ latencyText(entry.originalTag) }}</span>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-square btn-sm text-success hover:text-error shrink-0"
+                          :aria-label="$t('subscriptionNodeDisable')"
+                          v-tip="$t('subscriptionNodeDisable')"
+                          @click="emit('toggleDisabled', { originalTag: entry.originalTag, disabled: true })"
+                        >
+                          <PowerIcon class="size-3.5" />
+                        </button>
+                        <!-- 独立测速:点一下测这个节点,测完结果显示在左边 -->
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-square btn-sm shrink-0"
+                          :disabled="!source || testingAll || testing.has(entry.originalTag)"
+                          :aria-label="`${$t('subscriptionLatencyTestOne')}: ${entry.originalTag}`"
+                          v-tip="$t('subscriptionLatencyTestOne')"
+                          @click.stop="testOne(entry.originalTag)"
+                        >
+                          <span
+                            v-if="testingAll || testing.has(entry.originalTag)"
+                            class="loading loading-spinner loading-xs"
+                          />
+                          <BoltIcon
+                            v-else
+                            class="size-3.5"
+                          />
+                        </button>
+                        <!-- 分享:链接由服务端按来源重新解析后生成(含密码的节点配置不经浏览器),弹窗给链接和二维码 -->
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-square btn-sm shrink-0"
+                          :disabled="!source"
+                          :aria-label="`${$t('subscriptionNodeShare')}: ${entry.originalTag}`"
+                          v-tip="$t('subscriptionNodeShare')"
+                          @click.stop="shareNode(entry, index)"
+                        >
+                          <ShareIcon class="size-3.5" />
+                        </button>
+                      </span>
                     </span>
                   </td>
                 </tr>
@@ -260,22 +219,33 @@
         </div>
       </template>
     </template>
+
+    <SubscriptionNodeShareDialog
+      v-model="shareOpen"
+      :node-name="shareName"
+      :link="shareLink"
+      :loading="shareLoading"
+      :error="shareError"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import type { OpenboxLatencyResult, OpenboxRenameOptions, OpenboxSubscriptionPreview, OpenboxSkippedNode } from '@/api/openbox'
-import { testNodeLatency } from '@/api/openbox'
-import CountryFlag from '@/components/common/CountryFlag.vue'
+import type { OpenboxLatencyResult, OpenboxRenameOptions, OpenboxSubscriptionNodeDns, OpenboxSubscriptionPreview, OpenboxSubscriptionUrlEntry, OpenboxSkippedNode } from '@/api/openbox'
+import { shareSubscriptionNode, testNodeLatency } from '@/api/openbox'
+import SubscriptionNodeShareDialog from '@/components/subscription/SubscriptionNodeShareDialog.vue'
+import { getColorForLatency } from '@/helper'
+import { latencyReasonText } from '@/helper/latencyReason'
+import { showNotification } from '@/helper/notification'
 import {
   ArrowRightIcon,
   ArrowUturnLeftIcon,
   BoltIcon,
-  CheckCircleIcon,
   MagnifyingGlassIcon,
-  NoSymbolIcon,
+  PowerIcon,
+  ShareIcon,
 } from '@heroicons/vue/24/outline'
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 const props = defineProps<{
@@ -285,8 +255,10 @@ const props = defineProps<{
   preview: OpenboxSubscriptionPreview | null
   overrides?: Record<string, string>
   // 测速要重新解析订阅,所以要把来源和当前规则一并带上
-  source?: { url?: string; urls?: string[]; content?: string; name?: string } | null
+  source?: { url?: string; urls?: string[]; urlEntries?: OpenboxSubscriptionUrlEntry[]; directSubscription?: boolean; content?: string; name?: string; loginId?: string; userAgent?: string } | null
   renameOptions?: OpenboxRenameOptions
+  // 这份订阅的节点域名专用解析;测速要按同样的解析重新拉订阅
+  nodeDns?: OpenboxSubscriptionNodeDns | null
 }>()
 
 const emit = defineEmits<{
@@ -295,15 +267,39 @@ const emit = defineEmits<{
   toggleDisabled: [{ originalTag: string; disabled: boolean }]
 }>()
 
+// 机场给的节点倍率(登录来源才有),按原名对齐
+const rateMap = computed(() => new Map((props.preview?.nodes || []).map((node) => [node.originalTag, node.rate])))
+
 const overrideCount = computed(() => Object.keys(props.overrides || {}).length)
 
 const { t } = useI18n()
 // 跳过的条目按原因写:插件内核没有 / 字段不合法 / 类型不认识
 const skippedText = (item: OpenboxSkippedNode) => {
   if (item.reason === 'unsupported-plugin') return t('subscriptionSkippedPlugin', { name: item.name, plugin: item.detail || '' })
+  if (item.reason === 'unsupported-transport') return t('subscriptionSkippedTransport', { name: item.name, type: item.type, detail: item.detail || '' })
   if (item.reason === 'invalid') return t('subscriptionSkippedInvalid', { name: item.name, type: item.type, detail: item.detail || '' })
   return t('subscriptionSkippedReason', { name: item.name, type: item.type })
 }
+
+// 跳过的节点不再占预览区一块:列表变了(且非空)就弹一条提示,最多列 5 个,剩下的写「另有 N 个」
+const SKIPPED_PREVIEW_MAX = 5
+watch(
+  () => props.preview?.skipped,
+  (next, prev) => {
+    if (!next?.length || JSON.stringify(next) === JSON.stringify(prev)) return
+    const lines = next.slice(0, SKIPPED_PREVIEW_MAX).map(skippedText)
+    if (next.length > SKIPPED_PREVIEW_MAX) {
+      lines.push(t('subscriptionSkippedPreviewMore', { count: next.length - SKIPPED_PREVIEW_MAX }))
+    }
+    showNotification({
+      content: 'subscriptionSkippedSummary',
+      params: { count: String(next.length), list: lines.join('\n') },
+      type: 'alert-warning',
+      timeout: 10000,
+    })
+  },
+  { immediate: true },
+)
 
 const listTab = ref<'kept' | 'excluded' | 'disabled'>('kept')
 
@@ -329,26 +325,34 @@ const testingAll = ref(false)
 
 const latencyText = (originalTag: string) => {
   const r = latency.value[originalTag]
-  if (!r) return t('subscriptionLatencyUntested')
-  return r.ok ? `${r.ms}ms` : t('subscriptionLatencyFailed')
+  if (!r) return ''
+  return r.ok ? `${r.ms}ms` : latencyReasonText(r.reason)
 }
-const latencyClass = (originalTag: string) => {
+// 悬停显示失败原因加服务端给的具体错误;成功和没测过都不出提示
+const latencyTitle = (originalTag: string) => {
   const r = latency.value[originalTag]
-  // 没测过是"暂无信息",不是坏消息,用最淡的颜色,别和失败抢注意力
-  if (!r) return 'text-base-content/30'
-  if (!r.ok) return 'text-error'
-  const ms = r.ms ?? 0
-  return ms < 200 ? 'text-success' : ms < 500 ? 'text-warning' : 'text-error'
+  if (!r || r.ok) return ''
+  return [latencyReasonText(r.reason), r.error].filter(Boolean).join(' ')
 }
-
+// 单个节点测速失败弹一条提示(名字用预览里显示的新名,没有就用原名);一键测速不逐条弹
+const notifyLatencyFailed = (originalTag: string, reason?: string) => {
+  const name = (props.preview?.preview || []).find((row) => row.originalTag === originalTag)?.newTag || originalTag
+  showNotification({
+    content: 'subscriptionLatencyNodeFailed',
+    params: { name, reason: latencyReasonText(reason || 'error') },
+    type: 'alert-error',
+  })
+}
 const testOne = async (originalTag: string) => {
   if (!props.source || testing.value.has(originalTag)) return
   testing.value = new Set(testing.value).add(originalTag)
   try {
-    const [result] = await testNodeLatency({ ...props.source, renameOptions: props.renameOptions, tags: [originalTag] })
+    const [result] = await testNodeLatency({ ...props.source, renameOptions: props.renameOptions, nodeDns: props.nodeDns, tags: [originalTag] })
     latency.value = { ...latency.value, [originalTag]: result }
+    if (!result.ok) notifyLatencyFailed(originalTag, result.reason)
   } catch {
     latency.value = { ...latency.value, [originalTag]: { ok: false, error: 'request failed' } }
+    notifyLatencyFailed(originalTag, 'error')
   } finally {
     const next = new Set(testing.value)
     next.delete(originalTag)
@@ -365,7 +369,7 @@ const testAll = async () => {
 
   testingAll.value = true
   try {
-    const results = await testNodeLatency({ ...props.source, renameOptions: props.renameOptions, tags })
+    const results = await testNodeLatency({ ...props.source, renameOptions: props.renameOptions, nodeDns: props.nodeDns, tags })
     const next = { ...latency.value }
     tags.forEach((tag, i) => { next[tag] = results[i] })
     latency.value = next
@@ -391,9 +395,49 @@ const startEdit = (entry: { originalTag: string; newTag: string }) => {
   draft.value = entry.newTag
 }
 
-const statusText = computed(() => {
-  if (props.loading && !props.preview) return t('subscriptionPreviewLoading')
-  if (!props.preview) return ''
-  return t('subscriptionPreviewSummary', { count: props.preview.nodes.length })
+// 节点分享。订阅里可能有重名节点,服务端按「原名 + 同名里的第几个」找到那一个;
+// 第几个按当前表里的顺序数(这张表和服务端解析出的节点顺序一致)。
+const shareOpen = ref(false)
+const shareName = ref('')
+const shareLink = ref('')
+const shareLoading = ref(false)
+const shareError = ref('')
+let shareSeq = 0 // 连点两个节点时,只认最后一次的返回
+let unmounted = false
+onBeforeUnmount(() => {
+  unmounted = true
 })
+
+const shareNode = async (entry: { originalTag: string; newTag: string }, index: number) => {
+  if (!props.source) return
+  const occurrence = rows.value.slice(0, index).filter((row) => row.originalTag === entry.originalTag).length
+  // 正在改名的那一行,分享的是还没提交的草稿(和输入框里看到的一致)
+  const shown = editingTag.value === entry.originalTag ? draft.value : entry.newTag
+  const label = shown.trim() || entry.newTag || entry.originalTag
+  const seq = ++shareSeq
+  shareName.value = label
+  shareLink.value = ''
+  shareError.value = ''
+  shareLoading.value = true
+  shareOpen.value = true
+  try {
+    const result = await shareSubscriptionNode({
+      ...props.source,
+      renameOptions: props.renameOptions,
+      nodeDns: props.nodeDns,
+      originalTag: entry.originalTag,
+      occurrence,
+      newTag: label,
+    })
+    if (unmounted || seq !== shareSeq) return
+    shareName.value = result.name || label
+    shareLink.value = result.link
+  } catch (error) {
+    if (unmounted || seq !== shareSeq) return
+    shareError.value = t('subscriptionNodeShareFailed', { message: error instanceof Error ? error.message : String(error) })
+  } finally {
+    if (!unmounted && seq === shareSeq) shareLoading.value = false
+  }
+}
+
 </script>

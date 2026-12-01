@@ -7,11 +7,11 @@
     <template v-slot:title>
       <div
         v-if="useLargeProxyGroupIcon"
-        class="relative flex items-start gap-3"
+        class="relative flex items-center gap-[var(--app-card-space)]"
       >
         <div
           v-if="proxyGroup.icon"
-          class="flex h-13 w-13 shrink-0 items-start justify-center overflow-visible pt-0.5"
+          class="flex shrink-0 items-center justify-center overflow-visible"
         >
           <ProxyIcon
             :icon="proxyGroup.icon"
@@ -30,7 +30,7 @@
                 v-if="isSiteSet"
                 type="button"
                 :class="[
-                  'btn btn-sm bg-base-200 border-base-200 text-base-content/80 hover:text-base-content h-6 min-h-6 shrink-0 cursor-pointer px-2 text-xs font-medium shadow-none',
+                  'btn btn-sm bg-base-200 border-base-200 text-base-content/80 hover:text-base-content h-6 min-h-6 shrink-0 cursor-pointer px-2 text-xs font-medium whitespace-nowrap shadow-none',
                   domainPenetrationHoverClass,
                 ]"
                 @click.stop="openPenetrationDialog(name)"
@@ -40,6 +40,11 @@
               <span class="text-base-content/60 min-w-0 truncate text-xs">
                 {{ typeText }}
               </span>
+              <span
+                v-if="isRejected"
+                v-tip="rejectedTip"
+                class="badge badge-sm badge-error badge-soft shrink-0"
+              >{{ $t('failoverRejected') }}</span>
               <span
                 v-tip="$t('groupNodeCountHint')"
                 class="text-base-content/60 shrink-0 text-xs tabular-nums"
@@ -68,7 +73,7 @@
               @click.stop="handlerLatencyTest"
             />
           </div>
-          <div class="text-base-content/80 @container flex w-full items-center gap-2 pt-0.5 pb-1">
+          <div class="text-base-content/80 @container flex w-full items-center gap-2">
             <div class="min-w-0 flex-1 text-sm">
               <ProxyGroupNow
                 :name="name"
@@ -78,7 +83,7 @@
                  这一行不到 22rem 宽(两列布局、窄屏)就不显示,节点名不让 -->
             <span
               v-if="testMeta"
-              class="text-base-content/60 hidden shrink-0 text-xs whitespace-nowrap tabular-nums @min-[22rem]:inline"
+              class="text-base-content/60 hidden shrink-0 text-xs whitespace-nowrap tabular-nums md:@min-[22rem]:inline"
             >{{ testMeta }}</span>
           </div>
         </div>
@@ -104,7 +109,7 @@
             v-if="isSiteSet"
             type="button"
             :class="[
-              'btn btn-sm bg-base-200 border-base-200 text-base-content/80 hover:text-base-content h-6 min-h-6 shrink-0 cursor-pointer px-2 text-xs font-medium shadow-none',
+              'btn btn-sm bg-base-200 border-base-200 text-base-content/80 hover:text-base-content h-6 min-h-6 shrink-0 cursor-pointer px-2 text-xs font-medium whitespace-nowrap shadow-none',
               domainPenetrationHoverClass,
             ]"
             @click.stop="openPenetrationDialog(name)"
@@ -180,6 +185,7 @@
         <!-- 故障转移组展开:和策略穿透里同一套上下两栏——上栏各主备页签一张卡(点哪张下栏看哪个),
              下栏当前选中页签的明细节点。主备由服务端按检测结果切,节点卡片点了不会改内核的选择 -->
         <template v-if="isFailover">
+          <FailoverStatusBar :group-name="name" />
           <FailoverLaneCards
             :group-name="name"
             :selected-lane-id="selectedLaneId"
@@ -187,7 +193,7 @@
           />
           <div
             v-if="selectedLaneId"
-            class="border-base-300/60 mt-2 border-t pt-2.5"
+            class="border-base-300/60 mt-[var(--app-card-space)] border-t pt-[var(--app-card-space)]"
           >
             <FailoverLaneDetail
               :group-name="name"
@@ -230,7 +236,7 @@ import {
 } from '@/store/settings'
 import { EyeIcon, EyeSlashIcon } from '@heroicons/vue/24/outline'
 import { managedOutbounds, siteSetNames } from '@/store/openboxSiteSets'
-import { failoverCurrentLaneId, failoverLanesOf, failoverLastSwitchText, failoverMembersOf, isFailoverGroup, watchFailoverStatus } from '@/store/openboxFailover'
+import { failoverCurrentLaneId, failoverFailReasons, failoverLanesOf, failoverMembersOf, isFailoverGroup, isFailoverRejected, watchFailoverStatus } from '@/store/openboxFailover'
 import { openPenetrationDialog } from '@/store/proxyGroupRulePenetration'
 import { DARK_THEME, theme } from '@/store/settings'
 import { twMerge } from 'tailwind-merge'
@@ -242,6 +248,7 @@ import ProxiesByProvider from './ProxiesByProvider.vue'
 import ProxiesContent from './ProxiesContent.vue'
 import FailoverLaneCards from './FailoverLaneCards.vue'
 import FailoverLaneDetail from './FailoverLaneDetail.vue'
+import FailoverStatusBar from './FailoverStatusBar.vue'
 import ProxyGroupNow from './ProxyGroupNow.vue'
 import ProxyIcon from './ProxyIcon.vue'
 import ProxyPenetrationSection from './ProxyPenetrationSection.vue'
@@ -253,6 +260,16 @@ const props = defineProps<{
 const proxyGroup = computed(() => proxyMap.value[props.name])
 // 故障转移组:成员是各页签的引用加末尾的兜底拒绝,拒绝不是候选,圆点 / 计数里不算它
 const isFailover = computed(() => isFailoverGroup(props.name))
+// 所有页签都没通过测速、流量被拒绝:标题旁给个「已拒绝」标记
+const isRejected = computed(() => isFailover.value && isFailoverRejected(props.name))
+// 「已拒绝」标记的悬停提示:原来是展开后顶上的两行红字,上游 v0.1.500 挪进了标记的提示里
+const rejectedTip = computed(() => {
+  if (!isRejected.value) return ''
+  const reasons = failoverFailReasons(props.name)
+  return reasons
+    ? `${t('failoverRejectedHint')}\n${t('failoverFailReason', { reasons })}`
+    : t('failoverRejectedHint')
+})
 const allProxies = computed(() => (isFailover.value ? failoverMembersOf(props.name, proxyGroup.value.all ?? []) : proxyGroup.value.all ?? []))
 const { renderProxies } = useRenderProxies(allProxies, props.name)
 // 标题后的「有效 / 总数」
@@ -273,7 +290,23 @@ const { t } = useI18n()
 // 节点管理里的这个组(有就是 Open-Box 自己生成的组,没有就是内核配置里别的出站)
 const managedGroup = computed(() => managedOutbounds.value.find((g) => g.name === props.name))
 // 故障转移组:底层是 selector + 内部 urltest 子组,但对用户它是「故障转移」,不显示成手动组
-const typeText = computed(() => (isFailover.value ? t('groupType_failover_short') : proxyGroup.value.type))
+// 上游 v0.1.494:组类型统一走本地化(手动选择 / 自动优选 / 负载均衡 / 故障转移),
+// 以前只有 failover 翻译、其余直接显示后端的英文 type。
+// 映射表照上游:selector/select 同一档、fallback/failover 同一档,且**统一用 _short 那套短名**。
+const GROUP_TYPE_SHORT: Record<string, string> = {
+  selector: 'groupType_selector_short',
+  select: 'groupType_selector_short',
+  urltest: 'groupType_urltest_short',
+  loadbalance: 'groupType_loadbalance_short',
+  fallback: 'groupType_failover_short',
+  failover: 'groupType_failover_short',
+}
+const typeText = computed(() => {
+  // 上游 de(type, { failover }):故障转移组底层 type 是 selector,failover 标记优先
+  if (isFailover.value) return t('groupType_failover_short')
+  const key = GROUP_TYPE_SHORT[String(proxyGroup.value.type ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '')]
+  return key ? t(key) : proxyGroup.value.type
+})
 // 故障转移组展开后上栏选的页签:没点过就是内核此刻在的那个
 const pickedLaneId = ref<string | null>(null)
 const failoverLanes = computed(() => (isFailover.value ? failoverLanesOf(props.name, proxyMap.value) ?? [] : []))
@@ -290,8 +323,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   releaseStatus?.()
 })
-// 自动择优组和故障转移组都显示实际检测间隔、容差及最近切换信息;
-// 手动组没有这两项
+// 自动择优组和故障转移组都显示实际检测间隔和容差;手动组没有这两项
 const intervalText = (interval: string) => {
   const m = /^(\d+)(m|s)$/.exec(interval)
   if (!m) return interval
@@ -301,9 +333,7 @@ const testMeta = computed(() => {
   const g = managedGroup.value
   if (!g || (g.type !== 'urltest' && g.type !== 'failover')) return ''
   const interval = g.interval || '300s'
-  const base = `${t('groupInterval')} ${intervalText(interval)} · ${t('groupTolerance')} ${g.tolerance ?? 100} ${t('groupUnitMs')}`
-  const lastSwitch = g.type === 'failover' ? failoverLastSwitchText(props.name, failoverLanes.value) : ''
-  return lastSwitch ? `${base} · ${lastSwitch}` : base
+  return `${t('groupInterval')} ${intervalText(interval)} · ${t('groupTolerance')} ${g.tolerance ?? 100} ${t('groupUnitMs')}`
 })
 
 const hiddenGroup = computed({
@@ -321,9 +351,11 @@ const titleIconSize = computed(() => Math.max(proxyGroupIconSize.value, 46))
 
 // 「域名穿透」只给站点集(它们才有自己的匹配规则);节点组的成员是节点,没有域名可穿
 const isSiteSet = computed(() => siteSetNames.value.has(props.name))
+// hover 底色对齐上游的 --app-interactive-hover(亮色 #f1ead6 / 暗色 #264b3d)。
+// 这里用具体色值而不是 CSS 变量,与 main 现有写法一致;改主题色时这两处要一起改。
 const domainPenetrationHoverClass = computed(() =>
   theme.value === DARK_THEME
-    ? 'hover:!bg-[#4b4428] hover:!border-base-content/[0.16]'
+    ? 'hover:!bg-[#264b3d] hover:!border-base-content/[0.16]'
     : 'hover:!bg-[#f1ead6] hover:!border-base-content/[0.16]',
 )
 

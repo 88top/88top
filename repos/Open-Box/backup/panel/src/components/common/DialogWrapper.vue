@@ -5,6 +5,7 @@
         v-show="isOpen"
         ref="backdropRef"
         class="modal modal-open"
+        :class="modalClass"
         role="dialog"
         aria-modal="true"
         :aria-labelledby="title ? 'dialog-title' : undefined"
@@ -21,8 +22,9 @@
           class="modal-box bg-base-100 relative overflow-hidden p-0"
           :class="[
             blurIntensity < 5 && 'backdrop-blur-sm!',
+            'flex max-h-[90dvh] flex-col max-md:max-h-[70dvh]',
             mobileFullscreen &&
-              'max-md:h-dvh max-md:min-h-dvh max-md:w-screen max-md:max-w-none max-md:rounded-none max-md:m-0',
+              'h-[90dvh] max-md:h-dvh max-md:max-h-dvh max-md:min-h-dvh max-md:w-screen max-md:max-w-none max-md:rounded-none max-md:m-0',
             boxClass,
           ]"
           @click.stop
@@ -30,7 +32,7 @@
           <div
             v-if="(title || slots['title-left']) && isOpen"
             id="dialog-title"
-            class="border-base-content/10 relative flex items-center gap-2 border-b px-4 py-2 text-base font-bold"
+            class="after:border-base-content/10 relative flex shrink-0 items-center gap-2 app-card-inset text-base font-semibold after:pointer-events-none after:absolute after:inset-x-[var(--app-card-space)] after:bottom-0 after:border-b"
             :class="headerClass"
           >
             <slot name="title-left" />
@@ -40,24 +42,37 @@
             <slot name="title-right" />
             <button
               type="button"
-              class="btn btn-circle btn-ghost btn-xs absolute top-1/2 right-2 -translate-y-1/2"
+              class="btn btn-circle btn-ghost btn-xs absolute top-1/2 right-[var(--app-card-space)] -translate-y-1/2"
               aria-label="close"
               @click="close"
             >
               <XMarkIcon class="h-4 w-4" />
             </button>
           </div>
+          <!-- 工具栏(可选):页签这类要固定在内容区上面的东西,内容多了只滚下面的内容区 -->
+          <div
+            v-if="slots.toolbar && isOpen"
+            class="dialog-toolbar max-h-[40dvh] min-h-0 shrink-0 overflow-y-auto overscroll-contain px-[var(--app-card-space)] pt-[var(--app-card-space)]"
+          >
+            <slot name="toolbar" />
+          </div>
           <div
             v-if="isOpen"
             :class="[
-              mobileFullscreen
-                ? 'h-[calc(100dvh-3rem)] max-h-[calc(100dvh-3rem)] overflow-hidden'
-                : 'max-h-[90dvh] overflow-y-auto max-md:max-h-[70dvh]',
-              noPadding ? 'p-0' : 'p-4',
+              'dialog-content min-h-0 flex-1 overflow-y-auto overscroll-contain',
+              noPadding ? 'p-0' : 'app-card-inset',
               contentClass,
             ]"
           >
             <slot />
+          </div>
+          <!-- 底栏(可选):取消 / 保存这类按钮固定在内容区下面,内容多了只滚内容 -->
+          <div
+            v-if="slots.footer && isOpen"
+            class="before:border-base-content/10 relative flex shrink-0 items-center justify-end gap-2 app-card-inset before:pointer-events-none before:absolute before:inset-x-[var(--app-card-space)] before:top-0 before:border-t"
+            :class="footerClass"
+          >
+            <slot name="footer" />
           </div>
         </div>
       </div>
@@ -73,9 +88,11 @@ import { useSlots } from 'vue'
 const isOpen = defineModel<boolean>()
 defineProps<{
   noPadding?: boolean
+  modalClass?: string
   boxClass?: string
   contentClass?: string
   headerClass?: string
+  footerClass?: string
   title?: string
   mobileFullscreen?: boolean
 }>()

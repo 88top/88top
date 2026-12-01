@@ -1,10 +1,9 @@
+import type { OpenboxNodePorts } from '@/api/openbox'
+import { fetchProfile } from '@/api/openbox'
 import { nodeGroups, policyGroups, renderGroups } from '@/composables/proxies'
 import { useCtrlsBar } from '@/composables/useCtrlsBar'
 import { PROXY_SORT_TYPE, PROXY_TAB_TYPE } from '@/constant'
 import { getMinCardWidth, isMiddleScreen } from '@/helper/utils'
-import { showNotification } from '@/helper/notification'
-import { loadNodeScores, nodeScore } from '@/store/nodeScore'
-import { queueNodeBandwidth } from '@/api/openbox'
 import {
   openboxSubscriptions,
   refreshAllOpenboxSubscriptions,
@@ -29,20 +28,21 @@ import {
 } from '@/store/settings'
 import {
   ArrowPathIcon,
-  ArrowPathRoundedSquareIcon,
   BoltIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   RectangleStackIcon,
   RssIcon,
+  LinkIcon,
   ServerIcon,
   WrenchScrewdriverIcon,
 } from '@heroicons/vue/24/outline'
 import { isEmpty } from 'lodash'
-import { computed, defineComponent, ref } from 'vue'
+import { computed, defineComponent, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import DialogWrapper from '../common/DialogWrapper.vue'
 import TextInput from '../common/TextInput.vue'
+import NodePortDrawer from '../proxies/NodePortDrawer.vue'
 import PolicyDisplayOrder from '../proxies/PolicyDisplayOrder.vue'
 
 // 三个页签各自的图标(策略 / 节点 / 订阅)
@@ -69,6 +69,24 @@ export default defineComponent({
     const isUpgrading = ref(false)
     const isAllLatencyTesting = ref(false)
     const settingsModel = ref(false)
+    // 节点端口抽屉(低频功能,放在节点页工具条而不是新开一级页签)
+    const nodePortOpen = ref(false)
+    const nodePorts = ref<OpenboxNodePorts | undefined>(undefined)
+    const loadNodePorts = async () => {
+      try {
+        const p = await fetchProfile()
+        nodePorts.value = p.nodePorts
+      } catch {
+        // 取不到就按空处理,抽屉里会显示"还没有节点端口"
+      }
+    }
+    watch(nodePortOpen, (v) => {
+      if (v) void loadNodePorts()
+    })
+    // 进节点页先读一次,让工具条按钮反映当前启用状态
+    onMounted(() => {
+      void loadNodePorts()
+    })
     const { isLargeCtrlsBar } = useCtrlsBar()
 
     // 订阅标签下的「全部刷新」现在刷的是 Open-Box 订阅,不再是 Clash provider——
@@ -81,66 +99,6 @@ export default defineComponent({
         await fetchProxies()
       } finally {
         isUpgrading.value = false
-      }
-    }
-
-    // 上游 v0.1.494:右上角「刷新评分」。做法 = 先测一轮延迟(评分依赖延时),
-    // 再强制重拉一次评分表(绕过 30 秒 TTL),让标签上的分数立刻跟着更新。
-    const isScoreRefreshing = ref(false)
-    const handlerClickRefreshScore = async () => {
-      if (isScoreRefreshing.value) return
-      isScoreRefreshing.value = true
-      const all = t('groupFilterAllNodes')
-      try {
-        // 第一步:重测延迟(评分的主项),同时把评分表强制重拉一次
-        showNotification({ content: 'nodeScoreRefreshStarted', params: { name: all }, type: 'alert-info', timeout: 2000 })
-        await allProxiesLatencyTest()
-
-        // 第二步:给这一页渲染的节点排队一次带宽复测 —— 带宽是评分里权重最大的一项,
-        // 不重测的话分数只能是「暂估」,与上游「刷新评分会排队带宽」的行为一致
-        const names = (proxiesTabShow.value === PROXY_TAB_TYPE.NODE ? nodeGroups.value : renderGroups.value)
-          .flatMap((g) => (g.all ?? []).map((p) => p.name))
-          .filter((n, i, arr) => n && arr.indexOf(n) === i)
-
-        let queued = 0
-        for (const n of names) {
-          try {
-            const r = await queueNodeBandwidth(n)
-            if ((r.queued ?? 0) > 0) {
-              queued += 1
-            }
-          } catch {
-            // 单个节点排队失败不影响整体,继续排下一个
-          }
-        }
-
-        await loadNodeScores(true)
-        // 上游 v0.1.500 的口径:排了带宽就提示「已排队、分数稍后更新」(info),没排就是「已刷新」(success)。
-        // 只一次提示,不再额外轮询队列补第二条——上游没有这种二次提示。
-        this_scope: {
-          // 上游还有第三种情形:延迟测完了,但这批节点一个都没进评分表(测速没通过 / 内核没给结果),
-          // 这时提示「已刷新节点评分」是假的,要用 nodeScoreRefreshUnavailable 说清「延迟检测未通过」。
-          if (names.length > 0) {
-            const anyScored = names.some((n) => nodeScore(n) !== null)
-            if (!anyScored) {
-              showNotification({ content: 'nodeScoreRefreshUnavailable', params: { name: all }, type: 'alert-warning', timeout: 8000 })
-              break this_scope
-            }
-          }
-          if (queued > 0) {
-            showNotification({ content: 'nodeScoreRefreshQueued', params: { name: all }, type: 'alert-info' })
-          } else {
-            showNotification({ content: 'nodeScoreRefreshDone', params: { name: all }, type: 'alert-success' })
-          }
-        }
-      } catch (err) {
-        showNotification({
-          content: 'nodeScoreRefreshFailed',
-          params: { message: err instanceof Error ? err.message : String(err) },
-          type: 'alert-error',
-        })
-      } finally {
-        isScoreRefreshing.value = false
       }
     }
 
@@ -298,22 +256,6 @@ export default defineComponent({
         </button>
       )
 
-      // 上游 v0.1.494:右上角刷新评分(测一轮延迟 + 强制重拉评分表)
-      const refreshScore = proxiesTabShow.value !== PROXY_TAB_TYPE.PROVIDER && (
-        <button
-          class="btn btn-circle btn-sm"
-          aria-label={t('nodeScoreRefresh')}
-          title={t('nodeScoreRefresh')}
-          onClick={handlerClickRefreshScore}
-        >
-          {isScoreRefreshing.value ? (
-            <span class="loading loading-spinner loading-sm"></span>
-          ) : (
-            <ArrowPathRoundedSquareIcon class="h-4 w-4" />
-          )}
-        </button>
-      )
-
       const toggleCollapseAll = (
         <button
           class={[
@@ -349,6 +291,34 @@ export default defineComponent({
 
       const searchSection = <div class={['flex min-w-0 flex-1 items-center']}>{searchInput}</div>
 
+      // 节点端口:样式和同一排的其他按钮保持一致(不再因启用变绿),启用状态与已开条数放在悬停提示里,点开抽屉改细节。
+      // 不在按钮上做「一键开关」——那会绕过抽屉里的监听/认证校验,
+      // 监听 0.0.0.0 且没认证时直接打开等于把节点暴露出去。
+      const nodePortButton = (
+        <>
+          <button
+            class="btn btn-sm app-inline-gap"
+            aria-label={nodePorts.value?.enabled ? t('nodePortOn') : t('nodePortOff')}
+            title={
+              nodePorts.value?.enabled
+                ? t('nodePortOnWithCount', {
+                    count: nodePorts.value?.entries?.filter((e) => e.enabled).length ?? 0,
+                  })
+                : t('nodePortOffHint')
+            }
+            onClick={() => (nodePortOpen.value = true)}
+          >
+            <LinkIcon class="h-4 w-4" />
+            <span class="max-sm:hidden">{t('nodePort')}</span>
+          </button>
+          <NodePortDrawer
+            v-model={nodePortOpen.value}
+            nodePorts={nodePorts.value}
+            onSaved={() => void loadNodePorts()}
+          />
+        </>
+      )
+
       const settingsModal = (
         <>
           <button
@@ -362,50 +332,52 @@ export default defineComponent({
             title={t('proxySettings')}
             boxClass="w-full max-w-2xl"
           >
-            <div class="flex flex-col gap-4 text-sm">
-              <div class="flex items-center gap-2">
-                {t('proxyNodeSortBy')}
-                {sort}
-              </div>
-              {hasSmartGroup.value && (
-                <div class="flex items-center gap-2">
-                  {t('useSmartGroupSort')}
+            <div class="app-card-gap flex flex-col text-sm">
+              <div class="app-card-gap grid grid-cols-1 sm:grid-cols-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  {t('proxyNodeSortBy')}
+                  {sort}
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  {t('groupProxiesByProvider')}
                   <input
-                    class="toggle"
                     type="checkbox"
-                    v-model={useSmartGroupSort.value}
+                    class="toggle"
+                    v-model={groupProxiesByProvider.value}
                   />
                 </div>
-              )}
-              <div class="flex items-center gap-2">
-                {t('groupProxiesByProvider')}
-                <input
-                  type="checkbox"
-                  class="toggle"
-                  v-model={groupProxiesByProvider.value}
-                />
-              </div>
-              <div class="flex items-center gap-2">
-                {t('minProxyCardWidth')}
-                <div class="join">
-                  <input
-                    class="input input-sm join-item w-20"
-                    type="number"
-                    v-model={minProxyCardWidth.value}
-                  />
-                  <button
-                    class="btn join-item btn-sm"
-                    onClick={handlerResetProxyCardWidth}
-                  >
-                    {t('reset')}
-                  </button>
+                <div class="flex flex-wrap items-center gap-2">
+                  {t('minProxyCardWidth')}
+                  <div class="join">
+                    <input
+                      class="input input-sm join-item w-20"
+                      type="number"
+                      v-model={minProxyCardWidth.value}
+                    />
+                    <button
+                      class="btn join-item btn-sm"
+                      onClick={handlerResetProxyCardWidth}
+                    >
+                      {t('reset')}
+                    </button>
+                  </div>
                 </div>
+                {hasSmartGroup.value && (
+                  <div class="flex flex-wrap items-center gap-2">
+                    {t('useSmartGroupSort')}
+                    <input
+                      class="toggle"
+                      type="checkbox"
+                      v-model={useSmartGroupSort.value}
+                    />
+                  </div>
+                )}
               </div>
               {/* 策略的显示顺序(可拖)与命中顺序(只看)并排;弹窗开着时才渲染,免得每次
                   刷代理页都跟着重算 */}
               {settingsModel.value && (
                 <>
-                  <div class="divider my-0" />
+                  <div class="border-base-content/10 border-t" />
                   <PolicyDisplayOrder />
                 </>
               )}
@@ -424,10 +396,10 @@ export default defineComponent({
             {searchSection}
             <div class="ml-auto flex shrink-0 items-center gap-2">
               {moveRefreshToSecondRow && upgradeAllIcon}
+              {nodePortButton}
               {settingsModal}
               {toggleCollapseAll}
               {latencyTestAll}
-              {refreshScore}
             </div>
           </div>
         </div>
@@ -436,10 +408,10 @@ export default defineComponent({
           {tabs}
           {searchSection}
           {upgradeAllIcon}
+          {nodePortButton}
           {settingsModal}
           {toggleCollapseAll}
           {latencyTestAll}
-          {refreshScore}
         </div>
       )
 

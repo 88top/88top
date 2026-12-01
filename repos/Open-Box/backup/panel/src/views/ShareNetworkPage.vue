@@ -8,7 +8,7 @@
     >
       <button
         type="button"
-        class="btn btn-circle btn-sm"
+        class="btn btn-primary btn-circle btn-sm"
         v-tip="$t('serverAdd')"
         :aria-label="$t('serverAdd')"
         @click="openCreate"
@@ -21,7 +21,7 @@
       class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
       :style="padding"
     >
-      <div class="flex flex-col gap-2 px-2 md:py-2">
+      <div class="flex flex-col app-page-content app-card-gap">
         <div
           v-if="loading"
           class="card"
@@ -33,11 +33,18 @@
 
         <div
           v-else-if="!servers.length"
-          class="card"
+          class="flex flex-col items-center gap-3 py-14 text-center"
         >
-          <div class="app-card-inset text-base-content/50 text-sm">
-            {{ $t('serverEmpty') }}
-          </div>
+          <ShareIcon class="text-base-content/30 h-10 w-10" />
+          <p class="text-base-content/60 text-sm">{{ $t('serverEmpty') }}</p>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            @click="openCreate"
+          >
+            <PlusIcon class="h-4 w-4" />
+            {{ $t('serverAdd') }}
+          </button>
         </div>
 
         <!-- 拖拽排序:内核里的入站顺序跟着它 -->
@@ -128,6 +135,7 @@
       v-model="dialogOpen"
       :server="editing"
       :used-ports="usedPorts"
+      :outbound-options="outboundOptions"
       @saved="onSaved"
     />
   </div>
@@ -135,10 +143,12 @@
 
 <script setup lang="ts">
 import {
+  fetchNodeGroups,
   fetchProfile,
   saveProfile,
   type OpenboxServer,
   type OpenboxServerProtocol,
+  type OpenboxUserGroup,
 } from '@/api/openbox'
 import StatusBadge from '@/components/common/StatusBadge.vue'
 import ServerEditDialog from '@/components/share/ServerEditDialog.vue'
@@ -152,17 +162,43 @@ import {
   PencilSquareIcon,
   PlusIcon,
   PowerIcon,
+  ShareIcon,
   TrashIcon,
 } from '@heroicons/vue/24/outline'
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import Draggable from 'vuedraggable'
 
+const { t } = useI18n()
 const { padding } = usePaddingForViews({ offsetTop: 0, offsetBottom: 0 })
 
 const servers = ref<OpenboxServer[]>([])
 const loading = ref(true)
 const dialogOpen = ref(false)
 const editing = ref<OpenboxServer | null>(null)
+
+// 出口候选:内置直连 / 拒绝(用它们当前的名字)、启用的节点组、单个节点(带订阅名)。
+// 每次打开弹窗都重新取一遍,订阅或节点组刚改过也能选到最新的
+const groups = ref<OpenboxUserGroup[]>([])
+const availableNodes = ref<Array<{ name: string; subscription: string }>>([])
+const outboundOptions = computed(() => ({
+  builtin: groups.value.filter((g) => g.kind && g.enabled !== false).map((g) => g.name),
+  groups: groups.value.filter((g) => !g.kind && g.enabled !== false).map((g) => g.name),
+  nodes: availableNodes.value,
+}))
+const loadOutboundOptions = async () => {
+  try {
+    const g = await fetchNodeGroups()
+    groups.value = g.groups || []
+    availableNodes.value = g.availableNodes || []
+  } catch (error) {
+    showNotification({
+      content: 'routingLoadFailed',
+      params: { message: error instanceof Error ? error.message : String(error) },
+      type: 'alert-error',
+    })
+  }
+}
 
 const PROTOCOL_LABEL: Record<OpenboxServerProtocol, string> = {
   shadowsocks: 'Shadowsocks',
@@ -208,10 +244,12 @@ const persist = async (next: OpenboxServer[]) => {
 }
 
 const openCreate = () => {
+  void loadOutboundOptions()
   editing.value = null
   dialogOpen.value = true
 }
 const openEdit = (s: OpenboxServer) => {
+  void loadOutboundOptions()
   editing.value = s
   dialogOpen.value = true
 }
@@ -228,6 +266,7 @@ const toggle = (s: OpenboxServer) => {
   )
 }
 const remove = (s: OpenboxServer) => {
+  if (!window.confirm(t('serverDeleteConfirm', { name: s.name }))) return
   void persist(servers.value.filter((x) => x.id !== s.id))
 }
 const copyText = async (text: string) => {

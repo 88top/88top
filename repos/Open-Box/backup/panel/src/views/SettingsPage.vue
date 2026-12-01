@@ -6,42 +6,54 @@
       @menu-click="handleTabClick"
     />
 
-    <!-- 「面板设置」仍是一列堆叠的卡片,分组与顺序由 settingsMenuOrder 决定、可在
+    <!-- 「常用设置」仍是一列堆叠的卡片,分组与顺序由 settingsMenuOrder 决定、可在
          齿轮里的可见性弹窗中调整——这部分和改版前一致,只是它们从"顶部页签各占一格"
          变成了同一个页签里的若干张卡片。 -->
     <div
-      v-if="activeTab === SETTINGS_TAB.panel"
-      ref="scrollContainerRef"
-      class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+      v-tab-content="activeTab"
+      class="flex min-h-0 flex-1 flex-col"
     >
       <div
-        class="grid grid-cols-1 gap-2 p-2"
-        :style="padding"
+        v-if="activeTab === SETTINGS_TAB.panel"
+        ref="scrollContainerRef"
+        class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
       >
-        <div class="flex flex-col gap-2">
-          <div
-            v-for="item in panelSections"
-            :key="item.key"
-            :id="`item-${item.key}`"
-            :data-key="item.key"
-            class="card"
-          >
-            <component :is="item.component" />
+        <div
+          class="grid grid-cols-1 app-page-content app-card-gap"
+          :style="padding"
+        >
+          <div class="flex flex-col app-card-gap">
+            <div
+              v-for="item in panelSections"
+              :key="item.key"
+              :id="`item-${item.key}`"
+              :data-key="item.key"
+              class="card"
+            >
+              <component :is="item.component" />
+            </div>
+            <!-- 测试站点:概览「站点延迟」测哪几个站,自成一张卡片,固定排在最后 -->
+            <div
+              id="item-testSites"
+              class="card"
+            >
+              <SiteLatencySettings />
+            </div>
           </div>
         </div>
       </div>
-    </div>
 
-    <!-- 其余三个页签直接装载原来的整页组件。它们各自带着自己的滚动容器与工具栏,
-         塞进上面那种 .card 里会套出两层滚动条,所以这里让它们自己撑满剩余高度。 -->
-    <div
-      v-else
-      class="min-h-0 flex-1 overflow-hidden"
-    >
-      <component
-        :is="activeTabComponent"
-        v-bind="activeTabProps"
-      />
+      <!-- 其余三个页签直接装载原来的整页组件。它们各自带着自己的滚动容器与工具栏,
+           塞进上面那种 .card 里会套出两层滚动条,所以这里让它们自己撑满剩余高度。 -->
+      <div
+        v-else
+        class="min-h-0 flex-1 overflow-hidden"
+      >
+        <component
+          :is="activeTabComponent"
+          v-bind="activeTabProps"
+        />
+      </div>
     </div>
   </div>
 </template>
@@ -50,11 +62,14 @@
 import GeneralSettings from '@/components/settings/GeneralSettings.vue'
 import ProxiesSettings from '@/components/settings/ProxiesSettings.vue'
 import SettingsMenu from '@/components/settings/SettingsMenu.vue'
+import SiteLatencySettings from '@/components/settings/SiteLatencySettings.vue'
 import { usePaddingForViews } from '@/composables/paddingViews'
 import { isSettingVisible } from '@/composables/settings'
 import { SETTINGS_MENU_KEY, SETTINGS_TAB } from '@/constant'
 import { settingsMenuOrder } from '@/store/settings'
+import ClientAppPage from '@/views/ClientAppPage.vue'
 import ClientRoutingPage from '@/views/ClientRoutingPage.vue'
+import ChainProxiesPage from '@/views/ChainProxiesPage.vue'
 import KernelPage from '@/views/KernelPage.vue'
 import DnsPage from '@/views/DnsPage.vue'
 import RoutingPage from '@/views/RoutingPage.vue'
@@ -65,10 +80,12 @@ import {
   ServerStackIcon,
   DevicePhoneMobileIcon,
   HomeIcon,
+  LinkIcon,
   MapIcon,
   RectangleStackIcon,
   RssIcon,
   ShareIcon,
+  Squares2X2Icon,
 } from '@heroicons/vue/24/outline'
 import { useStorage } from '@vueuse/core'
 import type { Component } from 'vue'
@@ -87,13 +104,15 @@ const route = useRoute()
 // 订阅管理 / 节点管理 各是一个一级页签(同一个 SubscriptionsPage,靠 tab 属性切内容),
 // 不再套一层「订阅与节点」再分子页签。
 const tabItems: { key: SETTINGS_TAB; label: string; icon: Component }[] = [
-  { key: SETTINGS_TAB.panel, label: 'zashboardSettings', icon: HomeIcon },
   { key: SETTINGS_TAB.subscriptions, label: 'subscriptionsManageTab', icon: RssIcon },
   { key: SETTINGS_TAB.groups, label: 'groupsTab', icon: RectangleStackIcon },
   { key: SETTINGS_TAB.routing, label: 'routingSettings', icon: MapIcon },
   { key: SETTINGS_TAB.clients, label: 'clientRoutingTab', icon: DevicePhoneMobileIcon },
+  { key: SETTINGS_TAB.chain, label: 'chainProxyTab', icon: LinkIcon },
   { key: SETTINGS_TAB.share, label: 'shareNetworkTab', icon: ShareIcon },
+  { key: SETTINGS_TAB.apps, label: 'clientAppsTab', icon: Squares2X2Icon },
   { key: SETTINGS_TAB.dns, label: 'dnsSettingsTab', icon: ServerStackIcon },
+  { key: SETTINGS_TAB.panel, label: 'zashboardSettings', icon: HomeIcon },
   { key: SETTINGS_TAB.kernel, label: 'kernelSettings', icon: CpuChipIcon },
 ]
 
@@ -102,6 +121,8 @@ const TAB_COMPONENTS: Partial<Record<SETTINGS_TAB, Component>> = {
   [SETTINGS_TAB.groups]: SubscriptionsPage,
   [SETTINGS_TAB.routing]: RoutingPage,
   [SETTINGS_TAB.clients]: ClientRoutingPage,
+  [SETTINGS_TAB.chain]: ChainProxiesPage,
+  [SETTINGS_TAB.apps]: ClientAppPage,
   [SETTINGS_TAB.kernel]: KernelPage,
   [SETTINGS_TAB.dns]: DnsPage,
   [SETTINGS_TAB.share]: ShareNetworkPage,
@@ -137,9 +158,9 @@ const handleTabClick = (key: string) => {
   activeTab.value = key as SETTINGS_TAB
 }
 
-// 滚到面板设置里的某一组。代理页/连接页的「设置」入口是带 ?scrollTo= 跳过来的
+// 滚到常用设置里的某一组。代理页/连接页的「设置」入口是带 ?scrollTo= 跳过来的
 // (见 ProxiesCtrl / ConnectionCtrl),改版后那几组卡片不再各占一个页签,所以要先
-// 切回面板设置页签,等卡片渲染出来再滚——否则元素还不在 DOM 里,滚了个寂寞。
+// 切回常用设置页签,等卡片渲染出来再滚——否则元素还不在 DOM 里,滚了个寂寞。
 const scrollToSection = async (key: SETTINGS_MENU_KEY) => {
   activeTab.value = SETTINGS_TAB.panel
   await nextTick()

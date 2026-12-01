@@ -8,9 +8,14 @@
   >
     <!-- 页签靠左、各自按内容取宽,不两端拉伸;右侧 #settings-header-actions 是各页签
          把自己的操作按钮(添加订阅、自动分组…)Teleport 过来的位置,位置固定在右上角 -->
-    <div class="flex w-full items-center gap-2">
+    <div class="app-inline-gap flex w-full items-center">
       <ul
-        class="menu menu-horizontal settings-menu-list scrollbar-hidden flex min-w-0 flex-1 flex-nowrap gap-2 overflow-x-auto bg-transparent p-0"
+        ref="listRef"
+        v-segmented="{ active: '.menu-active', variant: 'menu' }"
+        class="menu menu-horizontal settings-menu-list scrollbar-hidden app-inline-gap flex min-w-0 flex-1 flex-nowrap overflow-x-auto bg-transparent p-0"
+        :style="fadeStyle"
+        @scroll.passive="updateFade"
+        @wheel="onWheel"
       >
         <li
           v-for="item in menuItems"
@@ -30,16 +35,31 @@
               :is="item.icon"
               class="h-5 w-5 shrink-0"
             />
-            <span class="hidden truncate text-sm md:block">
+            <!-- 窄屏上只画图标,但**当前选中的那一项要把字显示出来**(上游就是这样:选中的页签展开成
+                 图标 + 文案,其余保持 44px 正方形),不然手机上只剩一排图标,不知道自己在哪一页 -->
+            <span
+              class="truncate text-sm"
+              :class="activeMenuKey === item.key ? 'block' : 'hidden md:block'"
+            >
               {{ $t(item.label) }}
             </span>
           </button>
         </li>
       </ul>
+      <!-- 窄屏专用:页签行右侧的小工具(连接页放「活跃 / 已关闭」页签、日志页放级别和按钮)。
+           只有页面传了 mobile-actions 插槽才渲染,显不显示由页面自己的样式决定,和上游 v0.1.413 一致 -->
+      <div
+        v-if="$slots['mobile-actions']"
+        class="settings-menu-mobile-actions"
+      >
+        <slot name="mobile-actions" />
+      </div>
       <div
         id="settings-header-actions"
         class="ml-auto flex shrink-0 items-center gap-2"
-      />
+      >
+        <slot />
+      </div>
     </div>
   </div>
 </template>
@@ -47,7 +67,7 @@
 <script setup lang="ts">
 import { useCtrlsBar } from '@/composables/useCtrlsBar'
 import type { Component } from 'vue'
-import { ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 // key 故意放宽成 string:这个条形菜单原本只服务于面板设置内部的分组
 // (SETTINGS_MENU_KEY),现在改为驱动设置页的一级页签(SETTINGS_TAB)。两者是不同
@@ -58,10 +78,16 @@ type MenuItem = {
   icon: Component
 }
 
-const props = defineProps<{
-  menuItems: MenuItem[]
-  activeMenuKey: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    menuItems: MenuItem[]
+    activeMenuKey: string
+    // 页面内容的上边距要跟着谁走:默认跟着这条页签栏;页签栏里嵌了控制栏(连接页)时,
+    // 由控制栏自己去量,这里就别再量一遍
+    trackControls?: boolean
+  }>(),
+  { trackControls: true },
+)
 
 const emit = defineEmits<{
   (e: 'menu-click', key: string): void
@@ -70,7 +96,9 @@ const emit = defineEmits<{
 const menuRef = ref<HTMLDivElement>()
 const menuItemRefs = ref(new Map<string, HTMLButtonElement>())
 
-useCtrlsBar()
+if (props.trackControls) {
+  useCtrlsBar()
+}
 
 const setMenuItemRef = (el: HTMLButtonElement | null, key: string) => {
   if (!el) {
@@ -89,15 +117,70 @@ const handleMenuClick = (key: string) => {
   emit('menu-click', key)
 }
 
-// 当前页签滚进可视区(手机上从别处跳过来时,页签可能在屏幕外)
+// 页签条两端的渐隐遮罩:左边滚出去了就左边渐隐,右边还有就右边渐隐,提示还能继续滑
+const listRef = ref<HTMLUListElement>()
+
+// 把当前页签滚到页签条(ul)的正中间——只滚这一条,不用 scrollIntoView(它会连外层容器一起滚)。
+// 最后几个页签(DNS / 后端设置)滚不到中间,浏览器会把 scrollLeft 夹在最大值,自然靠右停住,
+// 右端和右上角的操作按钮对齐;算法和上游 v0.1.396 一致
+const centerActiveTab = (key: string, behavior: ScrollBehavior = 'smooth') => {
+  const list = listRef.value
+  const item = menuItemRefs.value.get(key)
+  if (!list || !item) return
+  const listRect = list.getBoundingClientRect()
+  const itemRect = item.getBoundingClientRect()
+  const delta = itemRect.left + itemRect.width / 2 - (listRect.left + listRect.width / 2)
+  if (Math.abs(delta) > 1) list.scrollBy({ left: delta, behavior })
+}
+
 watch(
   () => props.activeMenuKey,
-  (key) => {
-    const el = menuItemRefs.value.get(key)
-    el?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
-  },
+  (key) => centerActiveTab(key),
   { flush: 'post' },
 )
+
+const fadeLeft = ref(false)
+const fadeRight = ref(false)
+const FADE_PX = 28
+const updateFade = () => {
+  const el = listRef.value
+  if (!el) return
+  fadeLeft.value = el.scrollLeft > 1
+  fadeRight.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+}
+const fadeStyle = computed(() => {
+  if (!fadeLeft.value && !fadeRight.value) return undefined
+  const left = fadeLeft.value ? `transparent 0, #000 ${FADE_PX}px` : '#000 0'
+  const right = fadeRight.value ? `#000 calc(100% - ${FADE_PX}px), transparent 100%` : '#000 100%'
+  const mask = `linear-gradient(to right, ${left}, ${right})`
+  return { maskImage: mask, WebkitMaskImage: mask }
+})
+
+// 鼠标滚轮(竖向)转成页签条的横向滚动;触摸板本来就是横向的,不动它
+const onWheel = (e: WheelEvent) => {
+  const el = listRef.value
+  if (!el || el.scrollWidth <= el.clientWidth) return
+  if (Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return
+  e.preventDefault()
+  el.scrollLeft += e.deltaY
+}
+
+let resizeObserver: ResizeObserver | undefined
+onMounted(() => {
+  const el = listRef.value
+  if (el) {
+    // 条宽变化(窗口缩放、右上角按钮出现 / 消失)时重新居中并刷新渐隐遮罩
+    resizeObserver = new ResizeObserver(() => {
+      centerActiveTab(props.activeMenuKey, 'auto')
+      updateFade()
+    })
+    resizeObserver.observe(el)
+  }
+  // 首次进入时,当前页签直接居中(不做动画),不然停在最左边会看不到靠后的页签
+  centerActiveTab(props.activeMenuKey, 'auto')
+  updateFade()
+})
+onBeforeUnmount(() => resizeObserver?.disconnect())
 
 const getMenuHeight = () => {
   return menuRef.value?.offsetHeight || 0

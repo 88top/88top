@@ -1,48 +1,75 @@
 <template>
   <section class="card bg-base-100 border-base-300/60 border">
     <div class="card-body gap-3 p-4 text-sm">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <h2 class="text-base font-semibold">{{ $t('dfRecords') }}</h2>
-        <form
-          class="flex flex-wrap gap-2"
-          @submit.prevent="searchRecords"
-        >
-          <input
-            v-model="search"
-            type="search"
-            class="input input-sm w-52"
-            :placeholder="$t('dfSearch')"
-            :aria-label="$t('dfSearch')"
-          />
-          <select
-            v-model="result"
-            class="select select-sm w-32"
-            :aria-label="$t('dfResult')"
-            @change="searchRecords"
+      <div class="flex flex-col gap-1">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <h2
+            id="dns-query-log-title"
+            class="text-base font-semibold"
           >
-            <option value="">{{ $t('dfAllResults') }}</option>
-            <option value="blocked">{{ $t('dfBlocked') }}</option>
-            <option value="allowed">{{ $t('dfAllowed') }}</option>
-            <option value="error">{{ $t('dfError') }}</option>
-            <option value="unknown">{{ $t('dfUnknown') }}</option>
-          </select>
-          <button
-            class="btn btn-sm"
-            :disabled="loading"
-            type="submit"
+            {{ $t('dfRecords') }}
+          </h2>
+          <form
+            class="flex flex-wrap gap-2"
+            @submit.prevent="searchRecords"
           >
-            <ArrowPathIcon class="h-4 w-4" />{{ $t('dfQuery') }}
-          </button>
-        </form>
+            <!-- 上游是「relative 容器 + join-item w-full 的 text 输入框」:宽度还是 w-52,
+                 但 type=text 不会带浏览器自带的搜索清除按钮(Chrome 的 search 输入框会多一个 ✕) -->
+            <div class="relative w-52">
+              <input
+                v-model="search"
+                type="text"
+                class="input join-item input-sm w-full"
+                :placeholder="$t('dfSearch')"
+                :aria-label="$t('dfSearch')"
+              />
+            </div>
+            <select
+              v-model="result"
+              class="select select-sm w-32"
+              :aria-label="$t('dfResult')"
+              @change="searchRecords"
+            >
+              <option value="">{{ $t('dfAllResults') }}</option>
+              <option value="blocked">{{ $t('dfBlocked') }}</option>
+              <option value="allowed">{{ $t('dfAllowed') }}</option>
+              <option value="dnsmasq">{{ $t('dfDnsmasqAnswered') }}</option>
+              <option value="error">{{ $t('dfError') }}</option>
+              <option value="unknown">{{ $t('dfUnknown') }}</option>
+            </select>
+            <button
+              v-tip="$t('dfQuery')"
+              class="btn btn-ghost btn-square btn-sm"
+              :disabled="loading"
+              type="submit"
+              :aria-label="$t('dfQuery')"
+            >
+              <ArrowPathIcon class="h-4 w-4" />
+            </button>
+          </form>
+        </div>
+        <p class="text-base-content/60 text-xs">{{ $t('dfRecordHint') }}</p>
       </div>
-      <p class="text-base-content/60 text-xs">{{ $t('dfRecordHint') }}</p>
+      <p
+        v-if="(queryLog?.reason === 'user' && !queryLog?.syslog) || queryLog?.reason === 'failed'"
+        class="text-base-content/60 text-xs"
+      >
+        {{ $t(queryLog.reason === 'failed' ? 'dfQueryLogFailed' : 'dfQueryLogUser') }}
+      </p>
       <p
         v-if="!enabled || !connected"
         class="text-base-content/60 text-xs"
       >
         {{ $t(!enabled ? 'dfCollectDisabled' : 'dfDisconnected') }}
       </p>
-      <div class="app-plain-table overflow-x-auto">
+      <!-- 表格可横向滚动,给一个可聚焦的 region(和上游一致):读屏能按「域名解析查询」定位,
+           键盘也能聚焦后用方向键横向滚动 -->
+      <div
+        class="app-plain-table focus-visible:outline-primary overflow-x-auto focus-visible:outline-2 focus-visible:-outline-offset-2"
+        role="region"
+        aria-labelledby="dns-query-log-title"
+        tabindex="0"
+      >
         <table class="table-sm table">
           <thead>
             <tr>
@@ -76,7 +103,9 @@
                       ? 'badge-error badge-soft'
                       : row.result === 'allowed'
                         ? 'badge-success badge-soft'
-                        : 'badge-ghost'
+                        : row.result === 'cached' || row.result === 'local'
+                          ? 'badge-info badge-soft'
+                          : 'badge-ghost'
                   "
                   >{{ resultLabel(row.result) }}</span
                 >
@@ -84,7 +113,7 @@
               <td class="text-xs">
                 {{
                   row.source === '127.0.0.1' || row.source === '::1'
-                    ? $t('dfRouterSource')
+                    ? $t(row.via === 'dnsmasq' ? 'dfRouterSelf' : 'dfRouterSource')
                     : row.source || '—'
                 }}
               </td>
@@ -108,6 +137,7 @@
         v-model:page="page"
         v-model:page-size="pageSize"
         :total="total"
+        :page-sizes="[10, 20, 50, 100]"
         :disabled="loading"
         @change="load"
       />
@@ -115,20 +145,20 @@
   </section>
 </template>
 <script setup lang="ts">
-import { fetchDnsFilterRecords, type DnsFilterRecord } from '@/api/openbox'
+import { fetchDnsFilterRecords, type DnsFilterQueryLog, type DnsFilterRecord } from '@/api/openbox'
 import AppPagination from '@/components/common/AppPagination.vue'
 import { showNotification } from '@/helper/notification'
 import { ArrowPathIcon } from '@heroicons/vue/24/outline'
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
-defineProps<{ connected: boolean; enabled: boolean }>()
+defineProps<{ connected: boolean; enabled: boolean; queryLog?: DnsFilterQueryLog }>()
 const route = useRoute(),
   { t } = useI18n()
 const search = ref(String(route.query.dnsDomain || '')),
   result = ref('blocked'),
   page = ref(1),
-  pageSize = ref(20),
+  pageSize = ref(10),
   total = ref(0),
   loading = ref(false)
 const rows = ref<DnsFilterRecord[]>([])
@@ -163,6 +193,8 @@ const resultLabel = (r: string) =>
     error: t('dfError'),
     unknown: t('dfUnknown'),
     policy: t('dfPolicy'),
+    cached: t('dfCached'),
+    local: t('dfLocal'),
   })[r] || r.toUpperCase()
 const searchRecords = () => {
   page.value = 1

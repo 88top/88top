@@ -1,15 +1,22 @@
 <template>
   <div
-    class="sidebar bg-base-200 text-base-content scrollbar-hidden h-full overflow-x-hidden p-2 transition-all"
-    :class="isSidebarCollapsed ? 'w-13' : 'w-64'"
+    class="sidebar bg-base-200 text-base-content scrollbar-hidden app-card-inset h-full overflow-x-hidden transition-[width] duration-200 ease-out motion-reduce:transition-none"
+    :class="
+      isSidebarCollapsed
+        ? 'w-[calc(2.25rem+var(--app-card-space)*2)]'
+        : 'w-[calc(15rem+var(--app-card-space)*2)]'
+    "
   >
     <!-- 展开/收缩都保留外层 p-2 的 8px 安全边距:收缩态内容列 56px,菜单项、顶部图标、底部卡片同一条边 -->
     <!-- 折叠时整栏 52px = 36px 的一列(菜单项、底部按钮、顶上的展开键都是这个宽)+ 左右各 8px,
          和上下的 p-2 一样——四边留白相等,元素不用在一条更宽的槽里居中 -->
-    <div :class="twMerge('flex h-full flex-col gap-2', isSidebarCollapsed ? 'w-9' : 'w-60')">
+    <div :class="twMerge('app-card-gap flex h-full flex-col', isSidebarCollapsed ? 'w-9' : 'w-60')">
       <SidebarHeader />
       <!-- 菜单去掉 daisyUI 自带的 p-2:菜单项、顶部标题、底部卡片共用同一条左右边 -->
-      <ul class="menu w-full flex-1 p-0">
+      <ul
+        v-segmented="{ active: '.menu-active', variant: 'menu' }"
+        class="menu app-card-gap w-full flex-1 p-0"
+      >
         <li
           v-for="r in renderRoutes"
           :key="r"
@@ -43,7 +50,6 @@
         <KernelActionButtons vertical />
       </template>
       <template v-else>
-        <OverviewCarousel v-if="route.name !== ROUTE_NAME.overview" />
         <CommonSidebar />
       </template>
     </div>
@@ -52,7 +58,7 @@
 
 <script setup lang="ts">
 import CommonSidebar from '@/components/sidebar/CommonCtrl.vue'
-import { ROUTE_ICON_MAP, ROUTE_NAME } from '@/constant'
+import { ROUTE_ICON_MAP } from '@/constant'
 import { renderRoutes } from '@/helper'
 import { useTooltip } from '@/helper/tooltip'
 import router from '@/router'
@@ -60,7 +66,6 @@ import { isSidebarCollapsed } from '@/store/settings'
 import { twMerge } from 'tailwind-merge'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
-import OverviewCarousel from './OverviewCarousel.vue'
 import KernelActionButtons from './KernelActionButtons.vue'
 import SidebarHeader from './SidebarHeader.vue'
 

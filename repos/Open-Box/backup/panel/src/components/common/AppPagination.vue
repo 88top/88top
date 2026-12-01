@@ -1,12 +1,12 @@
 <template>
   <nav
-    class="flex flex-wrap items-center justify-between gap-3 text-xs"
+    class="app-inline-gap flex flex-wrap items-center justify-between gap-y-3 text-xs"
     :aria-label="$t('pagination')"
   >
     <span class="text-base-content/60">{{
       $t('paginationTotal', { n: total.toLocaleString() })
     }}</span>
-    <div class="flex flex-wrap items-center gap-3">
+    <div class="app-inline-gap flex flex-wrap items-center gap-y-3">
       <select
         class="select select-xs w-28"
         :value="customSize ? 'custom' : String(pageSize)"
@@ -25,7 +25,7 @@
       </select>
       <form
         v-if="customSize"
-        class="flex items-center gap-1"
+        class="app-inline-gap flex items-center"
         novalidate
         @submit.prevent="applyCustomSize"
       >
@@ -48,7 +48,7 @@
           {{ $t('confirm') }}
         </button>
       </form>
-      <div class="flex items-center gap-3">
+      <div class="app-inline-gap flex items-center">
         <button
           type="button"
           class="btn btn-ghost btn-xs"
@@ -80,13 +80,14 @@ const props = withDefaults(
     total: number
     disabled?: boolean
     maxPageSize?: number
+    pageSizes?: number[]
   }>(),
-  { disabled: false, maxPageSize: 1000 },
+  { disabled: false, maxPageSize: 1000, pageSizes: () => [20, 50, 100] },
 )
 const page = defineModel<number>('page', { default: 1 })
 const pageSize = defineModel<number>('pageSize', { default: 20 })
 const emit = defineEmits<{ change: [value: { page: number; pageSize: number }] }>()
-const presets = computed(() => [20, 50, 100].filter((size) => size <= props.maxPageSize))
+const presets = computed(() => props.pageSizes.filter((size) => size <= props.maxPageSize))
 const pageCount = computed(() => Math.max(1, Math.ceil(props.total / Math.max(1, pageSize.value))))
 const currentPage = computed(() => Math.min(pageCount.value, Math.max(1, page.value)))
 const customSize = ref(!presets.value.includes(pageSize.value))

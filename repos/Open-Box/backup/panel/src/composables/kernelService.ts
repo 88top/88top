@@ -6,8 +6,8 @@ import {
   type OpenboxServiceAction,
   type OpenboxServiceStatus,
 } from '@/api/openbox'
-import { showNotification } from '@/helper/notification'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { dismissNotification, showNotification } from '@/helper/notification'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 export const serviceStatus = ref<OpenboxServiceStatus | null>(null)
@@ -75,6 +75,119 @@ export const useServiceStatusPolling = (intervalMs = 10_000) => {
       timer = null
       watchers = 0
     }
+  })
+}
+
+// 有改动要重启内核才生效:内容变了(或第一次出现)就弹一条黄色提示,同一条提示只更新不叠加。
+// 上游 v0.1.486 起服务端多给一份 details(具体改了什么),优先按它显示;没有 details 时回退到按 reasons(粗分类)。
+const RESTART_REASON_KEYS: Record<string, string> = {
+  nodes: 'restartPendingReasonNodes',
+  dns: 'restartPendingReasonDns',
+  route: 'restartPendingReasonRoute',
+  inbounds: 'restartPendingReasonInbounds',
+  system: 'restartPendingReasonSystem',
+}
+const RESTART_DETAIL_KEYS: Record<string, string> = {
+  dns_mode: 'restartDetailDnsMode',
+  dns_listen_53: 'restartDetailDnsListen53',
+  dns_fakeip: 'restartDetailDnsFakeIp',
+  dns_upstreams: 'restartDetailDnsUpstreams',
+  dns_domain_upstreams: 'restartDetailDnsDomainUpstreams',
+  dns_rewrite: 'restartDetailDnsRewrite',
+  dns_filter: 'restartDetailDnsFilter',
+  dns_node_resolver: 'restartDetailDnsNodeResolver',
+  routing_policies: 'restartDetailRoutingPolicies',
+  routing_rule_lists: 'restartDetailRoutingRuleLists',
+  direct_bypass: 'restartDetailDirectBypass',
+  reject_quic: 'restartDetailRejectQuic',
+  client_routes: 'restartDetailClientRoutes',
+  tun_settings: 'restartDetailTunSettings',
+  ipv6_settings: 'restartDetailIpv6Settings',
+  bypass_ports: 'restartDetailBypassPorts',
+  mihomo_sniff_ports: 'restartDetailMihomoSniffPorts',
+  shared_servers: 'restartDetailSharedServers',
+  chain_proxies: 'restartDetailChainProxies',
+  nodes_and_groups: 'restartDetailNodesAndGroups',
+  legacy_deploy: 'restartDetailLegacyDeploy',
+}
+export const restartPendingSignature = computed(() => {
+  const pending = serviceStatus.value?.pendingRestart
+  if (!serviceStatus.value?.core.running || !pending?.pending) return ''
+  const details = pending.details || []
+  if (details.length > 0) return `d:${[...details].sort().join(',')}`
+  return [...(pending.reasons || [])].sort().join(',') || 'pending'
+})
+// 待生效改动的文字列表:有 details 按 details,否则按 reasons;认不得的码丢掉
+export const restartPendingReasons = (t: (key: string) => string) => {
+  const pending = serviceStatus.value?.pendingRestart
+  if (!serviceStatus.value?.core.running || !pending?.pending) return []
+  const fromDetails = (pending.details || [])
+    .map((code) => (RESTART_DETAIL_KEYS[code] ? t(RESTART_DETAIL_KEYS[code]) : ''))
+    .filter(Boolean)
+  if (fromDetails.length > 0) return fromDetails
+  return (pending.reasons || []).map((code) => (RESTART_REASON_KEYS[code] ? t(RESTART_REASON_KEYS[code]) : '')).filter(Boolean)
+}
+export const useRestartPendingToast = () => {
+  const { t } = useI18n()
+  useServiceStatusPolling()
+  watch(restartPendingSignature, (next, prev) => {
+    if (!next || next === prev) return
+    const reasons = restartPendingReasons(t).join(t('restartPendingReasonSeparator'))
+    showNotification({
+      content: reasons ? 'restartPendingToast' : 'restartPendingToastPlain',
+      params: { reasons },
+      key: 'restart-pending',
+      type: 'alert-warning',
+      timeout: 8000,
+    })
+  })
+}
+
+// 检测到和别的代理服务冲突:内核在跑 / 已被自动停掉 / 没在跑,三种说法;冲突的服务变了才再弹
+const CONFLICT_TOAST_KEYS = {
+  running: 'kernelConflictToastRunning',
+  autoStopped: 'kernelConflictToastAutoStopped',
+  stopped: 'kernelConflictToast',
+} as const
+const conflictState = computed(() =>
+  serviceStatus.value?.core.running ? 'running' : serviceStatus.value?.conflictAutoStopped ? 'autoStopped' : 'stopped',
+)
+// 「后端设置」内核卡片里的黄色横幅和右上角的提示是同一段话(上游只用提示,横幅是自研的常驻版本),
+// 取词和拼名字都走这两个,免得两处慢慢说成两套。
+export const conflictToastKey = computed(() => CONFLICT_TOAST_KEYS[conflictState.value])
+export const conflictNames = computed(() => (serviceStatus.value?.conflicts || []).map((c) => c.label))
+const conflictSignature = computed(() => {
+  const conflicts = serviceStatus.value?.conflicts || []
+  return conflicts.length ? `${conflictState.value}:${conflicts.map((c) => c.id).sort().join(',')}` : ''
+})
+// 「后端设置」的内核卡片自己就画着一条黄色冲突横幅:它在屏幕上时,右上角再弹一条是重复提示,
+// 不弹,并把已经弹出来的关掉。卡片挂载时 +1、卸载时 -1,计数 > 0 即横幅可见。
+const conflictBannerCount = ref(0)
+export const useConflictBannerPresence = () => {
+  onMounted(() => {
+    conflictBannerCount.value += 1
+  })
+  onBeforeUnmount(() => {
+    conflictBannerCount.value -= 1
+  })
+}
+
+export const useKernelConflictToast = () => {
+  const { t } = useI18n()
+  useServiceStatusPolling()
+  watch([conflictSignature, conflictBannerCount], ([next, banners], [prev]) => {
+    if (banners > 0) {
+      dismissNotification('proxy-conflict')
+      return
+    }
+    if (!next || next === prev) return
+    showNotification({
+      content: conflictToastKey.value,
+      params: { names: conflictNames.value.join(t('listSeparator')) },
+      key: 'proxy-conflict',
+      type: 'alert-warning',
+      timeout: 20000,
+    })
   })
 }
 

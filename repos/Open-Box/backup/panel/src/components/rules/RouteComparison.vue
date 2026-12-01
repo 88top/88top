@@ -8,15 +8,20 @@
        整块是一个网格:桌面两列,每一行是同一站的左右两格,所以展开详情时另一列同一站跟着变高、始终对齐;
        窄屏改成单列,按 --m-order 先排完左列再排右列,各自还是从下往上。 -->
   <!-- text-sm:整块的基准字号,大字(font-medium)、ProxyName / ProxyGroupNow 的名字和 16px 图标都按它对齐 -->
-  <div class="route-grid grid grid-cols-1 gap-x-3 text-sm md:grid-cols-2">
+  <div
+    ref="gridRef"
+    v-ease-height="[rule, terminal, actual, hidden.left, hidden.right]"
+    class="route-grid grid grid-cols-1 gap-x-[var(--app-card-space)] text-sm md:grid-cols-2"
+    :class="{ 'route-hide-left': hidden.left, 'route-hide-right': hidden.right }"
+  >
         <!-- 列头:左 = 规则路由 · 依据查询条件推算;右 = 真实路由 · 模拟终端 / 内核诊断 -->
         <!-- 列头:图标放在站号圆圈那一列、和圆圈同大;标题从各站文字的左边缘起(pl-12),上下对齐 -->
         <div
-          class="route-cell route-head relative flex items-start gap-2 border-x border-t pr-3 pl-12 pt-3 pb-2.5"
+          class="route-cell route-head relative flex items-start gap-2 border-x border-t py-[var(--app-card-space)] pr-[var(--app-card-space)] pl-12"
           :style="{ '--m-order': 0 }"
         >
           <MapIcon class="route-head-icon text-base-content/50" />
-          <div class="min-w-0">
+          <div class="flex min-w-0 flex-col gap-1">
             <!-- 标题后面紧跟状态徽章(推算 / 实测的总体结果) -->
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-medium">{{ $t('ruleLookupTitle') }}</span>
@@ -35,11 +40,11 @@
           </div>
         </div>
         <div
-          class="route-cell route-head relative mt-2 flex items-start gap-2 border-x border-t pr-3 pl-12 pt-3 pb-2.5 md:mt-0"
+          class="route-cell route-head relative mt-[var(--app-card-space)] flex flex-wrap items-start gap-2 border-x border-t py-[var(--app-card-space)] pr-[var(--app-card-space)] pl-12 md:mt-0"
           :style="{ '--m-order': 10 }"
         >
           <BoltIcon class="route-head-icon text-base-content/50" />
-          <div class="min-w-0">
+          <div class="flex min-w-0 flex-1 basis-32 flex-col gap-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-medium">{{ $t('routeTestTitle') }}</span>
               <span
@@ -56,20 +61,41 @@
             <div class="text-base-content/50 text-xs">{{ mode === 'terminal' ? $t('routeCmpTerminalSub') : $t('routeCmpActualSub') }}</div>
           </div>
           <!-- 测法切换 + 重新测试,靠右 -->
-          <div class="ml-auto flex shrink-0 items-center gap-1">
-            <div class="join">
+          <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
+            <!-- 探测方式:GET 取内容 / HEAD 只看响应头 / TCP 只测连通 / TLS 连通加握手;换了立刻重测 -->
+            <select
+              v-model="probeMethod"
+              class="select select-sm w-auto"
+              :aria-label="$t('routeProbeMethod')"
+              :title="$t('routeProbeMethod')"
+              :disabled="actualLoading"
+              @change="runActual"
+            >
+              <option value="GET">GET</option>
+              <option value="HEAD">HEAD</option>
+              <option value="TCP">TCP</option>
+              <option value="TLS">TLS</option>
+            </select>
+            <div
+              role="tablist"
+              v-segmented
+              class="tabs-box tabs tabs-xs flex-nowrap"
+            >
               <button
+                v-if="!isContainer"
                 type="button"
-                class="btn btn-xs join-item"
-                :class="mode === 'terminal' ? 'btn-active' : 'btn-ghost'"
+                role="tab"
+                class="tab"
+                :class="mode === 'terminal' && 'tab-active'"
                 :disabled="actualLoading"
                 :title="$t('routeCmpTerminalSub')"
                 @click="switchMode('terminal')"
               >{{ $t('routeModeTerminal') }}</button>
               <button
                 type="button"
-                class="btn btn-xs join-item"
-                :class="mode === 'kernel' ? 'btn-active' : 'btn-ghost'"
+                role="tab"
+                class="tab"
+                :class="mode === 'kernel' && 'tab-active'"
                 :disabled="actualLoading"
                 :title="$t('routeModeKernelHint')"
                 @click="switchMode('kernel')"
@@ -77,7 +103,7 @@
             </div>
             <button
               type="button"
-              class="btn btn-ghost btn-xs"
+              class="btn btn-ghost btn-sm"
               :disabled="actualLoading"
               :title="$t('routeTestRerun')"
               @click="runActual"
@@ -97,7 +123,6 @@
           :state="ruleExit.state"
           :badge="ruleExit.badge"
           :badge-tone="ruleExit.tone"
-          :details-title="$t('routeStageDetails')"
           last
         >
           <template v-if="ruleError">
@@ -108,37 +133,31 @@
           </template>
           <template v-else-if="ruleExit.state === 'pending'">
             <span class="font-medium">{{ $t('routeExitPending') }}</span>
-            <span class="text-base-content/60 text-xs">{{ $t('routeExitPendingSub') }}</span>
           </template>
           <template v-else-if="ruleReject">
             <span class="text-error inline-flex items-center gap-1 font-medium"><NoSymbolIcon class="h-4 w-4" />{{ $t('routeExitBlocked') }}</span>
           </template>
-          <template v-else-if="ruleOutbound">
-            <div class="flex flex-wrap items-center gap-2">
-              <ProxyGroupNow
-                v-if="proxyMap[ruleOutbound]?.now"
-                :name="ruleOutbound"
-                include-self
+          <template v-else-if="ruleChain.length">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <RouteChainHops
+                :chain="ruleChain"
+                show-latency
+                arrow-class="text-base-content/40 -ml-0.5 h-4 w-4 shrink-0"
               />
-              <ProxyName
-                v-else-if="proxyMap[ruleOutbound]"
-                :name="ruleOutbound"
-                class="font-medium"
-              />
-              <span
-                v-else
-                class="font-medium"
-              >{{ ruleOutbound }}</span>
             </div>
           </template>
           <template v-else>
             <span class="text-base-content/50 text-xs">{{ $t('routeEntryUnknown') }}</span>
           </template>
           <template
-            v-if="rule?.chainError"
+            v-if="rule && !ruleError && (rule.chainError || ruleExit.state === 'pending')"
             #details
           >
-            <p class="route-note">{{ $t('penetrationChainError', { message: rule.chainError }) }}</p>
+            <p v-if="ruleExit.state === 'pending'">{{ $t('routeExitPendingSub') }}</p>
+            <p
+              v-if="rule.chainError"
+              class="route-note"
+            >{{ $t('penetrationChainError', { message: rule.chainError }) }}</p>
           </template>
         </RouteStage>
         <RouteStage
@@ -149,7 +168,6 @@
           :state="actualExit.state"
           :badge="actualExit.badge"
           :badge-tone="actualExit.tone"
-          :details-title="$t('routeExitDetails')"
           last
         >
           <template v-if="actualError">
@@ -163,19 +181,14 @@
             <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
               <template v-if="exitView.forward">
                 <span class="font-medium">{{ $t('routeTermExitForward') }}</span>
-                <span class="text-base-content/60 text-xs">{{ $t('routeTermExitForwardVia', { device: exitView.forward.device, gateway: exitView.forward.gateway }) }}</span>
+                <span class="text-base-content/60 text-xs">{{ $t('routeTermExitForwardVia', { device: exitView.forward.device }) }}</span>
               </template>
               <template v-else-if="exitView.chains.length">
-                <template
-                  v-for="(hop, i) in exitView.chains"
-                  :key="`${hop}-${i}`"
-                >
-                  <ArrowRightCircleIcon
-                    v-if="i > 0"
-                    class="text-base-content/40 -ml-0.5 h-4 w-4 shrink-0"
-                  />
-                  <ProxyName :name="hop" />
-                </template>
+                <RouteChainHops
+                  :chain="exitView.chains"
+                  show-latency
+                  arrow-class="text-base-content/40 -ml-0.5 h-4 w-4 shrink-0"
+                />
               </template>
               <span
                 v-else
@@ -187,13 +200,13 @@
                 :class="toneClass(statusTone(exitView.status))"
               >HTTP {{ exitView.status }}</span>
               <span
-                v-if="exitView.status !== undefined"
-                class="text-base-content/70 text-xs"
+                v-if="exitView.status !== undefined && !exitView.challenge"
+                class="text-base-content/70 basis-full text-xs"
               >{{ statusText(exitView.status) }}</span>
               <span
                 v-if="exitView.error"
-                class="text-error text-xs"
-              >{{ $t('routeTestRequestFailed', { message: errorText(exitView.error) }) }}</span>
+                class="text-error basis-full text-xs"
+              >{{ $t('routeExitStatusFailed') }}</span>
             </div>
           </template>
           <template
@@ -217,7 +230,6 @@
           :state="ruleMatch.state"
           :badge="ruleMatch.badge"
           :badge-tone="ruleMatch.tone"
-          :details-title="$t('routeRuleDetail')"
         >
           <template v-if="!rule || ruleError">
             <span class="text-base-content/50 text-xs">{{ ruleError ? '—' : $t('routeCmpWaiting') }}</span>
@@ -230,12 +242,12 @@
             <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
               <span class="text-base-content/60 text-xs">{{ $t('ruleLookupSiteSet') }}</span>
               <span
-                v-if="ruleOwner"
+                v-if="ownerView.text"
                 class="font-medium"
-              >{{ ruleOwner }}</span>
+              >{{ ownerView.text }}</span>
               <ProxyName
-                v-else-if="ruleOutbound"
-                :name="ruleOutbound"
+                v-else-if="ownerView.proxy"
+                :name="ownerView.proxy"
                 class="font-medium"
               />
               <span
@@ -243,18 +255,15 @@
                 class="badge badge-sm badge-error badge-soft"
               >{{ $t('penetrationBlockedTitle') }}</span>
             </div>
-            <!-- 具体命中的第一条条目跟在站点集后面;完整条件和全部条目在「规则详情」里 -->
-            <template v-if="firstEntry">
-              <span class="badge badge-sm badge-ghost font-mono">{{ typeLabel(firstEntry.type) }}</span>
-              <span class="text-main font-mono text-xs">{{ firstEntry.value }}</span>
-              <span class="text-base-content/50 text-xs">{{ firstEntry.source === 'custom' ? $t('ruleSourceCustom') : firstEntry.source }}</span>
-            </template>
-
           </template>
           <template v-else>
             <span class="font-medium">{{ $t('routeRuleNoMatchFallback') }}</span>
-
           </template>
+          <!-- 改这个目标的分流:查询结果是当前目标的才给(结果还是上一个目标的时候不显示) -->
+          <ConnectionTargetRoutingButton
+            v-if="rule && !ruleError && ruleTarget === target"
+            :target="target"
+          />
           <template
             v-if="rule && !ruleError && !rule.matchError && (rule.matched || rule.routingStale || ruleAssumptions.relevant.length || ruleAssumptions.same.length)"
             #details
@@ -265,10 +274,10 @@
               class="route-note"
             >{{ $t('ruleLookupRoutingStale') }}</p>
             <template v-if="rule.matched">
+              <p v-if="rule.matched.viaIp">{{ $t('routeRuleHitByIp', { ip: rule.matched.viaIp }) }}</p>
               <p class="text-base-content/50 font-mono text-[11px] break-all">{{ conditionText }}</p>
-              <!-- 第一条已经跟在站点集后面显示了,这里只列其余的 -->
               <div
-                v-for="(e, i) in (rule.matched?.entries || []).slice(1, 9)"
+                v-for="(e, i) in (rule.matched?.entries || []).slice(0, 9)"
                 :key="`${e.source}-${e.type}-${e.value}-${i}`"
                 class="flex flex-wrap items-center gap-x-2"
               >
@@ -298,7 +307,6 @@
           :state="actualRule.state"
           :badge="actualRule.badge"
           :badge-tone="actualRule.tone"
-          :details-title="$t('routeRuleDetail')"
         >
           <template v-if="!hasResult || actualError">
             <span class="text-base-content/50 text-xs">{{ placeholderText }}</span>
@@ -332,6 +340,11 @@
           <template v-else>
             <span class="text-base-content/50 text-xs">{{ $t('routeTestRuleUnknown') }}</span>
           </template>
+          <!-- 改分流:测试结果是当前目标的才给 -->
+          <ConnectionTargetRoutingButton
+            v-if="hasResult && !actualError && actualTargetIsCurrent"
+            :target="target"
+          />
           <template
             v-if="hasResult && !actualError && !ruleView.skipped"
             #details
@@ -341,6 +354,7 @@
               class="text-base-content/50 font-mono text-[11px] break-all"
             >{{ ruleView.rule }}</p>
             <p v-else>{{ $t('routeRuleNoIndex') }}</p>
+            <p v-if="ruleView.noDomain">{{ $t('routeRuleNoDomainNote') }}</p>
             <p>{{ $t('routeRuleDiffBody') }}</p>
           </template>
         </RouteStage>
@@ -354,7 +368,6 @@
           :state="ruleEntry.state"
           :badge="rule ? $t('routeEntryConfigPredicted') : undefined"
           badge-tone="muted"
-          :details-title="$t('routeEntryReason')"
         >
           <template v-if="!rule || ruleError">
             <span class="text-base-content/50 text-xs">{{ ruleError ? '—' : $t('routeCmpWaiting') }}</span>
@@ -364,10 +377,15 @@
             <span class="text-base-content/60 text-xs">{{ ruleEntry.sub }}</span>
           </template>
           <template
-            v-if="ruleEntry.detail"
+            v-if="ruleEntry.detail.length"
             #details
           >
-            <p>{{ ruleEntry.detail }}</p>
+            <p
+              v-for="line in ruleEntry.detail"
+              :key="line"
+            >
+              {{ line }}
+            </p>
           </template>
         </RouteStage>
         <RouteStage
@@ -378,20 +396,27 @@
           :state="actualEntry.state"
           :badge="actualEntry.badge"
           :badge-tone="actualEntry.tone"
-          :details-title="mode === 'terminal' ? $t('routeTermEvidence') : $t('routeEntryInboundDiff')"
         >
           <template v-if="!hasResult || actualError">
             <span class="text-base-content/50 text-xs">{{ placeholderText }}</span>
           </template>
           <template v-else>
             <span class="font-medium">{{ actualEntry.value }}</span>
-            <span class="text-base-content/60 text-xs">{{ actualEntry.sub }}</span>
+            <span
+              v-if="actualEntry.sub"
+              class="text-base-content/60 text-xs"
+            >{{ actualEntry.sub }}</span>
           </template>
           <!-- 模拟终端:列出这条连接的系统转发证据(conntrack 原文、路由查询、NAT、nft 旁路集合、内核连接表) -->
           <template
-            v-if="hasResult && !actualError && (mode === 'terminal' ? entryEvidence.length > 0 : !dnsSkipped)"
+            v-if="hasResult && !actualError && (actualEntry.detail || (mode === 'terminal' ? entryEvidence.length > 0 : !dnsSkipped))"
             #details
           >
+            <!-- 内核诊断:一句话说明放在详情里(主行只留「面板回环入站」) -->
+            <p
+              v-if="actualEntry.detail"
+              :class="actualEntry.state === 'pending' ? 'route-note' : ''"
+            >{{ actualEntry.detail }}</p>
             <template v-if="mode === 'terminal'">
               <p
                 v-for="(e, i) in entryEvidence"
@@ -402,7 +427,7 @@
                 class="text-base-content/50 mr-1"
               >{{ e.label }}</span>{{ e.text }}</p>
             </template>
-            <p v-else>{{ $t('routeTestDomainTargetNote') }}</p>
+            <p v-else-if="!dnsSkipped">{{ $t('routeTestDomainTargetNote') }}</p>
           </template>
         </RouteStage>
 
@@ -415,7 +440,6 @@
           :state="ruleDns.state"
           :badge="ruleDns.badge"
           :badge-tone="ruleDns.tone"
-          :details-title="$t('routeDnsRuleDetail')"
         >
           <template v-if="!rule || ruleError">
             <span class="text-base-content/50 text-xs">{{ ruleError ? '—' : $t('routeCmpWaiting') }}</span>
@@ -435,6 +459,10 @@
             <span class="font-medium">{{ ruleDns.rewrite ? $t('routeDnsRewrite') : ruleDns.viaProxy ? $t('routeTestDnsProxy') : $t('routeTestDnsDirect') }}</span>
             <span class="text-base-content/60 font-mono text-xs">{{ ruleDns.serverLine }}</span>
             <span
+              v-if="ruleDns.resolvedShort"
+              class="text-base-content/60 text-xs"
+            >{{ ruleDns.resolvedShort }}</span>
+            <span
               v-if="ruleDns.rewrite"
               class="basis-full text-xs"
             >{{ ruleDns.rewrite }}</span>
@@ -444,6 +472,7 @@
             #details
           >
             <p><span class="text-base-content/50">{{ $t('routeDnsResolver') }}</span> <span class="font-mono">{{ ruleDns.tag }}</span></p>
+            <p v-if="ruleDns.resolvedLine">{{ ruleDns.resolvedLine }}</p>
             <div
               v-if="ruleDns.detour"
               class="flex flex-wrap items-center gap-x-1.5"
@@ -471,8 +500,6 @@
           :state="actualDns.state"
           :badge="actualDns.badge"
           :badge-tone="actualDns.tone"
-          :details-title="$t('routeDnsRecords')"
-          details-inline
         >
           <template v-if="!hasResult || actualError">
             <span class="text-base-content/50 text-xs">{{ placeholderText }}</span>
@@ -496,12 +523,6 @@
               v-if="actualDns.rewrite"
               class="basis-full text-xs"
             >{{ actualDns.rewrite }}</span>
-            <!-- IPv4 / IPv6 分开说、排在第二行:v4 成功了不能因为 AAAA 为空写成"没有解析结果";
-                 档案没开 IPv6 的"未查询"不占这一行,放进解析记录里 -->
-            <span
-              class="basis-full"
-              aria-hidden="true"
-            />
             <span
               v-if="actualDns.v4"
               class="text-xs"
@@ -512,22 +533,15 @@
               class="text-xs"
               :class="actualDns.v6.tone === 'pending' ? 'text-base-content/80 font-medium' : actualDns.v6.tone === 'good' ? 'text-success' : 'text-base-content/60'"
             >· {{ actualDns.v6.text }}</span>
-            <!-- 模拟终端:LAN DNS 只是第一层,下一层(进内核后交给谁、经哪个节点问的)从内核日志截出来单独一行 -->
-            <span
-              v-if="actualDns.kernelLine"
-              class="basis-full"
-              aria-hidden="true"
-            />
-            <span
-              v-if="actualDns.kernelLine"
-              class="text-xs"
-              :class="actualDns.kernelWarn ? 'text-warning font-medium' : 'text-base-content/80'"
-            >{{ actualDns.kernelLine }}</span>
           </template>
           <template
             v-if="actualDns.kind === 'decision'"
             #details
           >
+            <p
+              v-if="actualDns.kernelLine"
+              :class="actualDns.kernelWarn ? 'route-note' : 'text-base-content/80'"
+            >{{ actualDns.kernelLine }}</p>
             <p
               v-if="actualDns.stale"
               class="route-note"
@@ -610,14 +624,11 @@
           :state="termBlock ? 'pending' : 'ok'"
           :badge="kindText"
           badge-tone="muted"
-          :details-title="$t('routeStartSourceTitle')"
           first
         >
-          <!-- 设备不具备模拟条件 / 虚拟终端没建起来:在这一站(测试来源)说清楚,并给出改用内核诊断的按钮,不自动退回 -->
+          <!-- 设备不具备模拟条件 / 虚拟终端没建起来:主行只留结论和改用内核诊断的按钮,原因放详情,不自动退回 -->
           <template v-if="termBlock">
             <span class="font-medium">{{ termBlock.kind === 'incapable' ? $t('routeTermNotCapable') : $t('routeTermSetupFailed') }}</span>
-            <span class="text-base-content/60 basis-full text-xs">{{ termBlock.kind === 'incapable' ? $t('routeTermNotCapableSub', { missing: missingText }) : termBlock.message }}</span>
-            <span class="text-base-content/60 basis-full text-xs">{{ $t('routeTermNoFallbackNote') }}</span>
             <button
               type="button"
               class="btn btn-outline btn-xs"
@@ -626,27 +637,41 @@
           </template>
           <template v-else-if="mode === 'terminal'">
             <span class="font-medium">{{ terminal?.source ? $t('routeStartVirtual', { name: terminal.source.name }) : $t('routeModeTerminal') }}</span>
-            <span class="text-base-content/60 font-mono text-xs break-all">{{ terminal?.exit?.url || `${target}${port ? `:${port}` : ''}` }}</span>
-            <span class="text-base-content/60 basis-full text-xs">{{ terminal?.source ? $t('routeStartVirtualSub', { ip: terminal.source.ip }) : $t('routeStartVirtualPending') }}</span>
+            <span class="text-base-content/60 font-mono text-xs break-all">{{ terminal?.exit?.method || probeMethod }} {{ terminal?.exit?.url || `${target}${port ? `:${port}` : ''}` }}</span>
+            <span
+              v-if="!terminal?.source"
+              class="text-base-content/60 basis-full text-xs"
+            >{{ $t('routeStartVirtualPending') }}</span>
           </template>
           <template v-else>
             <span class="font-medium">{{ $t('routeStartPanel') }}</span>
             <span
               v-if="actual?.exit.url"
               class="text-base-content/60 font-mono text-xs break-all"
-            >{{ actual.exit.url }}</span>
+            >{{ actual.exit.method || probeMethod }} {{ actual.exit.url }}</span>
             <span
               v-else
               class="text-base-content/60 text-xs"
             >{{ target }}{{ port ? `:${port}` : '' }}</span>
           </template>
           <template #details>
-            <template v-if="mode === 'terminal'">
+            <template v-if="termBlock">
+              <p class="route-note">{{ termBlock.kind === 'incapable' ? $t('routeTermNotCapableSub', { missing: missingText }) : termBlock.message }}</p>
+              <!-- 虚拟化平台(ESXi 等)要把端口组的「混杂模式」设为接受,否则虚拟网口收不到回包 -->
+              <p v-if="termBlock.kind === 'setup'">{{ $t('routeTermSetupFailedHint') }}</p>
+              <p>{{ $t('routeTermNoFallbackNote') }}</p>
+            </template>
+            <template v-else-if="mode === 'terminal'">
+              <p v-if="terminal?.source">{{ $t('routeStartVirtualSub', { ip: terminal.source.ip }) }}</p>
               <p>{{ $t('routeStartVirtualDetail') }}</p>
               <p
                 v-if="terminal?.source"
                 class="font-mono"
               >{{ $t('routeStartVirtualLease', { mac: terminal.source.mac, gateway: terminal.source.gateway, dns: terminal.source.dns.join(' ') }) }}</p>
+              <p
+                v-if="terminal?.source?.override"
+                class="route-note"
+              >{{ $t('routeStartVirtualOverride', { gateway: terminal.source.override.gateway, ip: terminal.source.gateway }) }}</p>
             </template>
             <template v-else>
               <p>{{ $t('routeStartPanelDetail') }}</p>
@@ -660,6 +685,7 @@
         </RouteStage>
 
   </div>
+  <ConnectionTargetRoutingDialog v-model="routingTarget" />
 </template>
 
 <script lang="ts">
@@ -670,15 +696,20 @@ let capabilityPromise: Promise<OpenboxTerminalCapability> | null = null
 
 <script setup lang="ts">
 import type { OpenboxDnsAssumption, OpenboxPenetrationResult, OpenboxRouteTest, OpenboxRuleAssumption, OpenboxTerminalEntry, OpenboxTerminalMissing, OpenboxTerminalTest } from '@/api/openbox'
-import { fetchTerminalCapability, queryPenetration, testRoute, testTerminal } from '@/api/openbox'
-import ProxyGroupNow from '@/components/proxies/ProxyGroupNow.vue'
+import { fetchTerminalCapability, queryPenetration, testRoute, testTerminal, type OpenboxProbeMethod } from '@/api/openbox'
+import ConnectionTargetRoutingButton from '@/components/connections/ConnectionTargetRoutingButton.vue'
+import ConnectionTargetRoutingDialog from '@/components/connections/ConnectionTargetRoutingDialog.vue'
+import { OPEN_TARGET_ROUTING } from '@/components/connections/targetRoutingKey'
 import ProxyName from '@/components/proxies/ProxyName.vue'
+import RouteChainHops from '@/components/proxies/RouteChainHops.vue'
 import RouteStage from '@/components/rules/RouteStage.vue'
 import type { RouteStageState, RouteStageTone } from '@/components/rules/RouteStage.vue'
+import { serviceStatus } from '@/composables/kernelService'
+import { vEaseHeight } from '@/directives/easeHeight'
 import { ruleTypeLabelKey } from '@/helper/ruleType'
-import { proxyMap } from '@/store/proxies'
+import { outboundDisplayName, proxyMap } from '@/store/proxies'
 import { ArrowPathIcon, ArrowRightCircleIcon, BoltIcon, MapIcon, NoSymbolIcon } from '@heroicons/vue/24/outline'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 // target 是拿去查规则 / DNS 的主机名;port 只给真实访问用
@@ -686,8 +717,16 @@ const props = defineProps<{ target: string; port?: number | null }>()
 const emit = defineEmits<{ matched: [index: number | null] }>()
 const { t } = useI18n()
 
+// 「改分流」按钮点开的弹窗:按钮是从祖先 provide 的函数打开的,这个页面自己接住
+const routingTarget = ref('')
+provide(OPEN_TARGET_ROUTING, (target: string) => {
+  routingTarget.value = target
+})
+
 // ---------- 规则路由(推算) ----------
 const rule = ref<OpenboxPenetrationResult | null>(null)
+// 现在显示的规则查询结果是针对哪个目标的(输入已经变了、结果还是上一个目标的时候,不给「改分流」)
+const ruleTarget = ref('')
 const ruleLoading = ref(false)
 const ruleError = ref('')
 let ruleTimer = 0
@@ -697,9 +736,11 @@ const runRule = async () => {
   ruleLoading.value = true
   ruleError.value = ''
   try {
-    const r = await queryPenetration(props.target)
+    const queried = props.target
+    const r = await queryPenetration(queried)
     if (mine !== ruleSeq) return
     rule.value = r
+    ruleTarget.value = queried
     emit('matched', r.matched ? r.matched.index : null)
   } catch (err) {
     if (mine !== ruleSeq) return
@@ -722,7 +763,13 @@ watch(
 
 // ---------- 真实路由:模拟终端(默认)/ 内核诊断 ----------
 type ActualMode = 'terminal' | 'kernel'
-const mode = ref<ActualMode>('terminal')
+// Docker 旁路由(容器)里建不了虚拟 LAN 终端:默认内核诊断,并隐藏「模拟终端」
+const isContainer = computed(() => serviceStatus.value?.platform === 'container')
+const mode = ref<ActualMode>(serviceStatus.value?.platform === 'container' ? 'kernel' : 'terminal')
+watch(isContainer, (c) => {
+  if (c && mode.value === 'terminal') switchMode('kernel')
+})
+const probeMethod = ref<OpenboxProbeMethod>('GET')
 const capability = ref<OpenboxTerminalCapability | null>(null)
 const terminal = ref<OpenboxTerminalTest | null>(null)
 const actual = ref<OpenboxRouteTest | null>(null)
@@ -751,11 +798,11 @@ const runActual = async () => {
       if (mine !== actualSeq) return
       // 不具备条件:停在这里如实提示,不悄悄改跑内核诊断
       if (!cap.ok) { terminal.value = null; return }
-      const r = await testTerminal(props.target, props.port ?? undefined)
+      const r = await testTerminal(props.target, props.port ?? undefined, probeMethod.value)
       if (mine !== actualSeq) return
       terminal.value = r
     } else {
-      const r = await testRoute(props.target, props.port ?? undefined)
+      const r = await testRoute(props.target, props.port ?? undefined, probeMethod.value)
       if (mine !== actualSeq) return
       actual.value = r
     }
@@ -810,6 +857,9 @@ interface DnsView {
   detour?: string
   // 命中的 DNS 重写:「原域名 → 目标」
   rewrite?: string
+  // 规则推算时向内核 DNS 解析到的结果:resolvedShort 跟在主行后面,resolvedLine 是详情里的完整一句
+  resolvedShort?: string
+  resolvedLine?: string
   v4?: { text: string; tone: Tone }
   // queried:档案开了 IPv6、这次真的查了 AAAA;没查的(未开启 IPv6)不占主行,进详情
   v6?: { text: string; tone: Tone; queried: boolean }
@@ -879,25 +929,72 @@ const errorText = (raw: string) => {
 }
 
 // ---------- 左列:规则路由 ----------
-const ruleOutbound = computed(() => rule.value?.finalOutbound || '')
-const ruleOwner = computed(() => rule.value?.matched?.ownerName || '')
+// 链路:策略组站点集的名字已经在「规则匹配」那一站写过了,链路第一跳和它同名就去掉,只留后面的
+const ruleChain = computed(() => {
+  const r = rule.value
+  if (!r) return []
+  const base = r.chain?.length ? r.chain : r.finalOutbound ? [r.finalOutbound] : []
+  const rest = r.owner?.kind === 'policy' && base[0] === r.owner.name ? base.slice(1) : base
+  return rest.length ? rest : base
+})
+// 这次查询最终是不是走直连出口(链路最后一跳的类型是 direct);推算失败或被规则拒绝算否
+const exitsDirect = computed(() => {
+  const r = rule.value
+  if (!r || r.matchError || r.matched?.action === 'reject') return false
+  const leaf = r.chain?.length ? r.chain[r.chain.length - 1] : r.finalOutbound || ''
+  return Boolean(leaf) && proxyMap.value[leaf]?.type?.toLowerCase() === 'direct'
+})
+// 命中规则的归属:站点集在代理页里有同名组就显示成组名,没有就当文字;前置自定义分流直接显示名字;
+// 内置规则按 name 取文案;服务端没给 owner 的老版本,退回 ownerName / 最终出站
+const BUILTIN_OWNER_KEYS: Record<string, string> = {
+  private: 'routeOwnerBuiltinPrivate',
+  ntp: 'routeOwnerBuiltinNtp',
+  nodes: 'routeOwnerBuiltinNodes',
+  clients: 'routeOwnerBuiltinClients',
+  kernel: 'routeOwnerBuiltinKernel',
+  other: 'routeOwnerBuiltinOther',
+}
+const ownerView = computed<{ proxy: string; text: string }>(() => {
+  const owner = rule.value?.owner
+  if (owner) {
+    if (owner.kind === 'policy') {
+      return proxyMap.value[owner.name] ? { proxy: owner.name, text: '' } : { proxy: '', text: owner.name }
+    }
+    if (owner.kind === 'custom') return { proxy: '', text: owner.name }
+    return { proxy: '', text: t(BUILTIN_OWNER_KEYS[owner.name] || 'routeOwnerBuiltinOther') }
+  }
+  const fallback = rule.value?.matched?.ownerName || rule.value?.finalOutbound || ''
+  if (!fallback) return { proxy: '', text: '' }
+  return proxyMap.value[fallback] ? { proxy: fallback, text: '' } : { proxy: '', text: fallback }
+})
 // 具体命中的第一条条目(规则集解码出来的,或站点集里手写的),跟在站点集名后面显示
-const firstEntry = computed(() => rule.value?.matched?.entries?.[0] || null)
 const ruleReject = computed(() => rule.value?.matched?.action === 'reject')
 // 推算里按"不满足它"跳过的规则,写成一行人话:第 N 条只在<条件>时生效(<去向>);查询没给<信息>,按不满足它的情况推算
-const needWord = (n: string) => t(n === 'sourceIp' ? 'routeNeedSourceIp' : n === 'port' ? 'routeNeedPort' : 'routeNeedIpVersion')
+const needWord = (n: string) =>
+  t(n === 'sourceIp' ? 'routeNeedSourceIp' : n === 'sourceMac' ? 'routeNeedSourceMac' : n === 'port' ? 'routeNeedPort' : n === 'destIp' ? 'routeNeedDestIp' : 'routeNeedIpVersion')
 // 单个地址的 /32、/128 不显示,多个用顿号连
 const hostList = (list: string[]) => list.map((c) => c.replace(/\/(32|128)$/, '')).join(t('routeListJoin'))
 const assumptionLine = (a: OpenboxRuleAssumption) => {
   const r = a.rule
   const scope = a.needs.map((n) => {
     if (n === 'sourceIp') return t('routeAssumeSource', { cidrs: hostList(listOf(r.source_ip_cidr)) })
+    if (n === 'sourceMac') return t('routeAssumeSourceMac', { macs: listOf(r.source_mac_address).join(t('routeListJoin')) })
     if (n === 'port') return t('routeAssumePort', { ports: [...listOf(r.port), ...listOf(r.port_range)].join(t('routeListJoin')) })
+    if (n === 'destIp') {
+      // 目标 IP 落在这些集合 / 网段里:规则集名、手写的网段、私有地址
+      const sets = [...listOf(r.rule_set)]
+      if (listOf(r.ip_cidr).length) sets.push(hostList(listOf(r.ip_cidr)))
+      if (r.ip_is_private) sets.push(t('penetrationRulePrivateIp'))
+      return t('routeAssumeDestIp', { sets: sets.join(t('routeListJoin')) })
+    }
     return t('routeAssumeIpVersion', { v: String(r.ip_version ?? '') })
   }).join(t('routeNeedJoin'))
-  const outcome = a.action === 'reject' ? t('routeAssumeReject') : a.outbound ? t('routeAssumeOutbound', { outbound: a.outbound }) : a.action || ''
+  const outcome = a.action === 'reject' ? t('routeAssumeReject') : a.outbound ? t('routeAssumeOutbound', { outbound: outboundDisplayName(a.outbound) }) : a.action || ''
   const needs = a.needs.map(needWord).join(t('routeNeedJoin'))
-  return a.sameOutcome ? t('routeRuleAssumedSame', { index: a.index + 1, scope, outcome }) : t('routeRuleAssumed', { index: a.index + 1, scope, outcome, needs })
+  if (a.sameOutcome) return t('routeRuleAssumedSame', { index: a.index + 1, scope, outcome })
+  // 只差目标 IP 的规则:这次没有解析到域名的地址,不用再列「查询没给什么」
+  if (a.needs.length === 1 && a.needs[0] === 'destIp') return t('routeRuleAssumedDestIp', { index: a.index + 1, scope, outcome })
+  return t('routeRuleAssumed', { index: a.index + 1, scope, outcome, needs })
 }
 // 会改变出口的前提(relevant)才影响这次推算的结论;去向和结果一样的(same)只在详情里一句带过
 const ruleAssumptions = computed(() => {
@@ -907,6 +1004,11 @@ const ruleAssumptions = computed(() => {
 const dnsAssumptionLines = (list?: OpenboxDnsAssumption[]) => {
   const line = (a: OpenboxDnsAssumption) => {
     const outcome = a.action === 'reject' ? t('routeAssumeReject') : a.server ? t('routeAssumeDnsServer', { server: a.server }) : ''
+    // 按终端 MAC 分流的规则:没给终端来源,认不出是哪台终端
+    if (a.sourceMac?.length) {
+      const macs = a.sourceMac.join(t('routeListJoin'))
+      return a.sameOutcome ? t('routeDnsAssumedSameMac', { index: a.ruleIndex + 1, macs, outcome }) : t('routeDnsAssumedMac', { index: a.ruleIndex + 1, macs, outcome })
+    }
     const cidrs = hostList(a.sourceIpCidr || [])
     return a.sameOutcome ? t('routeDnsAssumedSame', { index: a.ruleIndex + 1, cidrs, outcome }) : t('routeDnsAssumed', { index: a.ruleIndex + 1, cidrs, outcome })
   }
@@ -933,25 +1035,90 @@ const ruleDns = computed<DnsView>(() => {
   if (!d || 'skipped' in d) return { kind: 'skip', state: 'skip', badge: t('routeDnsSkippedBadge'), tone: 'muted' }
   if ('error' in d) return { kind: 'error', state: 'pending', badge: t('routeDnsUnknown'), tone: 'pending', message: d.error }
   if (d.rejected) return { kind: 'reject', state: 'ok', badge: t('routeDnsPredicted'), tone: 'muted' }
+  // 推算时向内核 DNS 解析到了什么:占位地址 / N 个地址 / 没解析到
+  const res = rule.value.resolved
+  const resolvedShort = res ? (res.fakeIp ? t('routeDnsResolvedFakeIpShort') : res.addresses.length ? t('routeDnsResolvedShort', { count: res.addresses.length }) : t('routeDnsResolveFailedShort')) : ''
+  const resolvedLine = res
+    ? res.fakeIp
+      ? t('routeDnsResolvedFakeIp')
+      : res.addresses.length
+        ? t('routeDnsResolvedAddresses', { list: res.addresses.join(t('routeListJoin')) })
+        : t('routeDnsResolveFailed', { error: res.error || '' })
+    : ''
   return {
     kind: 'decision', state: 'ok', badge: t('routeDnsPredicted'), tone: 'muted',
     viaProxy: Boolean(d.viaProxy), serverLine: serverLineOf(d.server) || d.server?.tag || '', tag: d.server?.tag || '', detour: d.server?.detour || '',
     rewrite: rewriteLineOf(d.rewrite),
     assumptions: dnsAssumptionLines(d.assumed).relevant, assumptionsSame: dnsAssumptionLines(d.assumed).same,
+    resolvedShort, resolvedLine,
   }
 })
 // ③ 左:入口是配置状态,不是本目标的观测——只有目标是 IP、且命中的规则集正好在旁路集合里,才能说它会在入口旁路
 const ruleEntry = computed(() => {
   const f = rule.value?.firstLayer
-  if (!rule.value || ruleError.value) return { state: 'ok' as RouteStageState, value: '', sub: '', detail: '' }
-  if (!f) return { state: 'pending' as RouteStageState, value: t('routeEntryUnknown'), sub: t('routeEntryNoMeta'), detail: '' }
+  if (!rule.value || ruleError.value) return { state: 'ok' as RouteStageState, value: '', sub: '', detail: [] as string[] }
+  if (!f) return { state: 'pending' as RouteStageState, value: t('routeEntryUnknown'), sub: t('routeEntryNoMeta'), detail: [] as string[] }
+  // 入口预匹配:新连接的首包由内核按前置自定义分流规则预判(节点服务器 / 直连终端直接在入口放行,
+  // 其余要看是不是命中前置规则才进内核)。服务端给了 preMatch 就按它说,不再按旁路集合推算。
+  const pre = rule.value.preMatch
+  if (pre) {
+    const why =
+      pre.reason === 'fakeip'
+        ? t('routePreMatchWhyFakeIp')
+        : pre.reason === 'port'
+          ? pre.port === 53
+            ? t('routePreMatchWhyDns')
+            : t('routePreMatchWhyPort', { port: pre.port ?? '' })
+          : pre.reason === 'ip'
+            ? t('routePreMatchWhyIp', { cidr: pre.cidr || '' })
+            : pre.reason === 'set'
+              ? t('routePreMatchWhySet', { tag: pre.tag || '' })
+              : ''
+    const detail = [t('routePreMatchDetail'), pre.ipUnknown ? t('routePreMatchIpUnknown') : ''].filter(Boolean)
+    if (pre.verdict === 'bypass') {
+      return { state: 'ok' as RouteStageState, value: t(pre.kind === 'nodes' ? 'routePreMatchNodes' : 'routePreMatchTerminal'), sub: '', detail }
+    }
+    if (pre.verdict === 'kernel') {
+      return { state: 'ok' as RouteStageState, value: t('routePreMatchKernel', { why }), sub: '', detail }
+    }
+    return { state: 'pending' as RouteStageState, value: t('routePreMatchUnknown', { error: pre.error || '' }), sub: '', detail }
+  }
+  // 入口默认放行:走代理的域名拿占位地址进内核,其余地址不在「进内核」名单里就在入口放行
+  if (f.entryMode?.mode === 'whitelist') {
+    const need = [
+      t('routeEntryNeedFakeIp'),
+      ...(f.entryMode.needSets || []),
+      ...(f.entryMode.needCidrs ? [t('routeEntryNeedCidrs', { count: f.entryMode.needCidrs })] : []),
+    ].join(', ')
+    return {
+      state: 'ok' as RouteStageState,
+      value: t('routeEntryWhitelist'),
+      sub: '',
+      detail: [t('routeEntryWhitelistNeed', { list: need }), t('routeEntryWhitelistDetail')],
+    }
+  }
+  // 没用默认放行时,服务端说明了原因,跟在各条详情后面
+  const whyBlacklist = f.entryMode?.reason ? t('routeEntryWhyBlacklist', { reason: f.entryMode.reason }) : ''
   if (!f.nativeBypass?.enabled) {
-    return { state: 'ok' as RouteStageState, value: t('routeEntryKernel'), sub: t('routeEntryNoBypass'), detail: t('ruleLookupFirstLayerBypassOff', { reason: f.nativeBypass?.reason || '' }) }
+    // 按 IP 查、最终走直连、而且有直连 IP 规则:入口旁路没开,这个地址会先进内核再放行
+    if (targetKind.value !== 'domain' && exitsDirect.value && Number(f.directIpBypassCount) > 0) {
+      return { state: 'pending' as RouteStageState, value: t('routeEntryDirectIp'), sub: '', detail: [t('routeEntryDirectIpDetail'), whyBlacklist].filter(Boolean) }
+    }
+    // 按域名查、最终不走直连:域名在内核里就分流了,和旁路无关
+    if (targetKind.value === 'domain' && !exitsDirect.value) {
+      return { state: 'ok' as RouteStageState, value: t('routeEntryKernel'), sub: '', detail: [whyBlacklist].filter(Boolean) }
+    }
+    // 按域名查、最终走直连、内核直接回真实地址(直连应答):是否放行要看应答,这里说不准
+    if (targetKind.value === 'domain' && f.entryMode?.directAnswer) {
+      return { state: 'pending' as RouteStageState, value: t('routeEntryDirectAnswer'), sub: t('routeEntryNoBypass'), detail: [t('routeEntryDirectAnswerDetail'), whyBlacklist].filter(Boolean) }
+    }
+    return { state: 'ok' as RouteStageState, value: t('routeEntryKernel'), sub: t('routeEntryNoBypass'), detail: [t('ruleLookupFirstLayerBypassOff', { reason: f.nativeBypass?.reason || '' }), whyBlacklist].filter(Boolean) }
   }
   const sets = f.nativeBypass.sets
+  const bypassOn = t('ruleLookupFirstLayerBypassOn', { sets: sets.join(', '), via: f.nativeBypass.via === 'route' ? t('ruleLookupFirstLayerViaRoute') : 'nft' })
   const hit = targetKind.value === 'domain' ? '' : listOf((rule.value.matched?.rule as Record<string, unknown> | undefined)?.rule_set).find((s) => sets.includes(s)) || ''
-  if (hit) return { state: 'ok' as RouteStageState, value: t('routeEntryBypassHit', { set: hit }), sub: t('routeEntryBypassConfigured', { sets: sets.join(', ') }), detail: t('ruleLookupFirstLayerBypassOn', { sets: sets.join(', '), via: f.nativeBypass.via === 'route' ? t('ruleLookupFirstLayerViaRoute') : 'nft' }) }
-  return { state: 'pending' as RouteStageState, value: t('routeEntryBypassUndetermined'), sub: t('routeEntryBypassConfigured', { sets: sets.join(', ') }), detail: t('routeEntryBypassUndeterminedDetail') }
+  if (hit) return { state: 'ok' as RouteStageState, value: t('routeEntryBypassHit', { set: hit }), sub: '', detail: [bypassOn, whyBlacklist].filter(Boolean) }
+  return { state: 'pending' as RouteStageState, value: t('routeEntryBypassUndetermined'), sub: '', detail: [bypassOn, t('routeEntryBypassUndeterminedDetail'), whyBlacklist].filter(Boolean) }
 })
 const ruleMatch = computed<{ state: RouteStageState; badge?: string; tone: Tone }>(() => {
   const r = rule.value
@@ -992,6 +1159,11 @@ const missingText = computed(() => {
   return list.map((m) => t(`routeTermMissing_${m}`)).join(t('routeListJoin'))
 })
 const hasResult = computed(() => (mode.value === 'terminal' ? Boolean(termResult.value) : Boolean(actual.value)))
+// 真实路由的测试结果是不是针对当前目标的(输入变了、结果还是上一个目标的时候,不给「改分流」)
+const actualTargetIsCurrent = computed(() => {
+  const r = mode.value === 'terminal' ? termResult.value : actual.value
+  return !!r?.target && r.target.toLowerCase() === props.target.toLowerCase()
+})
 const placeholderText = computed(() => (actualError.value ? '—' : actualLoading.value ? t('routeExitStatusTesting') : termBlock.value ? '—' : t('routeCmpWaiting')))
 const actualPill = computed<{ text: string; tone: Tone }>(() => {
   if (actualError.value) return { text: t('routeCmpPillFailed'), tone: 'error' }
@@ -1058,11 +1230,11 @@ const kernelDns = computed<DnsView>(() => {
 // ③ 右(内核诊断):只有连接表里认出了这条连接,才能说"经过了内核"
 const kernelEntry = computed(() => {
   const e = actual.value?.exit
-  if (!e || actualError.value) return { state: 'ok' as RouteStageState, value: '', sub: '', badge: undefined as string | undefined, tone: 'muted' as Tone }
-  if (e.chains?.length || e.rule || e.destinationIP) return { state: 'ok' as RouteStageState, value: t('routeEntryPanelInbound'), sub: t('routeEntryPanelKernel'), badge: t('routeEntryEntered'), tone: 'good' as Tone }
-  if (e.error && /^inbound:/i.test(e.error)) return { state: 'pending' as RouteStageState, value: t('routeEntryUnknown'), sub: t('routeTestErrInbound'), badge: t('routeEntryUnknown'), tone: 'pending' as Tone }
-  if (e.notSeen) return { state: 'pending' as RouteStageState, value: t('routeEntryPanelNotSeen'), sub: t(e.error ? 'routeTestNotSeenFailed' : 'routeTestNotSeen'), badge: t('routeEntryUnknown'), tone: 'pending' as Tone }
-  return { state: 'pending' as RouteStageState, value: t('routeEntryUnknown'), sub: e.connectionsError || '', badge: t('routeEntryUnknown'), tone: 'pending' as Tone }
+  if (!e || actualError.value) return { state: 'ok' as RouteStageState, value: '', sub: '', detail: '', badge: undefined as string | undefined, tone: 'muted' as Tone }
+  if (e.chains?.length || e.rule || e.destinationIP) return { state: 'ok' as RouteStageState, value: t('routeEntryPanelInbound'), sub: '', detail: t('routeEntryPanelKernel'), badge: t('routeEntryEntered'), tone: 'good' as Tone }
+  if (e.error && /^inbound:/i.test(e.error)) return { state: 'pending' as RouteStageState, value: t('routeEntryUnknown'), sub: '', detail: t('routeTestErrInbound'), badge: t('routeEntryUnknown'), tone: 'pending' as Tone }
+  if (e.notSeen) return { state: 'pending' as RouteStageState, value: t('routeEntryPanelNotSeen'), sub: '', detail: t(e.error ? 'routeTestNotSeenFailed' : 'routeTestNotSeen'), badge: t('routeEntryUnknown'), tone: 'pending' as Tone }
+  return { state: 'pending' as RouteStageState, value: t('routeEntryUnknown'), sub: '', detail: e.connectionsError || '', badge: t('routeEntryUnknown'), tone: 'pending' as Tone }
 })
 // 走节点、拿到的是真实 IP:节点按它直接连。这个地址是不是节点位置就近的 CDN,看那次解析是经节点问的还是直连问的
 const exitNodeNote = computed(() => {
@@ -1126,7 +1298,10 @@ const termDns = computed<DnsView>(() => {
     else if (k.rewrite) { label = t('routeDnsRewrite'); serverLine = server; kernelLine = t('routeTermKdnsFlowRewrite', { server }) }
     else if (k.viaProxy) { label = t('routeTestDnsProxy'); serverLine = server; kernelLine = k.outbound ? t('routeTermKdnsFlowProxy', { node: k.outbound, server }) : t('routeTermKdnsFlowProxyGroup', { detour: k.server?.detour || '', server }) }
     else { label = t('routeTestDnsDirect'); serverLine = server; kernelLine = t('routeTermKdnsFlowDirect', { lan: d.server, server }) }
-    notes.push({ text: k.ruleIndex === null ? t('routeTermKdnsFinal') : t('routeTermKdnsRule', { index: k.ruleIndex + 1, cond: k.ruleText }) })
+    // 上游 v0.1.496:规则序号为 null 但日志里给了规则文本时,用「内核 DNS 规则命中」而不是「没有命中任何规则」——
+    // 有些内核版本只给规则内容不给序号,当成「没命中」会误导。
+    if (k.ruleIndex === null && k.ruleText) notes.push({ text: t('routeTermKdnsRuleMatched', { cond: k.ruleText }) })
+    else notes.push({ text: k.ruleIndex === null ? t('routeTermKdnsFinal') : t('routeTermKdnsRule', { index: k.ruleIndex + 1, cond: k.ruleText }) })
     if (k.fakeIpLocal) notes.push({ text: t('routeTermKdnsFakeIpNote', { ip: k.answers[0] || '', node: exitNode || '?' }) })
     else if (k.fakeIp && k.viaProxy) notes.push({ text: `${k.outbound || chain[chain.length - 1] || ''}:${t('routeTestFakeIpAnswered')}`, warn: true })
     else if (k.result === 'exchanged') notes.push({ text: t('routeTermKdnsExchanged', { rcode: k.rcode, ttl: k.ttl ?? '?', ms: k.ms ?? '?' }) })
@@ -1142,7 +1317,25 @@ const termDns = computed<DnsView>(() => {
     }
   } else if (k) {
     if (k.reason === 'no-log') notes.push({ text: t('routeTermKdnsNoLog', { error: k.error || '' }), warn: true })
-    else if (f && f.forward === 'upstream') notes.push({ text: t('routeTermKdnsNotEntered') })
+    else if (k.reason === 'unsupported-log') {
+      // 内核是 mihomo:日志里没有 DNS 追踪记录。能按已部署配置推算就显示推算走向,
+      // 探测拿到 FakeIP 占位地址时单独说明(它不是真解析结果)。
+      const c = k.configured
+      if (k.probeFakeIp) {
+        kernelLine = t('routeTermKdnsMihomoLegacyFakeIp', { ip: answers[0] || '' })
+      } else if (c) {
+        const srv = c.server
+        const target = srv
+          ? [
+            srv.type === 'LOCAL' && !srv.server ? 'local' : `${(srv.type || '').toUpperCase()} ${srv.server || ''}${srv.port ? `:${srv.port}` : ''}`.trim() || srv.tag || '',
+          ].filter(Boolean).join(' ')
+          : ''
+        const head = t('routeTestDnsProxy')
+        kernelLine = t('routeTermKdnsMihomoLegacyConfigured', { target: [head, target].filter(Boolean).join(' ') })
+        if (c.ruleKey) notes.push({ text: t('routeTermKdnsMihomoConfiguredRule', { cond: c.ruleKey }) })
+      }
+      notes.push({ text: t('routeTermKdnsMihomoUnsupportedLog'), warn: true })
+    } else if (f && f.forward === 'upstream') notes.push({ text: t('routeTermKdnsNotEntered') })
     else notes.push({ text: t('routeTermKdnsNotSeen'), warn: true })
   }
   const failed = !answers.length && !answers6.length
@@ -1172,15 +1365,15 @@ const reasonText = (e: OpenboxTerminalEntry) => {
 const termEntry = computed(() => {
   const tr = termResult.value
   const e = tr?.entry
-  if (!tr || !e) return { state: 'ok' as RouteStageState, value: '', sub: '', badge: undefined as string | undefined, tone: 'muted' as Tone }
-  if (e.kind === 'bypass') return { state: 'ok' as RouteStageState, value: t('routeTermEntryBypass'), sub: t('routeTermEntryBypassSub', { device: e.device || '' }), badge: t('routeTermBypassed'), tone: 'good' as Tone }
+  if (!tr || !e) return { state: 'ok' as RouteStageState, value: '', sub: '', detail: '', badge: undefined as string | undefined, tone: 'muted' as Tone }
+  if (e.kind === 'bypass') return { state: 'ok' as RouteStageState, value: t('routeTermEntryBypass'), sub: t('routeTermEntryBypassSub', { device: e.device || '' }), detail: '', badge: t('routeTermBypassed'), tone: 'good' as Tone }
   if (e.kind === 'kernel') {
     const sub = e.via === 'redirect'
       ? t('routeTermEntryRedirectSub', { port: e.redirectPort ?? '' })
       : e.via === 'tun' ? t('routeTermEntryTunSub', { device: e.evidence.tunDevice || 'tun' }) : t('routeTermEntrySeenSub')
-    return { state: 'ok' as RouteStageState, value: t('routeEntryKernel'), sub, badge: t('routeEntryEntered'), tone: 'good' as Tone }
+    return { state: 'ok' as RouteStageState, value: t('routeEntryKernel'), sub, detail: '', badge: t('routeEntryEntered'), tone: 'good' as Tone }
   }
-  return { state: 'pending' as RouteStageState, value: t('routeTermEntryUnknown'), sub: reasonText(e), badge: t('routeEntryUnknown'), tone: 'pending' as Tone }
+  return { state: 'pending' as RouteStageState, value: t('routeTermEntryUnknown'), sub: reasonText(e), detail: '', badge: t('routeEntryUnknown'), tone: 'pending' as Tone }
 })
 const entryEvidence = computed<DetailLine[]>(() => {
   const tr = termResult.value
@@ -1210,14 +1403,14 @@ const ruleView = computed(() => {
   if (mode.value === 'terminal') {
     const tr = termResult.value
     const e = tr?.entry
-    if (!tr || !e) return { skipped: false, notSeen: false, owner: '', rule: '' }
-    if (e.kind === 'bypass') return { skipped: true, notSeen: false, owner: '', rule: '' }
+    if (!tr || !e) return { skipped: false, notSeen: false, owner: '', rule: '', noDomain: false }
+    if (e.kind === 'bypass') return { skipped: true, notSeen: false, owner: '', rule: '', noDomain: false }
     const k = tr.kernel
-    if (e.kind === 'kernel' && !k?.seen) return { skipped: false, notSeen: true, owner: '', rule: '' }
-    return { skipped: false, notSeen: false, owner: k?.chains?.[0] || '', rule: k?.rule || '' }
+    if (e.kind === 'kernel' && !k?.seen) return { skipped: false, notSeen: true, owner: '', rule: '', noDomain: false }
+    return { skipped: false, notSeen: false, owner: k?.chains?.[0] || '', rule: k?.rule || '', noDomain: Boolean(k?.noDomain) }
   }
   const e = actual.value?.exit
-  return { skipped: false, notSeen: false, owner: e?.chains?.[0] || '', rule: e?.rule || '' }
+  return { skipped: false, notSeen: false, owner: e?.chains?.[0] || '', rule: e?.rule || '', noDomain: Boolean(e?.noDomain) }
 })
 const actualRule = computed<{ state: RouteStageState; badge?: string; tone: Tone }>(() => {
   if (!hasResult.value || actualError.value) return { state: 'ok', tone: 'muted' }
@@ -1228,22 +1421,26 @@ const actualRule = computed<{ state: RouteStageState; badge?: string; tone: Tone
   return { state: 'pending', badge: t('routeEntryUnknown'), tone: 'pending' }
 })
 // ⑤:旁路 → "系统转发,经 WAN 设备直接出去";进内核 → 内核记录的链路;都带 HTTP 结果
+// 「规则匹配」那一站已经写了连接归属(链路第一跳),出口这一站就不再重复,只留后面的;只有一跳时原样保留
+const withoutOwnerHop = (chains: string[]) => (chains.length > 1 ? chains.slice(1) : chains)
 const exitView = computed(() => {
   if (mode.value === 'terminal') {
     const tr = termResult.value
     const x = tr?.exit
-    if (!tr || !x) return { chains: [] as string[], status: undefined as number | undefined, error: '', ms: undefined as number | undefined, forward: null as { device: string; gateway: string } | null }
+    if (!tr || !x) return { chains: [] as string[], status: undefined as number | undefined, error: '', ms: undefined as number | undefined, forward: null as { device: string; gateway: string } | null, challenge: '' }
     const forward = tr.entry?.kind === 'bypass' ? { device: x.forward?.device || tr.entry.device || '', gateway: x.forward?.gateway || tr.entry.gateway || '' } : null
-    return { chains: tr.kernel?.chains || [], status: x.status, error: x.error || '', ms: x.ms, forward }
+    return { chains: withoutOwnerHop(tr.kernel?.chains || []), status: x.status, error: x.error || '', ms: x.ms, forward, challenge: x.challenge || '' }
   }
   const e = actual.value?.exit
-  return { chains: e?.chains || [], status: e?.status, error: e?.error || '', ms: e?.ms, forward: null }
+  return { chains: withoutOwnerHop(e?.chains || []), status: e?.status, error: e?.error || '', ms: e?.ms, forward: null, challenge: e?.challenge || '' }
 })
 const actualExit = computed<{ state: RouteStageState; badge?: string; tone: Tone }>(() => {
   if (!hasResult.value || actualError.value) return { state: 'ok', tone: 'muted' }
   const v = exitView.value
   const badge = v.ms !== undefined ? `${v.ms} ms` : undefined
   if (v.error) return { state: 'pending', badge, tone: 'error' }
+  // 被人机验证拦下的 403:请求通了,线路没问题,不按失败显示
+  if (v.challenge) return { state: 'ok', badge, tone: 'good' }
   if (v.status !== undefined && v.status >= 400) return { state: 'ok', badge, tone: 'pending' }
   return { state: 'ok', badge, tone: 'good' }
 })
@@ -1253,18 +1450,132 @@ const exitDetails = computed<DetailLine[]>(() => {
     const tr = termResult.value
     const x = tr?.exit
     if (!tr || !x) return out
+    if (x.error) out.push({ text: t('routeTestRequestFailed', { message: errorText(x.error) }), warn: true })
     if (x.connectTo) out.push({ text: t('routeExitTarget', { ip: x.connectTo }), mono: true })
     if (tr.source && x.localPort) out.push({ text: t('routeTermExitLocalPort', { ip: tr.source.ip, port: x.localPort }), mono: true })
     if (x.forward) out.push({ text: t('routeTermExitForwardAddress', { device: x.forward.device, address: x.forward.address || '—' }), mono: true })
+    if (exitView.value.forward?.gateway) out.push({ text: t('routeTermExitGateway', { gateway: exitView.value.forward.gateway }), mono: true })
+    if (x.challenge === 'cloudflare') out.push({ text: t('routeTestChallengeCloudflare'), warn: true })
     if (tr.kernel?.seen && tr.kernel.viaProxy && x.connectTo) out.push({ text: t('routeTestExitByIpDirectDns', { ip: x.connectTo }), warn: true })
     return out
   }
   const a = actual.value
   if (!a) return out
+  if (a.exit.error) out.push({ text: t('routeTestRequestFailed', { message: errorText(a.exit.error) }), warn: true })
+  if (a.exit.challenge === 'cloudflare') out.push({ text: t('routeTestChallengeCloudflare'), warn: true })
   if (actualExitIp.value) out.push({ text: t('routeExitTarget', { ip: actualExitIp.value }), mono: true })
   if (a.exit6) out.push({ text: `IPv6 ${a.exit6.connectTo}: ${a.exit6.ok ? `HTTP ${a.exit6.status} · ${a.exit6.ms}ms` : t('routeTestRequestFailed', { message: errorText(a.exit6.error || '') })}`, warn: !a.exit6.ok })
   if (exitNodeNote.value) out.push({ text: exitNodeNote.value.text, warn: exitNodeNote.value.warn })
   return out
+})
+
+// ---------- 出场动画:两列各站从下往上一站接一站亮起 ----------
+// 查询 / 测试开始时该列先藏起来(只留站号圆圈和主线),结果回来后主线自下而上生长,圆圈、文字、箭头在主线经过时淡入;
+// 右列等左列放完再放
+const gridRef = ref<HTMLElement>()
+const hidden = reactive({ left: true, right: true })
+const REVEAL_MS = 700
+const FADE_MS = 240
+const EASE = 'cubic-bezier(0.23, 1, 0.32, 1)'
+const revealAnims: Record<'left' | 'right', Animation[]> = { left: [], right: [] }
+let rightQueued = false
+let leftDoneAt = 0
+const midY = (el: Element) => {
+  const r = el.getBoundingClientRect()
+  return (r.top + r.bottom) / 2
+}
+const resetReveal = (side: 'left' | 'right') => {
+  for (const a of revealAnims[side]) a.cancel()
+  revealAnims[side] = []
+  hidden[side] = true
+  if (side === 'right') rightQueued = false
+}
+const playReveal = (side: 'left' | 'right', grid: HTMLElement, list: Animation[]) => {
+  const cells = Array.from(grid.querySelectorAll<HTMLElement>(`.route-cell-${side}[data-stage]`)).sort(
+    (a, b) => Number(a.dataset.stage) - Number(b.dataset.stage),
+  )
+  const lines = cells.map((c) => c.querySelector<HTMLElement>(':scope > .route-line'))
+  const rects = lines.map((l) => l?.getBoundingClientRect())
+  const total = rects.reduce((n, r) => n + (r ? r.height : 0), 0)
+  if (!total) return
+  const perPx = REVEAL_MS / total
+  const base = side === 'right' ? Math.max(0, leftDoneAt - performance.now()) : 0
+  let done = 0
+  cells.forEach((cell, i) => {
+    const line = lines[i]
+    const rect = rects[i]
+    // 主线长到某个 y 的时刻
+    const reachAt = (y: number) => {
+      if (!rect) return base + done * perPx
+      const grown = Math.min(Math.max(rect.bottom - y, 0), rect.height)
+      return base + (done + grown) * perPx
+    }
+    if (line && rect) {
+      list.push(
+        line.animate([{ transform: 'scaleY(0)' }, { transform: 'scaleY(1)' }], {
+          duration: rect.height * perPx,
+          delay: base + done * perPx,
+          easing: 'linear',
+          fill: 'backwards',
+        }),
+      )
+      line.style.transformOrigin = 'bottom'
+    }
+    const marker = cell.querySelector<HTMLElement>(':scope > .route-marker')
+    const textDelay = reachAt(marker ? midY(marker) : rect ? rect.bottom : 0)
+    for (const child of Array.from(cell.children) as HTMLElement[]) {
+      if (child === line) continue
+      if (child.classList.contains('route-marker')) {
+        list.push(child.animate([{ opacity: 0, scale: 0.6 }, { opacity: 1, scale: 1 }], { duration: FADE_MS, delay: textDelay, easing: EASE, fill: 'backwards' }))
+      } else if (child.classList.contains('route-rise')) {
+        list.push(child.animate([{ opacity: 0 }, { opacity: 1 }], { duration: FADE_MS, delay: reachAt(midY(child)), easing: EASE, fill: 'backwards' }))
+      } else {
+        list.push(child.animate([{ opacity: 0, translate: '0 6px' }, { opacity: 1, translate: '0 0' }], { duration: FADE_MS, delay: textDelay, easing: EASE, fill: 'backwards' }))
+      }
+    }
+    done += rect ? rect.height : 0
+  })
+  if (side === 'left') {
+    leftDoneAt = performance.now() + REVEAL_MS + FADE_MS
+    if (rightQueued) {
+      rightQueued = false
+      startReveal('right')
+    }
+  }
+}
+const startReveal = (side: 'left' | 'right') => {
+  const grid = gridRef.value
+  if (!grid) return
+  if (side === 'right' && hidden.left) {
+    rightQueued = true
+    return
+  }
+  for (const a of revealAnims[side]) a.cancel()
+  const list: Animation[] = []
+  revealAnims[side] = list
+  hidden[side] = false
+  void nextTick(() => {
+    if (revealAnims[side] === list) playReveal(side, grid, list)
+  })
+}
+watch(
+  () => [props.target, props.port],
+  () => {
+    resetReveal('left')
+    resetReveal('right')
+  },
+)
+watch(actualLoading, (v) => {
+  if (v) resetReveal('right')
+})
+watch(ruleLoading, (v, old) => {
+  if (!v && old) startReveal('left')
+}, { flush: 'post' })
+watch(actualLoading, (v, old) => {
+  if (!v && old) startReveal('right')
+}, { flush: 'post' })
+onBeforeUnmount(() => {
+  for (const a of [...revealAnims.left, ...revealAnims.right]) a.cancel()
 })
 </script>
 
@@ -1286,19 +1597,28 @@ const exitDetails = computed<DetailLine[]>(() => {
 .route-head-icon {
   position: absolute;
   left: 0.9rem;
-  top: 1rem;
+  top: 1.125rem;
   width: 1.75rem;
   height: 1.75rem;
 }
 .route-head {
   background-color: var(--color-base-100);
-  border-top-left-radius: var(--app-radius-box, 1rem);
-  border-top-right-radius: var(--app-radius-box, 1rem);
+  border-top-left-radius: var(--app-radius-panel, 1.25rem);
+  border-top-right-radius: var(--app-radius-panel, 1.25rem);
   border-bottom: 1px solid color-mix(in srgb, var(--color-base-300) 60%, transparent);
 }
 @media (min-width: 768px) {
   .route-cell {
     order: 0;
   }
+}
+/* 出场前:该列各站只留圆圈和主线(透明),文字等动画放 */
+.route-hide-left :deep(.route-cell-left[data-stage] > *),
+.route-hide-right :deep(.route-cell-right[data-stage] > *) {
+  opacity: 0;
+}
+.route-hide-left :deep(.route-cell-left[data-stage] > :not(.route-line, .route-marker, .route-rise)),
+.route-hide-right :deep(.route-cell-right[data-stage] > :not(.route-line, .route-marker, .route-rise)) {
+  display: none;
 }
 </style>

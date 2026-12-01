@@ -72,6 +72,9 @@ export enum PROXY_SORT_TYPE {
   NAME_DESC = 'namedesc',
   LATENCY_ASC = 'latencyasc',
   LATENCY_DESC = 'latencydesc',
+  // 上游 v0.1.494:按节点评分排序(高分为好)
+  SCORE_ASC = 'scoreasc',
+  SCORE_DESC = 'scoredesc',
 }
 
 export enum PROXY_PREVIEW_TYPE {
@@ -89,6 +92,7 @@ export enum PROXY_TAB_TYPE {
 export enum SORT_TYPE {
   HOST = 'host',
   CHAINS = 'chains',
+  OUTBOUND = 'outbound',
   RULE = 'rule',
   TYPE = 'type',
   CONNECT_TIME = 'connectTime',
@@ -105,10 +109,33 @@ export enum SORT_DIRECTION {
   DESC = 'desc',
 }
 
-export enum CONNECTION_TAB_TYPE {
-  ACTIVE = 'activeConnections',
-  CLOSED = 'closedConnections',
+// 排序项 → 它对应的列:排序菜单只列当前视图里显示着的列,表头在这一列上画升 / 降序箭头
+export const SORT_TYPE_COLUMN: Record<SORT_TYPE, CONNECTIONS_TABLE_ACCESSOR_KEY> = {
+  [SORT_TYPE.HOST]: CONNECTIONS_TABLE_ACCESSOR_KEY.Host,
+  [SORT_TYPE.CHAINS]: CONNECTIONS_TABLE_ACCESSOR_KEY.Chains,
+  [SORT_TYPE.OUTBOUND]: CONNECTIONS_TABLE_ACCESSOR_KEY.Outbound,
+  [SORT_TYPE.RULE]: CONNECTIONS_TABLE_ACCESSOR_KEY.Rule,
+  [SORT_TYPE.TYPE]: CONNECTIONS_TABLE_ACCESSOR_KEY.Type,
+  [SORT_TYPE.CONNECT_TIME]: CONNECTIONS_TABLE_ACCESSOR_KEY.ConnectTime,
+  [SORT_TYPE.DOWNLOAD]: CONNECTIONS_TABLE_ACCESSOR_KEY.Download,
+  [SORT_TYPE.DOWNLOAD_SPEED]: CONNECTIONS_TABLE_ACCESSOR_KEY.DlSpeed,
+  [SORT_TYPE.UPLOAD]: CONNECTIONS_TABLE_ACCESSOR_KEY.Upload,
+  [SORT_TYPE.UPLOAD_SPEED]: CONNECTIONS_TABLE_ACCESSOR_KEY.UlSpeed,
+  [SORT_TYPE.SOURCE_IP]: CONNECTIONS_TABLE_ACCESSOR_KEY.SourceIP,
+  [SORT_TYPE.INBOUND_USER]: CONNECTIONS_TABLE_ACCESSOR_KEY.InboundUser,
 }
+
+// 连接页的分组方式:值同时是页签文案的 i18n 键(和上游 v0.1.423 一致)
+export enum CONNECTION_GROUP_MODE {
+  DEVICE = 'connectionsByDevice',
+  TARGET = 'connectionsByTarget',
+}
+
+// 连接页顶部的分组页签:不分组(平铺所有连接)/ 按终端 / 按目标(和上游 v0.1.488 一致)
+export type CONNECTION_VIEW_MODE = 'none' | CONNECTION_GROUP_MODE
+
+// 展开一个分组之后,组内还能再分:不分 / 按分流 / 按另一个维度(终端分组里是目标,目标分组里是终端)
+export type CONNECTION_SUBGROUP_MODE = 'none' | 'routing' | CONNECTION_GROUP_MODE
 
 export enum LOG_LEVEL {
   Trace = 'trace',
@@ -161,7 +188,7 @@ export enum PROXY_CARD_SIZE {
 
 export enum MIN_PROXY_CARD_WIDTH {
   SMALL = 130,
-  LARGE = 145,
+  LARGE = 155,
 }
 
 export enum PROXY_CHAIN_DIRECTION {
@@ -183,27 +210,59 @@ export enum PROXY_TYPE {
   LoadBalance = 'loadbalance',
 }
 
-export const SIMPLE_CARD_STYLE = [
-  [CONNECTIONS_TABLE_ACCESSOR_KEY.Host, CONNECTIONS_TABLE_ACCESSOR_KEY.ConnectTime],
+// 连接卡片里的「路由设置」虚拟列(对齐上游 v0.1.423):显示这条连接命中的路由策略,不是 CONNECTIONS_TABLE_ACCESSOR_KEY 里的真实列
+export const TARGET_ROUTING_COLUMN = 'targetRouting'
+
+// 「关闭」按钮固定在卡片最左,不属于可排布的列
+export type ConnectionCardColumn =
+  | Exclude<CONNECTIONS_TABLE_ACCESSOR_KEY, CONNECTIONS_TABLE_ACCESSOR_KEY.Close>
+  | typeof TARGET_ROUTING_COLUMN
+
+// 卡片每一行固定三列(左 / 中 / 右),每列是一组字段
+export type ConnectionCardRow = [
+  ConnectionCardColumn[],
+  ConnectionCardColumn[],
+  ConnectionCardColumn[],
+]
+
+// 表头 / 卡片设置里个别列的显示名与列 key 不同:源 IP 叫「设备」,主机叫「目标」
+export const CONNECTION_COLUMN_LABEL_MAP: Partial<Record<CONNECTIONS_TABLE_ACCESSOR_KEY, string>> =
+  {
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.SourceIP]: 'connectionDevice',
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.Host]: 'connectionTarget',
+  }
+
+export const DEFAULT_CONNECTION_CARD_PC: ConnectionCardRow[] = [
   [
-    CONNECTIONS_TABLE_ACCESSOR_KEY.Chains,
-    CONNECTIONS_TABLE_ACCESSOR_KEY.DlSpeed,
-    CONNECTIONS_TABLE_ACCESSOR_KEY.Close,
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.SourceIP],
+    [TARGET_ROUTING_COLUMN, CONNECTIONS_TABLE_ACCESSOR_KEY.Outbound],
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.Host],
+  ],
+  [
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.ConnectTime],
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.Type],
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.DlSpeed, CONNECTIONS_TABLE_ACCESSOR_KEY.UlSpeed],
   ],
 ]
 
-export const DETAILED_CARD_STYLE = [
-  [CONNECTIONS_TABLE_ACCESSOR_KEY.Host, CONNECTIONS_TABLE_ACCESSOR_KEY.ConnectTime],
+export const DEFAULT_CONNECTION_CARD_MOBILE: ConnectionCardRow[] = [
+  [[CONNECTIONS_TABLE_ACCESSOR_KEY.SourceIP], [], [CONNECTIONS_TABLE_ACCESSOR_KEY.Host]],
+  [[CONNECTIONS_TABLE_ACCESSOR_KEY.Outbound], [], []],
   [
-    CONNECTIONS_TABLE_ACCESSOR_KEY.Type,
-    CONNECTIONS_TABLE_ACCESSOR_KEY.Download,
-    CONNECTIONS_TABLE_ACCESSOR_KEY.Upload,
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.ConnectTime],
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.Type],
+    [CONNECTIONS_TABLE_ACCESSOR_KEY.DlSpeed, CONNECTIONS_TABLE_ACCESSOR_KEY.UlSpeed],
   ],
-  [
-    CONNECTIONS_TABLE_ACCESSOR_KEY.Chains,
-    CONNECTIONS_TABLE_ACCESSOR_KEY.DlSpeed,
-    CONNECTIONS_TABLE_ACCESSOR_KEY.Close,
-  ],
+]
+
+// 表格的「关闭」列固定在最左,不进列设置
+export const DEFAULT_CONNECTION_TABLE_COLUMNS: CONNECTIONS_TABLE_ACCESSOR_KEY[] = [
+  CONNECTIONS_TABLE_ACCESSOR_KEY.SourceIP,
+  CONNECTIONS_TABLE_ACCESSOR_KEY.Outbound,
+  CONNECTIONS_TABLE_ACCESSOR_KEY.Host,
+  CONNECTIONS_TABLE_ACCESSOR_KEY.DlSpeed,
+  CONNECTIONS_TABLE_ACCESSOR_KEY.UlSpeed,
+  CONNECTIONS_TABLE_ACCESSOR_KEY.ConnectTime,
 ]
 
 export const ALL_THEME = [
@@ -284,24 +343,33 @@ export const DEFAULT_THEME = {
 
 export type THEME = Record<string, string>
 
+// 上游 v0.1.396 起 IP 信息只剩 Net.Coffee 一个来源
 export enum IP_INFO_API {
-  IPSB = 'ip.sb',
-  IPWHOIS = 'ipwho.is',
-  IPAPI = 'ipapi.is',
+  NETCOFFEE = 'Net.Coffee',
 }
 
 // 设置页顶部的一级页签。SETTINGS_MENU_KEY(见下)是「面板设置」这一个页签**内部**
 // 堆叠的那几组卡片,两者层级不同:一级页签切换的是整块内容,SETTINGS_MENU_KEY 只
 // 决定面板设置里各组卡片的显示与顺序(仍由齿轮里的可见性弹窗控制)。
+// 「连接」页顶栏的三个页签(原来的规则页、日志页并进了连接页)
+export enum CONNECTION_WORKSPACE_TAB {
+  routing = 'routing',
+  connections = 'connections',
+  logs = 'logs',
+}
+
 export enum SETTINGS_TAB {
   panel = 'panel',
   subscriptions = 'subscriptions',
   groups = 'groups',
   routing = 'routing',
   clients = 'clients',
+  chain = 'chain',
   dns = 'dns',
   kernel = 'kernel',
   share = 'share',
+  // 上游这个页签的 data-key / ?tab= 取值是 `apps`(不是 clientApp),深链和缓存状态都按它走
+  apps = 'apps',
 }
 
 export enum SETTINGS_MENU_KEY {
@@ -320,3 +388,6 @@ export enum OVERVIEW_CARD {
   ConnectionHistory = 'ConnectionHistory',
   RuleHitCountCard = 'RuleHitCountCard',
 }
+
+// 节点组成员数到这个值走大组的省力路径:ProxyNodeList 按行虚拟渲染,节点卡片的滑动高亮关闭(上游 v0.1.500 的阈值)
+export const PROXY_VIRTUAL_MEMBER_COUNT = 80

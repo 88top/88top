@@ -4,46 +4,94 @@
       class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
       :style="padding"
     >
-      <div class="flex flex-col gap-2 px-2 md:py-2">
+      <div class="flex flex-col app-page-content app-card-gap">
+        <!-- 顶部总卡片:标识、平台、版本、状态、启停、更新都在这一张里 -->
         <KernelServiceCard
           :status="status"
           :kernel-version="kernelVersion"
+          :profile="profile"
+          :patch-profile="patchProfile"
           @refresh="loadStatus"
+        >
+          <!-- 内核切换(sing-box / Mihomo):选另一个内核后先预检,通过才切换并重启 -->
+          <template #kernel-controls>
+            <RouterKernelSwitch
+              :kernel-version="kernelVersion"
+              @switched="loadStatus"
+            />
+          </template>
+        </KernelServiceCard>
+
+        <!-- Docker 旁路由:容器自检和升级方法,只在容器里跑时出现 -->
+        <ContainerCard
+          v-if="serviceStatus?.platform === 'container'"
+          :status="serviceStatus"
         />
 
-        <!-- 内核参数:DNS 劫持、直连、IPv6、测速地址。改动写进档案,重启内核后生效。 -->
+        <!-- 内核参数:DNS 劫持、直连、IPv6、测速地址。改动写进档案,重启内核后生效。
+             相邻的设置合成三张大卡片,卡片之间用分隔线隔开。 -->
         <template v-if="profile">
-          <NodeDirectCard
-            :profile="profile"
-            :patch-profile="patchProfile"
-          />
-          <Ipv6Card
-            :profile="profile"
-            :patch-profile="patchProfile"
-          />
-          <TestUrlCard
-            :profile="profile"
-            :patch-profile="patchProfile"
-          />
-          <TrafficRetentionCard
-            :profile="profile"
-            :patch-profile="patchProfile"
-          />
-          <!-- 导出 / 导入:导入后档案换了,重新拉一遍状态和档案 -->
-          <BackupCard
-            :profile="profile"
-            @imported="onImported"
-          />
-          <!-- 导出诊断包:反馈问题用,和备份放一起 -->
-          <DiagnosticsCard />
-        </template>
+          <div class="card bg-base-100 border-base-300/60 border">
+            <div class="kernel-group">
+              <DirectBypassCard
+                :profile="profile"
+                :patch-profile="patchProfile"
+              />
+              <BlockQuicCard
+                :profile="profile"
+                :patch-profile="patchProfile"
+              />
+              <BypassPortsCard
+                :profile="profile"
+                :patch-profile="patchProfile"
+              />
+              <!-- Mihomo 才有:额外 TLS 嗅探端口 -->
+              <MihomoTlsSniffPortsCard
+                v-if="kernelVersion?.kernel === 'mihomo'"
+                :profile="profile"
+                :patch-profile="patchProfile"
+              />
+              <Ipv6Card
+                :profile="profile"
+                :patch-profile="patchProfile"
+              />
+              <TunOptionsCard
+                :profile="profile"
+                :patch-profile="patchProfile"
+              />
+            </div>
+          </div>
 
-        <!-- 程序、内核、Geo 数据统一更新 -->
-        <template v-if="profile">
-          <OpenboxUpdateCard
-            :profile="profile"
-            :patch-profile="patchProfile"
-          />
+          <div class="card bg-base-100 border-base-300/60 border">
+            <div class="kernel-group">
+              <TestUrlCard
+                :profile="profile"
+                :patch-profile="patchProfile"
+              />
+              <BandwidthSettingsCard
+                :profile="profile"
+                :patch-profile="patchProfile"
+              />
+              <TrafficRetentionCard
+                :profile="profile"
+                :patch-profile="patchProfile"
+              />
+              <!-- 路由器系统时区:定时任务按路由器本地时间跑 -->
+              <TimezoneCard />
+            </div>
+          </div>
+
+          <div class="card bg-base-100 border-base-300/60 border">
+            <div class="kernel-group">
+              <!-- 导出 / 导入:导入后档案换了,重新拉一遍状态和档案 -->
+              <BackupCard
+                :profile="profile"
+                @imported="onImported"
+              />
+              <!-- 导出诊断包:反馈问题用,和备份放一起 -->
+              <DiagnosticsCard />
+            </div>
+          </div>
         </template>
       </div>
     </div>
@@ -51,15 +99,22 @@
 </template>
 
 <script setup lang="ts">
-import { refreshServiceStatus } from '@/composables/kernelService'
+import { refreshServiceStatus, serviceStatus } from '@/composables/kernelService'
 import type { OpenboxKernelVersion, OpenboxProfile, OpenboxServiceStatus } from '@/api/openbox'
 import { fetchKernelVersion, fetchProfile, saveProfile } from '@/api/openbox'
+import ContainerCard from '@/components/kernel/ContainerCard.vue'
 import KernelServiceCard from '@/components/kernel/KernelServiceCard.vue'
-import NodeDirectCard from '@/components/kernel/NodeDirectCard.vue'
-import OpenboxUpdateCard from '@/components/kernel/OpenboxUpdateCard.vue'
+import DirectBypassCard from '@/components/kernel/DirectBypassCard.vue'
+import BlockQuicCard from '@/components/kernel/BlockQuicCard.vue'
+import BypassPortsCard from '@/components/kernel/BypassPortsCard.vue'
+import MihomoTlsSniffPortsCard from '@/components/kernel/MihomoTlsSniffPortsCard.vue'
+import RouterKernelSwitch from '@/components/kernel/RouterKernelSwitch.vue'
 import BackupCard from '@/components/kernel/BackupCard.vue'
+import BandwidthSettingsCard from '@/components/kernel/BandwidthSettingsCard.vue'
 import TrafficRetentionCard from '@/components/kernel/TrafficRetentionCard.vue'
+import TimezoneCard from '@/components/kernel/TimezoneCard.vue'
 import DiagnosticsCard from '@/components/kernel/DiagnosticsCard.vue'
+import TunOptionsCard from '@/components/kernel/TunOptionsCard.vue'
 import Ipv6Card from '@/components/routing/Ipv6Card.vue'
 import TestUrlCard from '@/components/routing/TestUrlCard.vue'
 import { usePaddingForViews } from '@/composables/paddingViews'
@@ -120,3 +175,50 @@ onMounted(async () => {
   await Promise.all([loadStatus(), loadProfile()])
 })
 </script>
+
+<style>
+/* 把相邻的设置卡片拼成一张:去掉各自的外框、底色、毛玻璃,中间只留一条分隔线。
+   主题(背景图模式)会给所有 .card 强加半透明底和模糊,所以这里要用 !important 压住 */
+.kernel-group {
+  display: flex;
+  flex-direction: column;
+}
+.kernel-group > .card {
+  border-width: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+/* 分隔线两端缩进一个卡片间距,不顶到外框(与上游一致) */
+.kernel-group > .card + .card::before {
+  content: '';
+  margin-inline: var(--app-card-space, 12px);
+  border-top: 1px solid var(--app-divider-color, color-mix(in oklab, var(--color-base-300) 60%, transparent));
+}
+/* 每张设置卡片里,标题和它下面的说明之间再空出 4px,与上游 v0.1.317 一致 */
+.kernel-group .card-body > div:first-child > p {
+  margin-top: 0.25rem;
+}
+/* 这一页的按钮、输入框、下拉、黑白名单切换统一用胶囊形,和上游一致。
+   主题自己也在管这些控件的圆角,不加 !important 压不住 */
+.kernel-top .btn,
+.kernel-group .btn,
+.kernel-top .select,
+.kernel-group .select,
+.kernel-top .input,
+.kernel-group .input,
+.kernel-group .tabs-box,
+.kernel-group .tabs-box .tab {
+  border-radius: 9999px !important;
+}
+/* 平台卡片:本机所在的那张白底、深一点的边框;其余几张浅灰底(与 v0.1.337 一致) */
+#app-content .router-platform-tiles > :not(.platform-tile-current) {
+  background-color: color-mix(in oklab, var(--color-base-content) 7%, var(--color-base-100)) !important;
+}
+#app-content .platform-tile-current {
+  border-color: color-mix(in oklab, var(--color-base-content) 35%, transparent);
+  background-color: var(--color-base-100) !important;
+}
+</style>

@@ -2,13 +2,13 @@
   <!-- dashboard -->
   <div
     v-if="hasVisibleItems"
-    class="settings-section relative flex flex-col gap-2 p-4 text-sm"
+    class="settings-section relative flex flex-col app-card-gap app-card-inset text-sm"
   >
     <!-- 标题就是「通用」:这块(语言/圆角/背景/主题)和下面 GeneralSettings 的几行合成一组 -->
     <div class="settings-title">
       {{ $t('general') }}
       <button
-        class="btn btn-sm absolute top-4 right-4"
+        class="btn btn-sm absolute top-[var(--app-card-space)] right-[var(--app-card-space)]"
         @click="refreshPages"
         v-if="isPWA"
       >
@@ -22,9 +22,16 @@
         v-if="isVisibleCustomBackgroundURL"
         class="setting-item"
       >
-        <div class="setting-item-label">
+        <label class="setting-item-label flex items-center gap-2">
           {{ $t('customBackgroundURL') }}
-        </div>
+          <input
+            v-model="customBackgroundEnabled"
+            type="checkbox"
+            role="switch"
+            class="toggle toggle-sm shrink-0"
+            :aria-label="$t('showPanelBackground')"
+          />
+        </label>
         <div
           class="join"
           :class="isBackgroundDragOver ? 'ring-primary rounded-field ring-1' : ''"
@@ -99,30 +106,22 @@
         v-if="isVisibleGlobalRadius"
         class="setting-item"
       >
-        <div class="setting-item-label">
+        <label
+          for="global-corner-radius"
+          class="setting-item-label"
+        >
           {{ $t('globalRadius') }}
-        </div>
-        <div class="join radius-stepper max-w-64">
-          <button
-            class="btn btn-sm join-item min-w-12 px-0 text-xl"
-            @click="adjustGlobalRadius(-1)"
-            :disabled="globalRadius <= 0"
-          >
-            -
-          </button>
-          <div
-            class="input input-sm join-item pointer-events-none min-w-24 flex-1 justify-center text-center text-base font-medium"
-          >
-            {{ globalRadius }}px
-          </div>
-          <button
-            class="btn btn-sm join-item min-w-12 px-0 text-xl"
-            @click="adjustGlobalRadius(1)"
-            :disabled="globalRadius >= 24"
-          >
-            +
-          </button>
-        </div>
+        </label>
+        <NumberStepper
+          id="global-corner-radius"
+          class="max-w-64"
+          v-model="globalRadius"
+          :label="$t('globalRadius')"
+          unit="px"
+          :min="0"
+          :max="50"
+          integer
+        />
       </div>
       <div
         v-if="isVisibleTheme"
@@ -147,6 +146,8 @@
       <!-- GeneralSettings 把它的几行(空闲 UDP / 修改密码 / IP 信息 API)放进来,和上面同一个网格 -->
       <slot />
     </div>
+    <!-- 「布局」小节由 GeneralSettings 通过具名插槽放进来,和「通用」同在一张卡片里(v0.1.413) -->
+    <slot name="layout" />
     <!-- 「更新面板 / 自动更新」已去掉:面板由 Open-Box 自己发布,sing-box 也没有 /upgrade/ui 接口 -->
   </div>
 </template>
@@ -161,12 +162,14 @@ import {
   themeMode,
   THEME_MODES,
   blurIntensity,
+  customBackgroundEnabled,
   customBackgroundURL,
   dashboardTransparent,
   globalRadius,
 } from '@/store/settings'
 import { AdjustmentsHorizontalIcon, ArrowPathIcon, ArrowUpTrayIcon } from '@heroicons/vue/24/outline'
 import { computed, ref, watch } from 'vue'
+import NumberStepper from '../common/NumberStepper.vue'
 import TextInput from '../common/TextInput.vue'
 
 const k = GENERAL_ITEM_KEYS
@@ -190,11 +193,6 @@ const hasVisibleItems = computed(() => {
     isVisibleTheme.value
   )
 })
-
-const adjustGlobalRadius = (step: number) => {
-  const currentValue = Number(globalRadius.value || 0)
-  globalRadius.value = Math.min(24, Math.max(0, currentValue + step))
-}
 
 watch(customBackgroundURL, (value) => {
   if (value) {

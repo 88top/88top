@@ -9,15 +9,25 @@ import {
   isSingBox,
   selectProxyAPI,
 } from '@/api'
-import { failoverDisplayName, failoverMembersOf, isFailoverGroup, isFailoverInternalTag } from '@/store/openboxFailover'
+import {
+  failoverDisplayName,
+  isFailoverGroup,
+  isFailoverInternalTag,
+  isManualFailoverLaneTag,
+  recheckFailoverGroup,
+} from '@/store/openboxFailover'
 import { iconUrlFor } from '@/helper/iconUrl'
+import { i18n } from '@/i18n'
+import { summarizeLatencyReasons } from '@/helper/latencyReason'
 import {
   loadOpenboxNodeGroups,
   loadOpenboxSiteSets,
   managedOutbounds,
   nodeProviders,
+  nodeUpstreams,
   siteSetIcons,
   siteSetIconScales,
+  siteSetNames,
 } from '@/store/openboxSiteSets'
 import {
   GLOBAL,
@@ -29,13 +39,13 @@ import {
   TEST_URL,
 } from '@/constant'
 import { isProxyGroup } from '@/helper'
-import { showNotification } from '@/helper/notification'
+import { dismissNotification, showNotification } from '@/helper/notification'
 import type { History, Proxy, ProxyProvider } from '@/types'
 import { useStorage } from '@vueuse/core'
 import { last } from 'lodash'
 import pLimit from 'p-limit'
 import { computed, ref } from 'vue'
-import { activeConnections } from './connections'
+import { activeConnections, closedConnections } from './connections'
 import {
   automaticDisconnection,
   groupTestUrls,
@@ -47,7 +57,15 @@ import {
   directTestUrl,
 } from './settings'
 import { initSmartWeights } from './smart'
-import { loadLatencyHistory, reportLatencyTimeouts, syncLatencyHistory } from '@/store/latencyHistory'
+import {
+  commitLatencySuccesses,
+  insertLocalLatency,
+  latencyHistory,
+  latestSampleTimes,
+  loadLatencyHistory,
+  reportLatencyTimeouts,
+  syncLatencyHistory,
+} from '@/store/latencyHistory'
 
 export const proxiesFilter = ref('')
 export const proxiesTabShow = useStorage<PROXY_TAB_TYPE>(
@@ -60,6 +78,16 @@ export const proxyMap = ref<Record<string, Proxy>>({})
 export const IPv6Map = useStorage<Record<string, boolean>>('config/ipv6-map', {})
 export const hiddenGroupMap = useStorage<Record<string, boolean>>('config/hidden-group-map', {})
 export const proxyProviederList = ref<ProxyProvider[]>([])
+
+// 出站类型 → 档案里分组的 kind('direct' / 'block'),对齐上游按 kind 铺图标的口径。
+// 内核给的类型是 'Direct' / 'Block' / 'Reject' / 'RejectDrop' 之类(大小写不一),
+// 这里统一小写后归类;认不出来返回空串,不参与传播。
+const outboundKindOf = (type: string | undefined): string => {
+  const t = String(type || '').toLowerCase()
+  if (t === 'direct') return 'direct'
+  if (t === 'block' || t === 'reject' || t === 'rejectdrop' || t === 'reject-drop') return 'block'
+  return ''
+}
 
 const AUTO_REFRESHABLE_PROXY_TYPES = new Set([PROXY_TYPE.Fallback, PROXY_TYPE.URLTest])
 const MIN_AUTO_REFRESH_INTERVAL_MS = 30 * 1000
@@ -181,10 +209,17 @@ export const getTestUrl = (groupName?: string) => {
   return proxyNode?.testUrl || speedtestUrlWithDefault.value
 }
 
+// 对齐上游 v0.1.500:后端的延迟历史里有这个节点的记录时,以它最新的一笔为准(0 = 超时),
+// 没有记录才看内核的 history。内核对「最近一次测速失败」和「刚重启」的节点都回空 history,
+// 只看内核的话,节点过一段时间就整片变灰。节点组按当前选中的节点取。
+// 例外:「独立延迟测试」(非 sing-box)按测速地址分开记,后端历史不分地址,只看内核。
 export const getLatencyByName = (proxyName: string, groupName?: string) => {
-  const history = getHistoryByName(proxyName, groupName)
+  const perUrl = independentLatencyTest.value && !isSingBox.value
+  const recorded = perUrl ? undefined : last(latencyHistory.value[getNowProxyNodeName(proxyName)])
 
-  return getLatencyFromHistory(history)
+  if (recorded) return recorded.delay
+
+  return getLatencyFromHistory(getHistoryByName(proxyName, groupName))
 }
 
 export const getProxyProviderName = (proxyName: string) => {
@@ -355,11 +390,24 @@ export const fetchProxies = async () => {
         history: [],
       } as unknown as Proxy
     }
-    if (item.icon) {
-      const url = iconUrlFor(item.icon)
-      if (url) proxyMap.value[item.name].icon = url
+    // 带 kind 的内置分组(直连 / 拒绝):图标不只给它自己,还要给**所有同 kind 的出站**。
+    // 内核的 clash_api 里拒绝出站可能叫 REJECT / REJECT-DROP 等多个名字,或者根本没列出来;
+    // 档案里只有一个 kind=block 的「拒绝」组。上游就是按 kind 批量铺的(见其
+    // `if (l.kind) for (...) sameKind.push(f)` 那段),main 之前只给了组自己,
+    // 于是连接页 / 链路上那些出站的标签前面没有图标(2026-11-26 比对发现)。
+    const sameKind: Proxy[] = [proxyMap.value[item.name]]
+    if (item.kind) {
+      for (const [otherName, other] of Object.entries(proxyMap.value)) {
+        if (otherName === item.name) continue
+        if (outboundKindOf(other.type) !== item.kind) continue
+        sameKind.push(other)
+      }
     }
-    proxyMap.value[item.name].iconScale = item.iconScale || 0
+    const iconURL = item.icon ? iconUrlFor(item.icon) : ''
+    for (const target of sameKind) {
+      if (iconURL) target.icon = iconURL
+      target.iconScale = item.iconScale || 0
+    }
     // 故障转移的内部子组(__fo:组id:页签id)带页签自己的图标,没挑就继承父组的:链路和穿透里显示的是页签
     if (item.type === 'failover') {
       for (const lane of item.lanes ?? []) {
@@ -399,7 +447,8 @@ export const isUrlTestGroupStale = (groupName: string) => {
     return false
   }
 
-  return getLatencyByName(group.now) === NOT_CONNECTED
+  // 判的是内核现在的状态,不用服务端历史
+  return getLatencyFromHistory(getHistoryByName(group.now)) === NOT_CONNECTED
 }
 
 // 看到这种组就替它强制重测一次(/group/<name>/delay):内核测完会立刻重新择优,
@@ -459,7 +508,7 @@ export const isManualSelectable = (groupName?: string) => {
   if (!groupName) return false
   const g = proxyMap.value[groupName]
   if (!g || String(g.type || '').toLowerCase() !== 'selector') return false
-  if (isFailoverInternalTag(groupName)) return false
+  if (isFailoverInternalTag(groupName)) return isManualFailoverLaneTag(groupName)
   return !managedOutbounds.value.some((m) => m.name === groupName && m.type === 'failover')
 }
 
@@ -493,7 +542,25 @@ export const handlerProxySelect = async (proxyGroupName: string, proxyName: stri
     if (proxyGroup.now === proxyName) return
   }
 
-  await selectProxyAPI(proxyGroupName, proxyName)
+  // 切换通常很快,超过 350ms 还没返回才弹「正在切换」,返回后立即关掉
+  const switchingKey = `policy-switching:${proxyGroupName}`
+  let switchingShown = false
+  const switchingTimer = setTimeout(() => {
+    switchingShown = true
+    showNotification({
+      content: 'policyOutboundSwitching',
+      params: { group: proxyGroupName, outbound: proxyName },
+      type: 'alert-info',
+      key: switchingKey,
+      timeout: 0,
+    })
+  }, 350)
+  try {
+    await selectProxyAPI(proxyGroupName, proxyName)
+  } finally {
+    clearTimeout(switchingTimer)
+    if (switchingShown) dismissNotification(switchingKey)
+  }
   proxyMap.value[proxyGroupName].now = proxyName
 
   if (automaticDisconnection.value) {
@@ -574,26 +641,21 @@ export const proxyLatencyTest = async (
   url = speedtestUrlWithDefault.value,
   timeout = speedtestTimeout.value,
 ) => {
+  const target = getNowProxyNodeName(proxyName)
+  const before = latestSampleTimes([target])
   const res = await latencyTestForSingle(proxyName, url, timeout)
   await fetchProxies()
 
   if (res.status !== 200) {
     // 超时也是一次结果:sing-box 超时会把这个节点的 history 直接删掉(不是记 0),服务端读内核
     // 什么都记不到——面板自己知道是超时,报上去(灰点、写「超时」)
-    void reportLatencyTimeouts([getNowProxyNodeName(proxyName)])
+    void reportLatencyTimeouts([target])
   } else {
-    void syncLatencyHistory()
+    // 「拒绝」出站固定回 0,不算成功结果
+    const successes = res.data.delay > NOT_CONNECTED ? [{ name: target, delay: res.data.delay }] : []
+    void commitLatencySuccesses(successes, before)
   }
 
-  if (res.status !== 200) {
-    showNotification({
-      content: 'testFailedTip',
-      params: {
-        name: getNameForNotification(proxyName, url),
-      },
-      type: 'alert-error',
-    })
-  }
 }
 
 const setHistory = (proxyName: string, delay: number) => {
@@ -604,8 +666,10 @@ const setHistory = (proxyName: string, delay: number) => {
     time: now.toISOString(),
     delay,
   })
-  // 超时要自己报给服务端(内核那边不会有记录);成功的等这一批测完 sync 一次
-  if (delay === NOT_CONNECTED) void reportLatencyTimeouts([getNowProxyNodeName(proxyName)], now.toISOString())
+  // 超时要自己报给服务端(内核那边不会有记录);成功的先本地记上,等这一批测完再提交
+  const target = getNowProxyNodeName(proxyName)
+  if (delay === NOT_CONNECTED) void reportLatencyTimeouts([target], now.toISOString())
+  else insertLocalLatency(target, delay, now.toISOString())
 }
 
 const TIP_KEY = 'testLatencyOneByOneWithTip'
@@ -620,6 +684,12 @@ const testLatencyOneByOneWithTip = async (
   const total = nodes.length
   let testDone = 0
   let testFailed = 0
+  // 失败原因归类:内核 delay 接口超时回 504 / 「Timeout」,其余都算连接失败
+  const results: { ok: boolean; reason?: string }[] = []
+  const before = latestSampleTimes(nodes.map((name) => getNowProxyNodeName(name)))
+  const successes: { name: string; delay: number }[] = []
+  // 开始时前面已经有测速在跑(名额被占着):这一批要排队,进度提示换成「已排队」的说法
+  const queued = limiter.activeCount + limiter.pendingCount > 0
 
   await Promise.allSettled(
     nodes.map((name) =>
@@ -628,13 +698,17 @@ const testLatencyOneByOneWithTip = async (
 
         if (res.status !== 200) {
           testFailed++
+          const message = String((res.data as { message?: string } | undefined)?.message || '')
+          results.push({ ok: false, reason: res.status === 504 || /time\s*out/i.test(message) ? 'timeout' : 'error' })
           setHistory(name, NOT_CONNECTED)
         } else {
+          results.push({ ok: true })
           setHistory(name, res.data.delay)
+          if (res.data.delay > NOT_CONNECTED) successes.push({ name: getNowProxyNodeName(name), delay: res.data.delay })
         }
         testDone++
         showNotification({
-          content: 'testFinishedTip',
+          content: queued ? 'latencyQueuedTip' : 'testFinishedTip',
           key: TIP_KEY + keyName,
           params: {
             name: getNameForNotification(displayName, url),
@@ -647,19 +721,22 @@ const testLatencyOneByOneWithTip = async (
       }),
     ),
   )
-  // 这一批测完让服务端读一次内核,成功的结果进时间线
-  void syncLatencyHistory()
+  // 这一批测完提交成功的结果,让它们进时间线
+  void commitLatencySuccesses(successes, before)
+  const reasons = summarizeLatencyReasons(results)
   showNotification({
-    content: 'testFinishedResultTip',
+    content: testFailed ? 'testFinishedReasonsTip' : 'testFinishedResultTip',
     key: TIP_KEY + keyName,
     params: {
       name: getNameForNotification(displayName, url),
       total: total.toString(),
       success: `${total - testFailed}`,
       failed: `${testFailed}`,
+      reasons,
     },
-    type: testFailed ? 'alert-warning' : 'alert-success',
-    timeout: 3000,
+    // 与上游 v0.1.389 一致:完成提示一律用 info(蓝),有失败时多停一会儿(6 秒),全成功 3 秒
+    type: 'alert-info',
+    timeout: testFailed ? 6000 : 3000,
   })
   await fetchProxies()
 }
@@ -684,54 +761,17 @@ export const proxyNodesLatencyTest = async (
   return testLatencyOneByOneWithTip(scopeName, nodes, url, displayName, keyName)
 }
 
-// 故障转移组的整组测速:内核里它是 selector,按 selector 逐个成员测只会测到每个页签当前选中的那一个节点,
-// 兜底拒绝还会算一次超时。这里按页签来——多节点页签走内核的组测速(全员重测 + 组内重选),单节点页签测那个
-// 节点,拒绝不测;最后按各页签里的全部节点报一条统一的「N 成功,M 超时」
-const failoverGroupLatencyTest = async (proxyGroupName: string) => {
-  const url = getTestUrl(proxyGroupName)
-  const timeout = Math.max(5000, speedtestTimeout.value)
-  const members = failoverMembersOf(proxyGroupName, proxyMap.value[proxyGroupName]?.all ?? [])
-  const nodes = new Set<string>()
-  await Promise.allSettled(
-    members.map((member) =>
-      limiter(async () => {
-        const p = proxyMap.value[member]
-        if (p?.type?.toLowerCase() === PROXY_TYPE.URLTest) {
-          for (const n of p.all ?? []) nodes.add(n)
-          await fetchProxyGroupLatencyAPI(member, url, timeout)
-          return
-        }
-        nodes.add(member)
-        const res = await latencyTestForSingle(member, url, timeout)
-        setHistory(member, res.status === 200 ? res.data.delay : NOT_CONNECTED)
-      }),
-    ),
-  )
-  await fetchProxies()
-  const all = [...nodes]
-  const failedNames = all.filter((name) => getLatencyByName(name) === NOT_CONNECTED)
-  void reportLatencyTimeouts(failedNames).then(() => syncLatencyHistory())
-  const testFailed = failedNames.length
-  showNotification({
-    content: 'testFinishedResultTip',
-    key: TIP_KEY + proxyGroupName,
-    params: {
-      name: getNameForNotification(proxyGroupName, url),
-      total: all.length.toString(),
-      success: `${all.length - testFailed}`,
-      failed: `${testFailed}`,
-    },
-    type: testFailed ? 'alert-warning' : 'alert-success',
-    timeout: 3000,
-  })
-}
-
 export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
   const proxyNode = proxyMap.value[proxyGroupName]
   const all = proxyNode.all ?? []
   const url = getTestUrl(proxyGroupName)
 
-  if (isFailoverGroup(proxyGroupName)) return failoverGroupLatencyTest(proxyGroupName)
+  // 故障转移组的测速 = 重新检测:服务端按页签把节点全部重测一遍,做完后再拉一次代理列表
+  if (isFailoverGroup(proxyGroupName)) {
+    await recheckFailoverGroup(proxyGroupName)
+    fetchProxies().catch(() => {})
+    return
+  }
 
   if (
     [PROXY_TYPE.Selector, PROXY_TYPE.LoadBalance, PROXY_TYPE.Smart].includes(
@@ -763,13 +803,21 @@ export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
       })
     }
   }
+  const before = latestSampleTimes(all.map((name) => getNowProxyNodeName(name)))
   await fetchProxyGroupLatencyAPI(proxyGroupName, url, timeout)
   await fetchProxies()
 
   const total = all.length
-  const failedNames = all.filter((name) => getLatencyByName(name, proxyGroupName) === NOT_CONNECTED)
-  // 整组测完还没有结果的就是这次超时的成员(内核超时会删掉它的 history),报给服务端;成功的让服务端读一次内核
-  void reportLatencyTimeouts(failedNames.map((name) => getNowProxyNodeName(name))).then(() => syncLatencyHistory())
+  // 这次整组测速的结果只能看内核:服务端历史里这时还是测速前的旧值
+  const kernelResults = all.map((name) => ({
+    name: getNowProxyNodeName(name),
+    delay: getLatencyFromHistory(getHistoryByName(name, proxyGroupName)),
+  }))
+  const failedNames = kernelResults.filter((r) => r.delay === NOT_CONNECTED).map((r) => r.name)
+  // 整组测完内核里没有结果的就是这次超时的成员(内核超时会清掉它的 history),报给服务端;成功的另行提交
+  void reportLatencyTimeouts(failedNames).then(() =>
+    commitLatencySuccesses(kernelResults.filter((r) => r.delay > NOT_CONNECTED), before),
+  )
   const testFailed = failedNames.length
 
   showNotification({
@@ -781,8 +829,9 @@ export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
       success: `${total - testFailed}`,
       failed: `${testFailed}`,
     },
-    type: testFailed ? 'alert-warning' : 'alert-success',
-    timeout: 3000,
+    // 与上游 v0.1.389 一致:完成提示一律用 info(蓝),有失败时多停一会儿(6 秒),全成功 3 秒
+    type: 'alert-info',
+    timeout: testFailed ? 6000 : 3000,
   })
 }
 
@@ -814,6 +863,133 @@ const getIPv6FromExtra = (proxy: Proxy) => {
   return (last(ipv6History)?.delay ?? NOT_CONNECTED) > NOT_CONNECTED
 }
 
+// ===== 负载均衡组「当前使用节点」(对齐上游 v0.1.388)=====
+// 负载均衡组没有固定的 now:哪个成员在跑要看实际连接。先看活跃连接(chains 里同时出现该组和它的成员),
+// 同一组可能同时用着好几个成员;没有活跃连接再退回最近关闭的连接(recent);都没有就用内核给的
+// loadBalance[].active 计数。
+export type LoadBalanceUsage = {
+  node: string
+  nodes: string[]
+  activeNodes: number
+  recent: boolean
+}
+
+export const buildLoadBalanceUsage = (
+  proxies: Record<string, Proxy>,
+  active: { chains: string[]; start: string }[],
+  closed: { chains: string[]; start: string }[] = [],
+) => {
+  const members = new Map<string, Set<string>>()
+  Object.entries(proxies).forEach(([name, proxy]) => {
+    if (proxy?.type?.toLowerCase() === 'loadbalance') members.set(name, new Set(proxy.all ?? []))
+  })
+  const result = new Map<string, LoadBalanceUsage>()
+  const startedAt = new Map<string, number>()
+  const used = new Map<string, Set<string>>()
+
+  const scan = (list: { chains: string[]; start: string }[], recent: boolean) => {
+    for (const conn of list) {
+      const start = Date.parse(conn.start) || 0
+      for (const group of conn.chains) {
+        const set = members.get(group)
+        if (!set || (recent && used.has(group))) continue
+        const node = conn.chains.find((c) => set.has(c) && proxies[c])
+        if (!node) continue
+        if (!recent) {
+          const nodes = used.get(group) ?? new Set<string>()
+          nodes.add(node)
+          used.set(group, nodes)
+        }
+        if (!result.has(group) || start >= (startedAt.get(group) ?? 0)) {
+          result.set(group, { node, nodes: [node], activeNodes: 0, recent })
+          startedAt.set(group, start)
+        }
+      }
+    }
+  }
+  scan(active, false)
+  scan(closed, true)
+
+  for (const [group, nodes] of used) {
+    const entry = result.get(group)!
+    entry.nodes = [...nodes]
+    entry.activeNodes = nodes.size
+  }
+  for (const [group, set] of members) {
+    if (result.get(group)?.recent === false) continue
+    const live = (proxies[group]?.loadBalance ?? [])
+      .filter((m) => m.active > 0 && set.has(m.name) && proxies[m.name])
+      .sort((a, b) => b.active - a.active)
+    if (live.length) {
+      result.set(group, {
+        node: live[0].name,
+        nodes: live.map((m) => m.name),
+        activeNodes: live.length,
+        recent: false,
+      })
+    }
+  }
+  return result
+}
+
+export const loadBalanceUsage = computed(() =>
+  buildLoadBalanceUsage(proxyMap.value, activeConnections.value, closedConnections.value),
+)
+
+// 组当前走的下一跳:负载均衡组取正在用的成员,其余组就是内核的 now
+export const getProxyCurrentNode = (name: string) => {
+  const proxy = proxyMap.value[name]
+  const lb =
+    proxy?.type?.toLowerCase() === PROXY_TYPE.LoadBalance
+      ? loadBalanceUsage.value.get(name)?.node
+      : undefined
+  return lb || proxy?.now || ''
+}
+
+export const getLoadBalanceUsage = (name: string) =>
+  proxyMap.value[name]?.type?.toLowerCase() === PROXY_TYPE.LoadBalance
+    ? loadBalanceUsage.value.get(name)
+    : undefined
+
+// 节点是不是负载均衡组正在用的成员;不是负载均衡组返回 undefined,调用方退回自己的选中判断
+export const isLoadBalanceNodeInUse = (groupName: string | undefined, node: string) => {
+  if (!groupName || proxyMap.value[groupName]?.type?.toLowerCase() !== PROXY_TYPE.LoadBalance) {
+    return undefined
+  }
+  return loadBalanceUsage.value.get(groupName)?.nodes.includes(node) ?? false
+}
+
+// 内置的直连 / 拒绝出站:内核里叫 DIRECT / REJECT(或 __openbox_builtin_ 前缀的名字)。
+// 与上游一致:名字和类型对得上才认;同名的节点组 / 订阅节点 / 策略不算
+const builtinOutboundKind = (name: string): 'direct' | 'block' | undefined => {
+  if (/^(?:DIRECT|__openbox_builtin_DIRECT_*)$/.test(name)) return 'direct'
+  if (/^(?:REJECT|__openbox_builtin_REJECT_*)$/.test(name)) return 'block'
+  return undefined
+}
+
+// 出站名在界面里怎么显示:内置直连 / 拒绝换成当前语言的「直连」「拒绝」(用户在节点管理里改过名就用改后的),
+// 故障转移页签的内部 tag 走 failoverDisplayName,其余原样返回
+export const outboundDisplayName = (name: string): string => {
+  const entry = proxyMap.value[name]
+  let kind = builtinOutboundKind(name)
+  if (entry && kind && entry.type?.toLowerCase() !== (kind === 'direct' ? 'direct' : 'reject')) kind = undefined
+  if (
+    !entry &&
+    kind &&
+    (managedOutbounds.value.some((g) => g.name === name) ||
+      nodeProviders.value.has(name) ||
+      nodeUpstreams.value.has(name) ||
+      siteSetNames.value.has(name))
+  ) {
+    kind = undefined
+  }
+  if (!kind) return failoverDisplayName(name)
+  return (
+    managedOutbounds.value.find((g) => g.kind === kind)?.name ??
+    i18n.global.t(kind === 'direct' ? 'direct' : 'failoverReject')
+  )
+}
+
 export const getNowProxyNodeName = (name: string) => {
   let node = proxyMap.value[name]
 
@@ -821,13 +997,20 @@ export const getNowProxyNodeName = (name: string) => {
     return name
   }
 
-  while (node.now && node.now !== node.name) {
-    const nextNode = proxyMap.value[node.now]
+  const seen = new Set<string>([name])
+
+  for (;;) {
+    const nextName = getProxyCurrentNode(node.name)
+
+    if (!nextName || nextName === node.name || seen.has(nextName)) break
+
+    const nextNode = proxyMap.value[nextName]
 
     if (!nextNode) {
       return node.name
     }
 
+    seen.add(nextName)
     node = nextNode
   }
 
@@ -844,10 +1027,10 @@ export const getProxyRouteChain = (name: string) => {
 
   const visited = new Set<string>([name])
 
-  while (node.now && node.now !== node.name) {
-    const nextName = node.now
+  for (;;) {
+    const nextName = getProxyCurrentNode(node.name)
 
-    if (visited.has(nextName)) {
+    if (!nextName || nextName === node.name || visited.has(nextName)) {
       break
     }
 
@@ -864,6 +1047,17 @@ export const getProxyRouteChain = (name: string) => {
   }
 
   return routeChain
+}
+
+// 把一条路由链拆成「链上的跳 / 前置上游 / 目标」:最后一个节点如果挂了前置上游,
+// 链就是 hops → [前置] 上游 → 目标;没挂前置就原样返回,target 为空
+export const splitChainHops = (chain: string[]) => {
+  const target = chain[chain.length - 1]
+  const upstream = target ? nodeUpstreams.value.get(target) : undefined
+  if (!upstream) return { hops: chain, upstream: [] as string[], target: '' }
+  const seen = new Set(chain)
+  const layers = [upstream, ...getProxyRouteChain(upstream)].filter((n) => !seen.has(n))
+  return { hops: chain.slice(0, -1), upstream: layers, target }
 }
 
 export const getProxyGroupChains = (name: string) => {

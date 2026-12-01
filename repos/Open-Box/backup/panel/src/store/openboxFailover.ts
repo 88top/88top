@@ -1,5 +1,6 @@
 import type { OpenboxFailoverGroupStatus, OpenboxFailoverStatus } from '@/api/openbox'
-import { fetchFailoverStatus } from '@/api/openbox'
+import { fetchFailoverStatus, recheckFailover } from '@/api/openbox'
+import { latencyReasonText } from '@/helper/latencyReason'
 import { i18n } from '@/i18n'
 import { managedOutbounds } from '@/store/openboxSiteSets'
 import { computed, ref } from 'vue'
@@ -94,6 +95,8 @@ export interface FailoverLaneView {
   valid: string[]
   invalid: string[]
   kernelNow: string | null
+  // 手动选择的页签:成员由用户在代理页点选,不按测速自动择优
+  manual: boolean
   // 页签图标(短码;已按「自己的 → 继承父组」算好),iconScale 跟父组
   icon: string
   iconScale: number
@@ -119,37 +122,9 @@ export const failoverLanesOf = (
     }
     const ref = st ? st.ref : valid.length === 1 ? valid[0]! : subTag
     const kernelNow = subTag ? (proxies[subTag]?.now ?? null) : valid.length === 1 ? valid[0]! : null
-    return { id: lane.id, index, label: lane.name || failoverRoleLabel(index), ref, subTag, valid, invalid, kernelNow, icon: lane.icon || group.icon || '', iconScale: group.iconScale || 0 }
+    return { id: lane.id, index, label: lane.name || failoverRoleLabel(index), ref, subTag, valid, invalid, kernelNow, manual: Boolean(lane.manual || st?.manual || st?.mode === 'selector'), icon: lane.icon || group.icon || '', iconScale: group.iconScale || 0 }
   })
 }
-// 「最近切换:主用 → 备用 1(页签失效)· 14:20:05」这一句(没切换过就是空串)
-export const failoverLastSwitchText = (groupName: string, lanes: FailoverLaneView[]) => {
-  const status = failoverGroupByTag.value.get(groupName)
-  const sw = status?.lastSwitch
-  if (!sw) return ''
-  const t = i18n.global.t
-  const refLabel = (laneId: string | null, ref: string) => {
-    const lane = laneId ? lanes.find((l) => l.id === laneId) : null
-    if (lane) return lane.label
-    if (status && ref === status.rejectTag) return t('failoverReject')
-    return ref || '—'
-  }
-  const reasonKey: Record<string, string> = {
-    'lane-failed': 'failoverReasonLaneFailed',
-    'restore-primary': 'failoverReasonRestore',
-    'all-failed': 'failoverReasonAllFailed',
-    'priority-changed': 'failoverReasonPriority',
-    recovered: 'failoverReasonRecovered',
-    initial: 'failoverReasonInitial',
-  }
-  return t('failoverLastSwitch', {
-    from: refLabel(sw.from.laneId, sw.from.ref),
-    to: refLabel(sw.to.laneId, sw.to.ref),
-    reason: reasonKey[sw.reason] ? t(reasonKey[sw.reason]) : sw.reason,
-    time: new Date(sw.at).toLocaleTimeString(),
-  })
-}
-
 // 内核此刻在哪个页签:先信服务端记录的当前页签,否则按顺序找第一个引用等于父组 now 的
 export const failoverCurrentLaneId = (groupName: string, lanes: FailoverLaneView[], now: string | undefined) => {
   const status = failoverGroupByTag.value.get(groupName)
@@ -172,3 +147,58 @@ export const failoverLaneOfTag = (tag: string) => {
   }
   return null
 }
+
+// ---- 兜底拒绝 / 重新检测 / 测速跟不上(v0.1.305)----
+
+// 这个组此刻是不是在兜底拒绝上(所有页签都没通过测速,流量被拒绝;服务端每分钟复查一次)
+export const isFailoverRejected = (groupName: string) => failoverGroupByTag.value.get(groupName)?.status === 'reject'
+
+// 「状态码 404(2 个)、超时(1 个)」:这个组所有失败节点按原因归类、多的在前。没有失败节点就是空串
+export const failoverFailReasons = (groupName: string) => {
+  const group = failoverGroupByTag.value.get(groupName)
+  if (!group) return ''
+  const t = i18n.global.t
+  const counts = new Map<string, number>()
+  const seen = new Set<string>()
+  for (const lane of group.lanes) {
+    for (const [tag, node] of Object.entries(lane.nodes)) {
+      if (seen.has(tag) || !node || node.ok !== false) continue
+      seen.add(tag)
+      const code = node.kind === 'status' ? /unexpected status (\d{3})/.exec(node.error || '')?.[1] : undefined
+      const label = code ? t('failoverFailStatusCode', { code }) : latencyReasonText(node.kind || (node.reason === 'timeout' ? 'timeout' : 'error'))
+      counts.set(label, (counts.get(label) || 0) + 1)
+    }
+  }
+  return [...counts]
+    .sort((a, b) => b[1] - a[1])
+    .map(([reason, n]) => t('failoverFailItem', { reason, n }))
+    .join(t('listSeparator'))
+}
+
+// 测速需求长期超过吞吐(名额已经占满)= 测不过来;界面提示减少节点或加大间隔。没数据 / 没占满就是 null
+export const failoverProbeOverload = computed(() => {
+  const p = failoverStatus.value?.probes
+  if (!p || p.throughputPerSec == null || p.demandPerSec == null) return null
+  if (!(p.demandPerSec > p.throughputPerSec * 1.2)) return null
+  if (p.interactive + p.background < p.limit) return null
+  return { demand: p.demandPerSec, done: p.throughputPerSec }
+})
+
+// 故障转移组的「测速」:通知服务端马上把这个组的节点全部重测一遍,再拉一次状态。
+// 上游 v0.1.473 起没有「重新检测」按钮和成功 / 失败提示,这里只静默触发,失败就等下一轮状态轮询
+export const recheckFailoverGroup = async (groupName: string) => {
+  const group = failoverGroupByTag.value.get(groupName)
+  if (!group) return
+  try {
+    await recheckFailover(group.id)
+  } catch {
+    // 不弹提示
+  }
+  await loadFailoverStatus()
+}
+
+// 这个内部子组是不是某个手动选择页签的 selector(是的话它的成员卡片可以点选)
+export const isManualFailoverLaneTag = (tag: string) =>
+  [...failoverGroupByTag.value.values()].some((g) =>
+    g.lanes.some((l) => l.subTag === tag && (l.manual || l.mode === 'selector')),
+  )

@@ -3,7 +3,7 @@
     class="bg-base-200/50 flex h-full w-full items-center justify-center overflow-auto px-4"
     @keydown.enter="handleLogin"
   >
-    <div class="card bg-base-100 w-full max-w-md gap-4 px-6 py-6 shadow-xl">
+    <div class="card bg-base-100 w-full max-w-md app-card-gap app-card-inset shadow-xl">
       <div class="space-y-2">
         <h1 class="text-2xl font-semibold">{{ $t('passwordLoginTitle') }}</h1>
         <p class="text-base-content/70 text-sm">
@@ -13,10 +13,9 @@
 
       <div class="flex flex-col gap-2">
         <label class="text-sm">{{ $t('accessPassword') }}</label>
-        <input
+        <PasswordInput
           v-model="password"
-          type="password"
-          class="input input-sm w-full"
+          class="w-full"
           autofocus
         />
       </div>
@@ -33,6 +32,7 @@
 </template>
 
 <script setup lang="ts">
+import PasswordInput from '@/components/common/PasswordInput.vue'
 import { showNotification } from '@/helper/notification'
 import { ROUTE_NAME } from '@/constant'
 import router from '@/router'

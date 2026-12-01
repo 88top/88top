@@ -7,11 +7,11 @@
     <template v-slot:title>
       <div
         v-if="useLargeProxyGroupIcon"
-        class="relative flex items-start gap-3"
+        class="relative flex items-center gap-[var(--app-card-space)]"
       >
         <div
           v-if="proxyGroup.icon"
-          class="flex h-13 w-13 shrink-0 items-start justify-center overflow-visible pt-0.5"
+          class="flex shrink-0 items-center justify-center overflow-visible"
         >
           <ProxyIcon
             :icon="proxyGroup.icon"
@@ -41,13 +41,14 @@
                 {{ typeText }}
               </span>
               <span
+                v-if="isRejected"
+                v-tip="rejectedTip"
+                class="badge badge-sm badge-error badge-soft shrink-0"
+              >{{ $t('failoverRejected') }}</span>
+              <span
                 v-tip="$t('groupNodeCountHint')"
                 class="text-base-content/60 shrink-0 text-xs tabular-nums"
               >({{ nodeStats.valid }}/{{ nodeStats.total }})</span>
-              <span
-                v-if="isRejected"
-                class="text-error shrink-0 text-xs"
-              >{{ $t('failoverRejected') }}</span>
             </div>
             <button
               v-if="manageHiddenGroup"
@@ -72,7 +73,7 @@
               @click.stop="handlerLatencyTest"
             />
           </div>
-          <div class="text-base-content/80 @container flex w-full items-center gap-2 pt-0.5 pb-1">
+          <div class="text-base-content/80 @container flex w-full items-center gap-2">
             <div class="min-w-0 flex-1 text-sm">
               <ProxyGroupNow
                 :name="name"
@@ -82,7 +83,7 @@
                  这一行不到 22rem 宽(两列布局、窄屏)就不显示,节点名不让 -->
             <span
               v-if="testMeta"
-              class="text-base-content/60 hidden shrink-0 text-xs whitespace-nowrap tabular-nums @min-[22rem]:inline"
+              class="text-base-content/60 hidden shrink-0 text-xs whitespace-nowrap tabular-nums md:@min-[22rem]:inline"
             >{{ testMeta }}</span>
           </div>
         </div>
@@ -192,7 +193,7 @@
           />
           <div
             v-if="selectedLaneId"
-            class="border-base-300/60 mt-2 border-t pt-2.5"
+            class="border-base-300/60 mt-[var(--app-card-space)] border-t pt-[var(--app-card-space)]"
           >
             <FailoverLaneDetail
               :group-name="name"
@@ -235,7 +236,7 @@ import {
 } from '@/store/settings'
 import { EyeIcon, EyeSlashIcon } from '@heroicons/vue/24/outline'
 import { managedOutbounds, siteSetNames } from '@/store/openboxSiteSets'
-import { failoverCurrentLaneId, failoverLanesOf, failoverMembersOf, isFailoverGroup, isFailoverRejected, watchFailoverStatus } from '@/store/openboxFailover'
+import { failoverCurrentLaneId, failoverFailReasons, failoverLanesOf, failoverMembersOf, isFailoverGroup, isFailoverRejected, watchFailoverStatus } from '@/store/openboxFailover'
 import { openPenetrationDialog } from '@/store/proxyGroupRulePenetration'
 import { DARK_THEME, theme } from '@/store/settings'
 import { twMerge } from 'tailwind-merge'
@@ -261,6 +262,14 @@ const proxyGroup = computed(() => proxyMap.value[props.name])
 const isFailover = computed(() => isFailoverGroup(props.name))
 // 所有页签都没通过测速、流量被拒绝:标题旁给个「已拒绝」标记
 const isRejected = computed(() => isFailover.value && isFailoverRejected(props.name))
+// 「已拒绝」标记的悬停提示:原来是展开后顶上的两行红字,上游 v0.1.500 挪进了标记的提示里
+const rejectedTip = computed(() => {
+  if (!isRejected.value) return ''
+  const reasons = failoverFailReasons(props.name)
+  return reasons
+    ? `${t('failoverRejectedHint')}\n${t('failoverFailReason', { reasons })}`
+    : t('failoverRejectedHint')
+})
 const allProxies = computed(() => (isFailover.value ? failoverMembersOf(props.name, proxyGroup.value.all ?? []) : proxyGroup.value.all ?? []))
 const { renderProxies } = useRenderProxies(allProxies, props.name)
 // 标题后的「有效 / 总数」
@@ -293,6 +302,8 @@ const GROUP_TYPE_SHORT: Record<string, string> = {
   failover: 'groupType_failover_short',
 }
 const typeText = computed(() => {
+  // 上游 de(type, { failover }):故障转移组底层 type 是 selector,failover 标记优先
+  if (isFailover.value) return t('groupType_failover_short')
   const key = GROUP_TYPE_SHORT[String(proxyGroup.value.type ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '')]
   return key ? t(key) : proxyGroup.value.type
 })

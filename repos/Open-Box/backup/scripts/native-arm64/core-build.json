@@ -1,0 +1,11 @@
+{
+  "protocol": 1,
+  "implementation": "go-native",
+  "buildID": "78734b763fd3167adf43de2c2b2d0d92f88c639104f4409f3b1ebded5a1f81bc",
+  "goVersion": "1.25.12",
+  "os": "linux",
+  "arch": "arm64",
+  "sha256": "89de691f2b1549ac4f076a4e6889f8a10e3d5e5adfd9abd0c923f7279b307f1f",
+  "size": 3604628,
+  "bindingSha256": "4c77849e536e1984398799d1c4e2d3d666f80aca6f80a7dfa9b9011a8d3cebbf"
+}

@@ -9,6 +9,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/timeflysoon/Open-Box/backend/internal/fakeipfilter"
+	"github.com/timeflysoon/Open-Box/backend/internal/nodeport"
 )
 
 // 字段取值范围。
@@ -65,6 +68,9 @@ func Check(p map[string]any) error {
 		return err
 	}
 	if err := checkDNS(p); err != nil {
+		return err
+	}
+	if err := checkNodePorts(p); err != nil {
 		return err
 	}
 	if err := checkEntryDNS(p); err != nil {
@@ -279,6 +285,9 @@ func checkDNS(p map[string]any) error {
 	if err := checkDomainUpstreams(dns); err != nil {
 		return err
 	}
+	if err := checkFakeIPFilter(dns); err != nil {
+		return err
+	}
 	for _, side := range []string{"direct", "proxy"} {
 		if err := wantEnum(dns, side+"Protocol", "dns."+side+"Protocol", dnsProtocols); err != nil {
 			return err
@@ -297,6 +306,54 @@ func checkDNS(p map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// checkFakeIPFilter:面板 DNS 页「不进 FakeIP 的域名」(档案 dns.fakeIpFilter = {enabled, entries}),
+// entries 是文本框按行切开的字符串数组(含注释与空行,原样存)。
+// 格式、类型白名单、正则可编译、条数与单行上限都在 fakeipfilter.Parse 里;写错就不让保存,并说明是第几行。
+// RULE-SET「是否已注册」取决于本次装配用到的规则集,保存时看不到,留给渲染时的安全网(跳过并警告)。
+func checkFakeIPFilter(dns map[string]any) error {
+	v, ok := dns["fakeIpFilter"]
+	if !ok || v == nil {
+		return nil
+	}
+	f, isObj := v.(map[string]any)
+	if !isObj {
+		return fmt.Errorf("dns.fakeIpFilter 必须是对象")
+	}
+	if err := wantBool(f, "enabled", "dns.fakeIpFilter.enabled"); err != nil {
+		return err
+	}
+	list, hasList := f["entries"]
+	if !hasList || list == nil {
+		return nil
+	}
+	items, isList := list.([]any)
+	if !isList {
+		return fmt.Errorf("dns.fakeIpFilter.entries 必须是数组")
+	}
+	lines := make([]string, 0, len(items))
+	for i, it := range items {
+		s, isStr := it.(string)
+		if !isStr {
+			return fmt.Errorf("dns.fakeIpFilter.entries 第 %d 行必须是字符串", i+1)
+		}
+		lines = append(lines, s)
+	}
+	res := fakeipfilter.Parse(lines)
+	if len(res.Errors) == 0 {
+		return nil
+	}
+	const showMax = 10
+	msgs := make([]string, 0, showMax+1)
+	for i, e := range res.Errors {
+		if i == showMax {
+			msgs = append(msgs, fmt.Sprintf("……另有 %d 处错误", len(res.Errors)-showMax))
+			break
+		}
+		msgs = append(msgs, e.String())
+	}
+	return fmt.Errorf("dns.fakeIpFilter.entries 有错误:\n%s", strings.Join(msgs, "\n"))
 }
 
 // 域名指定上游的条数上限:与面板一致(单条规则的域名数上限 64 在 checkDomainUpstreamRule 里)。
@@ -645,6 +702,21 @@ func checkEntryDNSValue(entry map[string]any, label string) error {
 	}
 	if _, perr := netip.ParseAddr(bootstrap); perr != nil {
 		return fmt.Errorf("%s.bootstrap 必须是 IP 地址(服务器是域名时用它来解析)", label)
+	}
+	return nil
+}
+
+// checkNodePorts:面板「节点端口」(档案 nodePorts)。
+// 字段格式、端口范围、节点名去重、监听非本机必须认证,都在 nodeport.Parse 里;
+// 这里只把错误转成带字段前缀的文案。节点名是否真实存在、端口是否与固定端口冲突,
+// 取决于本次装配用到的节点列表与本机配置,保存时看不到,留给渲染时的安全网(跳过并警告)。
+func checkNodePorts(p map[string]any) error {
+	v, ok := p["nodePorts"]
+	if !ok || v == nil {
+		return nil
+	}
+	if _, err := nodeport.Parse(v); err != nil {
+		return fmt.Errorf("nodePorts 有错误:%w", err)
 	}
 	return nil
 }

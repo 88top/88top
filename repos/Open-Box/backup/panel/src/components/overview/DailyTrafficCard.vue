@@ -2,14 +2,10 @@
   <!-- 每日流量:后端按连接采样记下每天的入口/出口字节数(server/system/traffic-collector.mjs),
        这里画成月视图柱状图;点一根柱子下钻到当天按终端设备、节点、访问目标的明细,每一行再能点开看它的构成。 -->
   <div class="card w-full">
-    <div class="flex flex-wrap items-center gap-2 px-4 pt-4">
-      <div class="min-w-0">
+    <div class="flex flex-wrap items-center gap-2 app-card-header">
+      <div class="flex min-w-0 flex-col gap-1">
         <div class="flex flex-wrap items-center gap-2">
           <h2 class="text-base font-semibold">{{ $t('dailyTraffic') }}</h2>
-          <span
-            v-if="loading"
-            class="loading loading-spinner loading-xs"
-          />
           <!-- 统计直连流量:关掉后服务端把走直连出站的那部分从总量 / 曲线 / 列表里扣掉,库里数据不动 -->
           <label
             class="text-base-content/70 flex cursor-pointer items-center gap-1.5 text-xs font-normal"
@@ -22,6 +18,11 @@
               class="toggle toggle-xs toggle-primary"
             >
           </label>
+          <!-- 转圈位置一直占着(不测时 invisible),标题行高度不会因为它出现 / 消失而跳 -->
+          <span
+            class="loading loading-spinner loading-xs"
+            :class="!loading && 'invisible'"
+          />
         </div>
         <p v-if="error" class="text-error text-xs">{{ error }}</p>
         <i18n-t
@@ -49,7 +50,8 @@
         </button>
         <div
           role="tablist"
-          class="tabs-box tabs tabs-sm"
+          v-segmented="{ content: false }"
+          class="tabs-box tabs tabs-xs overflow-hidden"
         >
           <a
             role="tab"
@@ -58,7 +60,7 @@
           >{{ monthLabel(prevMonth) }}</a>
           <a
             role="tab"
-            class="tab tab-active font-semibold"
+            class="tab tab-active"
           >{{ monthLabel(month) }}</a>
           <a
             role="tab"
@@ -78,13 +80,13 @@
       </div>
     </div>
 
-    <div class="card-body gap-4">
+    <div class="card-body app-card-gap">
       <!-- 柱状图:每天一根,下段入口(primary)、上段出口(secondary);虚线是日均 -->
       <!-- 不做横向滚动:31 根柱子平分卡片宽度,窄屏只藏掉柱顶数值。
            滚动容器在 Windows 上会冒出横竖两条占位的滚动条,很难看 -->
       <div
         v-if="days.length"
-        class="relative px-2 pt-6"
+        class="border-base-300/60 bg-base-100 app-card-inset relative rounded-xl border"
       >
         <div class="relative">
           <div
@@ -119,11 +121,11 @@
                 :style="{ height: `${d.hUp + d.hDown}px` }"
               >
                 <div
-                  class="bg-secondary w-full"
+                  class="bg-(--app-traffic-out) w-full"
                   :style="{ height: `${d.hUp}px` }"
                 />
                 <div
-                  class="bg-primary w-full"
+                  class="bg-(--app-traffic-in) w-full"
                   :style="{ height: `${d.hDown}px` }"
                 />
               </div>
@@ -139,11 +141,11 @@
       </div>
       <div
         v-if="days.length"
-        class="text-base-content/70 flex flex-wrap items-center gap-4 text-xs"
+        class="text-base-content/70 flex flex-wrap items-center app-card-gap text-xs"
       >
         <!-- 图例顺手写上选中那天的进站 / 出站,不用点开明细就能看到 -->
         <span class="inline-flex items-center gap-1.5">
-          <i class="bg-primary inline-block h-2.5 w-2.5 rounded-sm" />
+          <i class="bg-(--app-traffic-in) inline-block h-2.5 w-2.5 rounded-sm" />
           {{ $t('trafficIn') }}
           <span
             v-if="selectedBar"
@@ -153,7 +155,7 @@
           </span>
         </span>
         <span class="inline-flex items-center gap-1.5">
-          <i class="bg-secondary inline-block h-2.5 w-2.5 rounded-sm" />
+          <i class="bg-(--app-traffic-out) inline-block h-2.5 w-2.5 rounded-sm" />
           {{ $t('trafficOut') }}
           <span
             v-if="selectedBar"
@@ -171,22 +173,36 @@
       <!-- 选中那天的明细 -->
       <div
         v-if="selectedDay && detail"
-        class="flex flex-col gap-3"
+        v-tab-content="tab"
+        class="flex flex-col app-card-gap"
       >
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm font-semibold">
-          <span>{{ selectedDay }}</span>
-          <span
-            v-if="selectedHour !== null"
-            class="tabular-nums"
-          >{{ hourLabel(selectedHour) }}</span>
-          <span class="text-base-content/40">·</span>
-          <span>{{ $t('trafficTotal') }} {{ fmt(detailTotal) }}</span>
-          <span class="text-base-content/60 font-normal">{{ $t('trafficConns', { n: detail.total.conns }) }}</span>
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm font-semibold">
+          <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+            <span>{{ selectedDay }}</span>
+            <span
+              v-if="selectedHour !== null"
+              class="tabular-nums"
+            >{{ hourLabel(selectedHour) }}</span>
+            <span class="text-base-content/40">·</span>
+            <span class="tabular-nums">{{ $t('trafficTotal') }} {{ fmt(detailTotal) }}</span>
+            <!-- 进站 / 出站各一段:圆点用和柱子一样的颜色变量(上游 v0.1.500) -->
+            <span class="inline-flex items-center gap-1.5 font-normal tabular-nums">
+              <i class="bg-(--app-traffic-in) inline-block h-2 w-2 shrink-0 rounded-full" />
+              <span class="text-base-content/70">{{ $t('trafficIn') }}</span>
+              <span class="text-base-content font-semibold">{{ fmt(detail.total.down) }}</span>
+            </span>
+            <span class="inline-flex items-center gap-1.5 font-normal tabular-nums">
+              <i class="bg-(--app-traffic-out) inline-block h-2 w-2 shrink-0 rounded-full" />
+              <span class="text-base-content/70">{{ $t('trafficOut') }}</span>
+              <span class="text-base-content font-semibold">{{ fmt(detail.total.up) }}</span>
+            </span>
+            <span class="text-base-content/60 font-normal tabular-nums">{{ $t('trafficConns', { n: detail.total.conns }) }}</span>
+          </div>
           <!-- 右上角回整天的键:平时就摆着但置灰,点了曲线上某个小时才能点;样式和设置页
                「修改密码」那个键一样(btn btn-sm) -->
           <button
             type="button"
-            class="btn btn-sm ml-auto"
+            class="btn btn-sm ml-auto shrink-0"
             :disabled="selectedHour === null"
             @click="backToDay"
           >
@@ -211,6 +227,7 @@
         <div class="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
+            v-segmented
             class="tabs-box tabs tabs-xs"
           >
             <a
@@ -246,11 +263,23 @@
             :clearable="true"
           />
         </div>
-        <div class="app-plain-table bg-base-200/50 overflow-x-auto rounded-lg">
+        <div class="app-plain-table border-base-300/60 bg-base-100 overflow-x-auto rounded-xl border">
           <table class="table-sm table">
+            <colgroup>
+              <col />
+              <col class="w-64" />
+              <col class="w-24" />
+              <col class="w-24" />
+              <col class="w-24" />
+              <col class="w-44" />
+            </colgroup>
             <thead>
               <tr>
                 <th>{{ $t('trafficName') }}</th>
+                <th
+                  class="w-64"
+                  aria-hidden="true"
+                ></th>
                 <th class="text-right">{{ $t('trafficIn') }}</th>
                 <th class="text-right">{{ $t('trafficOut') }}</th>
                 <th class="text-right">{{ $t('trafficTotal') }}</th>
@@ -272,7 +301,10 @@
                   :hour="selectedHour"
                   :kind="KIND_OF[tab]"
                   :dims="DRILL_DIMS[tab]"
+                  :renamable="tab === 'clients'"
                   @toggle="toggleRow(e.row.key)"
+                  @rename="renameTarget = { ip: $event.key, hostname: $event.name }"
+                  @rename-device="(key, name) => (renameTarget = { ip: key, hostname: name })"
                 />
                 <tr
                   v-else
@@ -283,7 +315,8 @@
                       {{ $t('trafficOthersCount', { n: restRows.length }) }}
                       <button
                         type="button"
-                        class="btn btn-ghost btn-xs whitespace-nowrap"
+                        class="app-compact-action btn btn-ghost btn-xs font-normal whitespace-nowrap"
+                        :aria-expanded="restExpanded"
                         @click="restExpanded = !restExpanded"
                       >
                         {{ $t(restExpanded ? 'trafficCollapseRest' : 'trafficExpandRest') }}
@@ -298,6 +331,7 @@
                       </button>
                     </span>
                   </td>
+                  <td></td>
                   <td class="text-right tabular-nums">{{ fmt(restSummary.down) }}</td>
                   <td class="text-right tabular-nums">{{ fmt(restSummary.up) }}</td>
                   <td class="text-right tabular-nums">{{ fmt(restSummary.up + restSummary.down) }}</td>
@@ -326,6 +360,7 @@
                     />
                   </span>
                 </td>
+                <td></td>
                 <td class="text-right tabular-nums">{{ fmt(detail.other.down) }}</td>
                 <td class="text-right tabular-nums">{{ fmt(detail.other.up) }}</td>
                 <td class="text-right tabular-nums">{{ fmt(otherTotal) }}</td>
@@ -342,7 +377,7 @@
               </tr>
               <tr v-if="!rows.length && !(tab === 'nodes' && otherTotal > 0)">
                 <td
-                  colspan="5"
+                  colspan="6"
                   class="text-base-content/50 text-center"
                 >
                   {{ $t('trafficEmptyDay') }}
@@ -365,6 +400,7 @@
         {{ $t('trafficPickDay') }}
       </p>
     </div>
+    <ConnectionDeviceRenameDialog v-model="renameTarget" />
   </div>
 </template>
 
@@ -379,6 +415,8 @@ import {
 } from '@/api/openbox'
 import TextInput from '@/components/common/TextInput.vue'
 import TrafficDetailRow from '@/components/overview/TrafficDetailRow.vue'
+import ConnectionDeviceRenameDialog from '@/components/connections/ConnectionDeviceRenameDialog.vue'
+import type { DeviceRenameTarget } from '@/helper/sourceip'
 import HourlyTrafficChart from '@/components/overview/HourlyTrafficChart.vue'
 import { prettyBytesHelper } from '@/helper/utils'
 import {
@@ -390,8 +428,7 @@ import {
 } from '@heroicons/vue/24/outline'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { trafficCountDirect } from '@/store/settings'
-import { getNowProxyNodeName } from '@/store/proxies'
-import { isFailoverInternalTag } from '@/store/openboxFailover'
+import { mergeTrafficNodeRows } from '@/helper/trafficName'
 import { useI18n } from 'vue-i18n'
 
 // 柱子区高度、柱顶数值行高、底部日期行高(px),日均线的定位要和这几个数对齐
@@ -437,6 +474,7 @@ const hourLabel = (h: number) => `${pad2(h)}:00–${pad2(h)}:59`
 // 今天的曲线只画到这个小时(明细一刷新就跟着刷新,不用另起定时器)
 const currentHour = computed(() => (detail.value ? new Date().getHours() : 23))
 const tab = ref<Tab>('clients')
+const renameTarget = ref<DeviceRenameTarget | null>(null)
 const filter = ref('')
 // 当前点开看构成的那一行(同一时间只开一行)
 const expandedKey = ref<string | null>(null)
@@ -596,34 +634,12 @@ const backToDay = () => {
 const rows = computed(() => {
   const d = detail.value
   if (!d) return []
-  // 故障转移的多节点页签在旧版本的流量记录里可能以 __fo:...:lane-... 作为节点键。
-  // 内核当前的 /proxies 已经能解析出页签内实际选中的叶子节点；在展示层把这类历史行
-  // 归并到真实节点，避免概览暴露内部标签，也避免同一真实节点拆成两行。
-  const list = tab.value === 'nodes' ? mergeFailoverNodeRows(d.nodes) : tab.value === 'hosts' ? d.hosts : d.clients
+  // 节点那一维:组 / 故障转移页签的内部 tag(旧记录)归并到实际走的节点,避免暴露内部标签、同一节点拆成两行
+  const list = tab.value === 'nodes' ? mergeTrafficNodeRows(d.nodes) : tab.value === 'hosts' ? d.hosts : d.clients
   const q = filter.value.trim().toLowerCase()
   return q ? list.filter((r) => r.key.toLowerCase().includes(q) || (r.name || '').toLowerCase().includes(q)) : list
 })
 
-const mergeFailoverNodeRows = (source: OpenboxTrafficRow[]) => {
-  if (!source.length) return source
-  const merged = new Map<string, OpenboxTrafficRow>()
-  for (const row of source) {
-    const key = isFailoverInternalTag(row.key) ? getNowProxyNodeName(row.key) : row.key
-    const target = key || row.key
-    const prev = merged.get(target)
-    if (!prev) {
-      merged.set(target, { ...row, key: target })
-      continue
-    }
-    merged.set(target, {
-      ...prev,
-      up: prev.up + row.up,
-      down: prev.down + row.down,
-      conns: prev.conns + row.conns,
-    })
-  }
-  return [...merged.values()].sort((a, b) => (b.up + b.down) - (a.up + a.down) || a.key.localeCompare(b.key))
-}
 const restExpanded = ref(false)
 // 换页签、换日期、改搜索词都收回去
 watch([tab, selectedDay, selectedHour, filter], () => {

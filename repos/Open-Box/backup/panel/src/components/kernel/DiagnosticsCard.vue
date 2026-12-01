@@ -5,7 +5,18 @@
     <div class="card-body gap-3 p-4">
       <div>
         <h2 class="text-base font-semibold">{{ $t('diagnosticsTitle') }}</h2>
-        <p class="text-base-content/60 text-xs">{{ $t('diagnosticsDescription') }}</p>
+        <!-- 说明里的「GitHub issue」做成指向仓库 issue 页的链接。上游 v0.1.488 的样子是
+             半粗体 + 主题色混 30% 正文色,文字包一层 span,后面跟一个小箭头(chevron-right) -->
+        <p class="text-base-content/60 text-xs">
+          {{ descParts[0] }}<a
+            v-if="descParts[1]"
+            href="https://github.com/timeflysoon/Open-Box/issues"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="link link-hover inline-flex items-center gap-0.5 font-semibold"
+            style="color: color-mix(in srgb, var(--color-primary) 70%, var(--color-base-content) 30%)"
+          ><span>{{ descParts[1] }}</span><ChevronRightIcon class="h-3.5 w-3.5 shrink-0" /></a>{{ descParts[2] }}
+        </p>
       </div>
       <div class="flex flex-wrap items-center gap-3">
         <button
@@ -33,8 +44,17 @@
 <script setup lang="ts">
 import { fetchDiagnostics } from '@/api/openbox'
 import { showNotification } from '@/helper/notification'
-import { ArrowDownTrayIcon } from '@heroicons/vue/24/outline'
-import { ref } from 'vue'
+import { ArrowDownTrayIcon, ChevronRightIcon } from '@heroicons/vue/24/outline'
+import { computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+
+const { t } = useI18n()
+const LINK_TEXT = 'GitHub issue'
+const descParts = computed(() => {
+  const text = t('diagnosticsDescription', { link: LINK_TEXT })
+  const i = text.indexOf(LINK_TEXT)
+  return i < 0 ? [text, '', ''] : [text.slice(0, i), LINK_TEXT, text.slice(i + LINK_TEXT.length)]
+})
 
 const exporting = ref(false)
 const pad2 = (n: number) => String(n).padStart(2, '0')

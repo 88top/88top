@@ -3,180 +3,394 @@
     v-model="isOpen"
     :title="$t(subscription ? 'subscriptionEditTitle' : 'subscriptionAddTitle')"
     box-class="w-full max-w-2xl"
+    content-class="flex flex-col overflow-hidden!"
   >
-    <!-- 三个页签共存于 DOM,用 v-show 而不是 v-if 切换。这一点是必须的:
+    <!-- 两组页签放在 DialogWrapper 的 toolbar 插槽(和 v0.1.357 一样):固定在标题下面,内容多了只滚下面的内容区。
+         内容区的三个分区共存于 DOM,用 v-show 而不是 v-if 切换。这一点是必须的:
          RenameRulesEditor 把地区/特征词典存在自己内部的 reactive 数组里,并且挂载时
          会 emit 一次初始值。用 v-if 的话每次切走再切回都会重建组件,用户刚编辑的规则
-         直接丢失、还会把 renameOptions 悄悄改回初始值——和之前编辑弹窗踩过的是同一类坑。 -->
-    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-      <!-- 左:来源模式。订阅=填链接由服务端去抓;节点=直接粘贴一堆节点链接。
-           它取代了原来那个「没有链接?粘贴内容试试」的文字开关——那个写法既不显眼,
-           也没表达出"这是两条并列的录入方式"。
-           修改已有订阅时锁死:一条订阅到底是"有地址、可回源刷新"还是"粘贴保存的",
-           是它的固有属性。允许中途切换只会得到一个两边都不完整的记录——切到节点模式
-           时链接被清空、再也刷不了,切到订阅模式时已存的节点内容被丢掉。要换来源就
-           新建一条。 -->
-      <div
-        role="tablist"
-        class="tabs-box tabs tabs-sm"
-        :class="isEditing && 'pointer-events-none opacity-60'"
-        :aria-disabled="isEditing || undefined"
-        :title="isEditing ? $t('subscriptionSourceLocked') : undefined"
-      >
-        <a
-          v-for="item in sourceModes"
-          :key="item.key"
-          role="tab"
-          :class="['tab', sourceMode === item.key && 'tab-active']"
-          @click="!isEditing && (sourceMode = item.key)"
+         直接丢失、还会把 renameOptions 悄悄改回初始值。 -->
+    <template #toolbar>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <!-- 左:来源模式。登录=用机场账号登录获取;订阅=填链接由服务端去抓;节点=直接粘贴一堆节点链接。
+             修改已有订阅时锁死:一条订阅的来源是它的固有属性,允许中途切换只会得到一个两边都不完整的记录。
+             要换来源就新建一条。 -->
+        <div
+          role="tablist"
+          v-segmented
+          class="tabs-box tabs tabs-xs"
+          :class="isEditing && 'pointer-events-none opacity-60'"
+          :aria-disabled="isEditing || undefined"
+          :title="isEditing ? $t('subscriptionSourceLocked') : undefined"
         >
-          {{ $t(item.label) }}
-        </a>
-      </div>
+          <a
+            v-for="item in sourceModes"
+            :key="item.key"
+            role="tab"
+            :class="['tab', sourceMode === item.key && 'tab-active']"
+            @click="!isEditing && (sourceMode = item.key)"
+          >
+            {{ $t(item.label) }}
+          </a>
+        </div>
 
-      <!-- 右:内容分区 -->
-      <div
-        role="tablist"
-        class="tabs-box tabs tabs-sm"
-      >
-        <a
-          v-for="item in tabs"
-          :key="item.key"
-          role="tab"
-          :class="['tab', activeTab === item.key && 'tab-active']"
-          @click="activeTab = item.key"
+        <!-- 右:内容分区 -->
+        <div
+          role="tablist"
+          v-segmented
+          class="tabs-box tabs tabs-xs"
         >
-          {{ $t(item.label) }}<template v-if="item.key === 'nodes' && preview">
-            ({{ preview.nodes.length }})</template>
-        </a>
+          <a
+            v-for="item in tabs"
+            :key="item.key"
+            role="tab"
+            :class="['tab', activeTab === item.key && 'tab-active']"
+            @click="activeTab = item.key"
+          >
+            {{ $t(item.label) }}<template v-if="item.key === 'nodes' && preview">
+              ({{ preview.nodes.length }})</template>
+          </a>
+        </div>
       </div>
-    </div>
+    </template>
 
-    <div class="flex flex-col gap-4">
+    <div class="flex min-h-0 flex-1 flex-col">
       <div
         v-show="activeTab === 'source'"
-        class="flex flex-col gap-4"
+        class="min-h-0 overflow-y-auto overscroll-contain"
       >
-        <div class="flex flex-col gap-1">
-          <label class="text-xs font-medium">{{ $t('subscriptionNameLabel') }}</label>
-          <input
-            v-model="name"
-            type="text"
-            class="input input-sm w-full"
-            :placeholder="$t('subscriptionNamePlaceholder')"
-          />
-        </div>
-
-        <div
-          v-if="sourceMode === 'url'"
-          class="flex flex-col gap-2"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <label class="text-xs font-medium">{{ $t('subscriptionUrlLabel') }}</label>
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs"
-              @click="urls.push('')"
-            >
-              <PlusIcon class="h-3.5 w-3.5" />
-              {{ $t('subscriptionUrlAdd') }}
-            </button>
-          </div>
-          <!-- 一行一个地址:镜像、备用、几个机场合成一条都行,节点合在一起。行内的删除按钮
-               和目标分流的规则行是同一套写法。只剩一行时不能删——至少要留一个输入框。 -->
-          <div
-            v-for="index in urls.keys()"
-            :key="index"
-            class="flex items-center gap-2"
-          >
+        <div class="app-card-gap flex flex-col">
+          <div class="flex flex-col gap-1">
+            <label class="text-xs font-medium">{{ $t('subscriptionNameLabel') }}</label>
             <input
-              v-model="urls[index]"
+              v-model="name"
               type="text"
-              class="input input-sm min-w-0 flex-1"
-              placeholder="https://"
-              autocomplete="off"
+              class="input input-sm w-full"
+              :placeholder="$t('subscriptionNamePlaceholder')"
             />
-            <button
-              type="button"
-              class="btn btn-ghost btn-square btn-sm"
-              :class="urls.length === 1 ? 'text-base-content/30 cursor-not-allowed' : 'hover:text-error'"
-              :disabled="urls.length === 1"
-              v-tip="$t('delete')"
-              :aria-label="$t('delete')"
-              @click="urls.splice(index, 1)"
-            >
-              <TrashIcon class="h-4 w-4" />
-            </button>
           </div>
-          <p class="text-base-content/50 text-xs">{{ $t('subscriptionUrlHint') }}</p>
 
-          <!-- 定期更新:每隔几天、几点自动重新拉取。控件和后端设置里 Geo / 自身升级的计划一样 -->
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-2 pt-1">
-            <span class="text-xs font-medium">{{ $t('subscriptionAutoUpdate') }}</span>
-            <input
-              v-model="autoUpdate.enabled"
-              type="checkbox"
-              class="toggle toggle-sm"
-            />
-            <template v-if="autoUpdate.enabled">
-              <span class="text-base-content/70 text-sm">{{ $t('geoUpdateEvery') }}</span>
-              <select
-                v-model.number="autoUpdate.days"
-                class="select select-sm w-24"
+          <div
+            v-if="sourceMode !== 'paste'"
+            ref="urlRowsRef"
+            class="flex flex-col gap-2"
+          >
+            <template v-if="sourceMode === 'url'">
+              <div class="flex items-center justify-between gap-2">
+                <label class="text-xs font-medium">{{ $t('subscriptionUrlLabel') }}</label>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  @click="addUrlRow"
+                >
+                  <PlusIcon class="h-3.5 w-3.5" />
+                  {{ $t('subscriptionUrlAdd') }}
+                </button>
+              </div>
+              <!-- 一行一个地址:镜像、备用、几个机场合成一条都行,节点合在一起。只剩一行时不能删——至少要留一个输入框。 -->
+              <div
+                v-for="(entry, index) in urlEntries"
+                :key="index"
+                class="flex items-center gap-2"
               >
-                <option
-                  v-for="d in [1, 2, 3, 7, 14, 30]"
-                  :key="d"
-                  :value="d"
-                >{{ $t('geoUpdateDays', { days: d }) }}</option>
-              </select>
-              <select
-                v-model.number="autoUpdate.hour"
-                class="select select-sm w-24"
-              >
-                <option
-                  v-for="h in 24"
-                  :key="h - 1"
-                  :value="h - 1"
-                >{{ String(h - 1).padStart(2, '0') }}:00</option>
-              </select>
+                <input
+                  v-model="entry.url"
+                  data-subscription-url
+                  type="text"
+                  class="input input-sm min-w-0 flex-1"
+                  :class="!entry.enabled && 'text-base-content/50'"
+                  placeholder="https://"
+                  autocomplete="off"
+                />
+                <!-- 停用的链接留在列表里,但不拉取、也不进订阅直连 -->
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-square btn-sm shrink-0"
+                  :class="entry.enabled ? 'text-success' : 'text-base-content/40'"
+                  :disabled="!entry.url.trim()"
+                  v-tip="$t(entry.enabled ? 'subscriptionUrlDisable' : 'subscriptionUrlEnable')"
+                  :aria-label="$t(entry.enabled ? 'subscriptionUrlDisable' : 'subscriptionUrlEnable')"
+                  @click="entry.enabled = !entry.enabled"
+                >
+                  <PowerIcon class="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-square btn-sm"
+                  :class="urlEntries.length === 1 ? 'text-base-content/30 cursor-not-allowed' : 'hover:text-error'"
+                  :disabled="urlEntries.length === 1"
+                  v-tip="$t('delete')"
+                  :aria-label="$t('delete')"
+                  @click="urlEntries.splice(index, 1)"
+                >
+                  <TrashIcon class="h-4 w-4" />
+                </button>
+              </div>
+              <p class="text-base-content/50 text-xs">{{ $t('subscriptionUrlHint') }}</p>
             </template>
+
+            <!-- 登录:Xboard / V2Board 账号。登录成功后服务端把账号存起来(密码不回传),
+                 之后预览、保存都只带 loginId。 -->
+            <form
+              v-else
+              class="flex flex-col gap-3"
+              @submit.prevent="handleLogin"
+            >
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label class="flex flex-col gap-1 text-xs font-medium">
+                  {{ $t('subscriptionLoginUrl') }}
+                  <input
+                    ref="loginUrlRef"
+                    v-model="loginForm.url"
+                    type="text"
+                    class="input input-sm w-full"
+                    placeholder="https://"
+                    :disabled="loggingIn"
+                    autocomplete="url"
+                  />
+                </label>
+                <label class="flex flex-col gap-1 text-xs font-medium">
+                  UA
+                  <input
+                    v-model="loginForm.userAgent"
+                    type="text"
+                    class="input input-sm w-full"
+                    :placeholder="$t('subscriptionLoginUaPlaceholder')"
+                    :disabled="loggingIn"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </label>
+                <label class="flex flex-col gap-1 text-xs font-medium">
+                  {{ $t('subscriptionLoginUsername') }}
+                  <input
+                    v-model="loginForm.username"
+                    type="text"
+                    class="input input-sm w-full"
+                    :disabled="loggingIn"
+                    autocomplete="username"
+                    autocapitalize="none"
+                    spellcheck="false"
+                  />
+                </label>
+                <label class="flex flex-col gap-1 text-xs font-medium">
+                  {{ $t('subscriptionLoginPassword') }}
+                  <PasswordInput
+                    v-model="loginForm.password"
+                    class="w-full"
+                    :placeholder="
+                      loginId
+                        ? account?.hasSavedPassword || loginPasswordFresh
+                          ? $t('subscriptionLoginPasswordStored')
+                          : $t('subscriptionLoginPasswordSaved')
+                        : ''
+                    "
+                    :disabled="loggingIn"
+                    autocomplete="current-password"
+                  />
+                </label>
+              </div>
+              <div class="flex items-center justify-between gap-3">
+                <p class="text-base-content/50 text-xs">{{ $t('subscriptionLoginHint') }}</p>
+                <button
+                  type="submit"
+                  class="btn btn-sm shrink-0"
+                  :disabled="!canLogin || loggingIn"
+                >
+                  <span
+                    v-if="loggingIn"
+                    class="loading loading-spinner loading-xs"
+                  />
+                  {{ $t('subscriptionLoginFetch') }}
+                </button>
+              </div>
+              <dl
+                v-if="account"
+                class="bg-base-200/60 grid grid-cols-2 gap-x-4 gap-y-2 rounded-lg p-3 text-xs sm:grid-cols-3"
+              >
+                <div
+                  v-for="item in accountRows"
+                  :key="item.label"
+                  class="min-w-0"
+                >
+                  <dt class="text-base-content/50">{{ $t(item.label) }}</dt>
+                  <dd class="truncate font-medium">{{ item.value }}</dd>
+                </div>
+              </dl>
+            </form>
+
+            <!-- 定期更新:每隔几天、几点自动重新拉取。控件和后端设置里 Geo / 自身升级的计划一样。
+                 右边是「订阅 DNS 解析」的展开开关,输入框在下面,三种来源模式共用 -->
+            <div class="app-inline-gap flex items-start gap-y-2 pt-1">
+              <div class="app-inline-gap flex min-w-0 flex-1 flex-wrap items-center gap-y-2">
+                <span class="text-xs font-medium">{{ $t('subscriptionAutoUpdate') }}</span>
+                <input
+                  v-model="autoUpdate.enabled"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <template v-if="autoUpdate.enabled">
+                  <span class="text-base-content/70 text-sm">{{ $t('geoUpdateEvery') }}</span>
+                  <select
+                    v-model="autoUpdateInterval"
+                    class="select select-sm w-28"
+                  >
+                    <option
+                      v-for="h in AUTO_UPDATE_HOURS"
+                      :key="`h${h}`"
+                      :value="`h${h}`"
+                    >{{ $t('geoUpdateHours', { hours: h }) }}</option>
+                    <option
+                      v-for="d in [1, 2, 3, 7, 14, 30]"
+                      :key="`d${d}`"
+                      :value="`d${d}`"
+                    >{{ $t('geoUpdateDays', { days: d }) }}</option>
+                  </select>
+                  <select
+                    v-if="autoUpdate.mode !== 'hours'"
+                    v-model.number="autoUpdate.hour"
+                    class="select select-sm w-24"
+                  >
+                    <option
+                      v-for="h in 24"
+                      :key="h - 1"
+                      :value="h - 1"
+                    >{{ String(h - 1).padStart(2, '0') }}:00</option>
+                  </select>
+                </template>
+              </div>
+              <button
+                type="button"
+                class="app-compact-action btn btn-ghost btn-xs shrink-0 font-normal"
+                :aria-expanded="nodeDnsOpen"
+                @click="nodeDnsOpen = !nodeDnsOpen"
+              >
+                {{ $t('subscriptionNodeDnsToggle') }}
+                <ChevronDownIcon
+                  class="transition-transform"
+                  :class="nodeDnsOpen ? 'rotate-180' : ''"
+                />
+              </button>
+            </div>
+            <p
+              v-if="autoUpdate.enabled"
+              class="text-base-content/50 text-xs"
+            >{{ $t(sourceMode === 'login' ? 'subscriptionAutoUpdateLoginHint' : 'subscriptionAutoUpdateHint') }}</p>
           </div>
-          <p
-            v-if="autoUpdate.enabled"
-            class="text-base-content/50 text-xs"
-          >{{ $t('subscriptionAutoUpdateHint') }}</p>
-        </div>
 
-        <div
-          v-else
-          class="flex flex-col gap-1"
-        >
-          <label class="text-xs font-medium">{{ $t('subscriptionContentLabel') }}</label>
-          <textarea
-            v-model="content"
-            rows="8"
-            class="textarea textarea-sm w-full font-mono"
-            :placeholder="$t('subscriptionContentPlaceholder')"
-          />
-          <p class="text-base-content/50 text-xs">{{ $t('subscriptionContentHint') }}</p>
-        </div>
+          <div
+            v-else
+            class="flex flex-col gap-1"
+          >
+            <div class="flex items-center gap-2">
+              <label class="text-xs font-medium">{{ $t('subscriptionContentLabel') }}</label>
+              <button
+                type="button"
+                class="app-compact-action btn btn-ghost btn-xs ml-auto font-normal"
+                :aria-expanded="nodeDnsOpen"
+                @click="nodeDnsOpen = !nodeDnsOpen"
+              >
+                {{ $t('subscriptionNodeDnsToggle') }}
+                <ChevronDownIcon
+                  class="transition-transform"
+                  :class="nodeDnsOpen ? 'rotate-180' : ''"
+                />
+              </button>
+            </div>
+            <textarea
+              v-model="content"
+              rows="8"
+              class="textarea textarea-sm w-full font-mono"
+              :placeholder="$t('subscriptionContentPlaceholder')"
+            />
+            <p class="text-base-content/50 text-xs">{{ $t('subscriptionContentHint') }}</p>
+          </div>
 
+          <!-- 带宽定期检查(和 v0.1.389 一样):开关 + 统一周期 + 说明按钮,三种来源都有。
+               右边是「订阅链接直连 / 节点直连」两个开关,粘贴节点的来源没有链接,不显示 -->
+          <div
+            class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs"
+            data-subscription-bandwidth
+          >
+            <div class="flex items-center gap-2">
+              <label class="flex items-center gap-2 font-medium">
+                {{ $t('subscriptionBandwidthCheck') }}
+                <input
+                  v-model="bandwidthCheck"
+                  type="checkbox"
+                  class="toggle toggle-sm toggle-primary"
+                />
+              </label>
+              <button
+                type="button"
+                class="app-compact-action btn btn-ghost btn-circle btn-xs shrink-0"
+                :aria-label="$t('subscriptionBandwidthHelpTitle')"
+                @click="bandwidthHelpOpen = true"
+              >
+                <InformationCircleIcon class="h-4 w-4" />
+              </button>
+            </div>
+            <div
+              v-if="sourceMode !== 'paste'"
+              class="flex flex-wrap items-center gap-4"
+              data-subscription-direct
+            >
+              <label class="flex items-center gap-2 font-medium">
+                {{ $t('subscriptionDirectUrl') }}
+                <input
+                  :checked="directSubscription"
+                  :disabled="directSaving || saving"
+                  type="checkbox"
+                  class="toggle toggle-sm toggle-primary"
+                  @change="setDirect('directSubscription', ($event.target as HTMLInputElement).checked)"
+                />
+              </label>
+              <label class="flex items-center gap-2 font-medium">
+                {{ $t('subscriptionDirectNodes') }}
+                <input
+                  :checked="directNodes"
+                  :disabled="directSaving || saving"
+                  type="checkbox"
+                  class="toggle toggle-sm toggle-primary"
+                  @change="setDirect('directNodes', ($event.target as HTMLInputElement).checked)"
+                />
+              </label>
+            </div>
+          </div>
+
+          <!-- 订阅 DNS 解析:只解析这份订阅的节点服务器域名,协议、地址、端口、引导 DNS 用共用的
+               CustomDnsFields 填;三种来源都能配 -->
+          <ExpandTransition>
+            <div
+              v-if="nodeDnsOpen"
+              class="flex flex-col gap-1"
+            >
+              <label class="text-xs font-medium">{{ $t('subscriptionNodeDnsLabel') }}</label>
+              <CustomDnsFields :draft="nodeDnsDraft" />
+              <p class="text-base-content/50 text-xs">{{ $t('subscriptionNodeDnsPlainHint') }}</p>
+            </div>
+          </ExpandTransition>
+        </div>
       </div>
 
       <!-- key 绑到订阅 id:切换编辑对象时强制重建编辑器,否则它内部的 reactive 行
            不会随 initial 变化重新初始化,会把上一个订阅的规则带过来 -->
-      <div v-show="activeTab === 'rules'">
+      <div
+        v-show="activeTab === 'rules'"
+        class="flex min-h-0 flex-1 flex-col"
+      >
         <RenameRulesEditor
+          ref="renameEditor"
           :key="subscription?.id || 'new'"
           :initial="subscription?.renameOptions"
+          :subscription-name="effectiveName"
           @change="handleRenameOptionsChange"
         />
       </div>
 
       <div
         v-show="activeTab === 'nodes'"
-        class="flex min-h-0 flex-col gap-3"
+        class="app-card-gap flex min-h-0 flex-1 flex-col"
       >
         <SubscriptionPreviewPanel
           :has-source="hasSource"
@@ -186,6 +400,7 @@
           :overrides="overrides"
           :source="effectiveSource"
           :rename-options="effectiveRenameOptions"
+          :node-dns="effectiveNodeDns"
           @override="handleOverride"
           @reset-overrides="overrides = {}"
           @toggle-disabled="handleToggleDisabled"
@@ -193,7 +408,9 @@
       </div>
     </div>
 
-    <div class="mt-5 flex flex-col gap-2">
+    <!-- 底栏走 DialogWrapper 的 footer 插槽(和 v0.1.317 一样):弹窗高度封顶在视口的 90%,
+         内容多了只滚中间的内容区,标题栏和底栏固定不动,不会再顶到上面的页签 -->
+    <template #footer>
       <div class="flex justify-end gap-2">
         <button
           type="button"
@@ -215,19 +432,44 @@
           {{ $t('subscriptionSave') }}
         </button>
       </div>
-    </div>
+    </template>
   </DialogWrapper>
+
+  <BandwidthSettingsHelpDialog
+    v-model="bandwidthHelpOpen"
+    section="bandwidthSettingsTitle"
+    :profile="helpProfile"
+    :loading="helpLoading"
+    :switch-enabled="bandwidthCheck"
+    subscription
+  />
 </template>
 
 <script setup lang="ts">
-import type { OpenboxRenameOptions, OpenboxSubscription, OpenboxSubscriptionAutoUpdate, OpenboxSubscriptionPreview } from '@/api/openbox'
-import { createSubscription, previewSubscription, updateSubscription } from '@/api/openbox'
+import type {
+  OpenboxProfile,
+  OpenboxRenameOptions,
+  OpenboxSubscription,
+  OpenboxSubscriptionAccount,
+  OpenboxSubscriptionAutoUpdate,
+  OpenboxSubscriptionPreview,
+  OpenboxSubscriptionUrlEntry,
+  OpenboxSubscriptionUsage,
+} from '@/api/openbox'
+import { createSubscription, fetchProfile, loginSubscription, previewSubscription, updateSubscription } from '@/api/openbox'
+import CustomDnsFields from '@/components/common/CustomDnsFields.vue'
 import DialogWrapper from '@/components/common/DialogWrapper.vue'
-import { PlusIcon, TrashIcon } from '@heroicons/vue/24/outline'
+import ExpandTransition from '@/components/common/ExpandTransition.vue'
+import PasswordInput from '@/components/common/PasswordInput.vue'
+import BandwidthSettingsHelpDialog from '@/components/kernel/BandwidthSettingsHelpDialog.vue'
+import { ChevronDownIcon, InformationCircleIcon, PlusIcon, PowerIcon, TrashIcon } from '@heroicons/vue/24/outline'
 import { debounce } from 'lodash'
+import { createDnsDraft, dnsDraftError, dnsDraftValue } from '@/helper/customDns'
 import { showNotification } from '@/helper/notification'
+import { prettyBytesHelper } from '@/helper/utils'
 import { notifySubscriptionSaved } from '@/store/openboxSubscriptions'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import dayjs from 'dayjs'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import RenameRulesEditor from './RenameRulesEditor.vue'
 import SubscriptionPreviewPanel from './SubscriptionPreviewPanel.vue'
@@ -240,24 +482,30 @@ const isOpen = defineModel<boolean>({ required: true })
 
 const emit = defineEmits<{
   saved: []
+  // 编辑时直连开关是点一下就存的,只让父级刷新列表(saved 会关掉弹窗)
+  refresh: []
 }>()
 
 const { t } = useI18n()
 
-type SourceMode = 'url' | 'paste'
+type SourceMode = 'login' | 'url' | 'paste'
 type DialogTab = 'source' | 'rules' | 'nodes'
 
 const sourceModes: { key: SourceMode; label: string }[] = [
+  { key: 'login', label: 'subscriptionTabLogin' },
   { key: 'url', label: 'subscriptionTabSource' },
   { key: 'paste', label: 'subscriptionTabNodes' },
 ]
 // 编辑已有订阅时,按它到底是"有链接"还是"粘贴来的"决定初始模式
-const hasUrlSource = (s?: OpenboxSubscription | null) => Boolean(s?.url || s?.urls?.length)
-const sourceMode = ref<SourceMode>(props.subscription && !hasUrlSource(props.subscription) ? 'paste' : 'url')
+const hasUrlSource = (s?: OpenboxSubscription | null) => Boolean(s?.urlEntries?.length || s?.url || s?.urls?.length)
+// 有账号 = 登录来源;没地址也没账号 = 粘贴来源;其余是订阅地址
+const initialSourceMode = (): SourceMode =>
+  props.subscription?.account ? 'login' : props.subscription && !hasUrlSource(props.subscription) ? 'paste' : 'url'
+const sourceMode = ref<SourceMode>(initialSourceMode())
 const isEditing = computed(() => Boolean(props.subscription))
 
 const tabs: { key: DialogTab; label: string }[] = [
-  { key: 'source', label: 'subscriptionTabSource' },
+  { key: 'source', label: 'subscriptionTabName' },
   { key: 'rules', label: 'subscriptionTabRules' },
   { key: 'nodes', label: 'subscriptionTabNodes' },
 ]
@@ -267,22 +515,163 @@ const activeTab = ref<DialogTab>('source')
 // isOpen 已经是 true,而 watch(isOpen) 不是 immediate —— 它一次都不会触发,字段
 // 会停在空字符串上(实测:打开「修改订阅」名称和链接都是空的)。
 const name = ref(props.subscription?.name ?? '')
-// 地址可以有多个;老记录只有 url。新建时给一个空输入框
-const initialUrls = () => {
+// 地址可以有多个,每条带启用开关;老记录只有 url / urls,都按启用读。新建时给一个空输入框
+const initialUrls = (): OpenboxSubscriptionUrlEntry[] => {
   const s = props.subscription
-  const list = s?.urls?.length ? s.urls : s?.url ? [s.url] : []
-  return list.length ? [...list] : ['']
+  if (s?.urlEntries?.length) return s.urlEntries.map((e) => ({ ...e }))
+  return (s?.urls?.length ? s.urls : [s?.url || '']).map((url) => ({ url, enabled: true }))
 }
-const urls = ref<string[]>(initialUrls())
+const urlEntries = ref<OpenboxSubscriptionUrlEntry[]>(initialUrls())
+const urlRowsRef = ref<HTMLElement | null>(null)
+const addUrlRow = async () => {
+  urlEntries.value.push({ url: '', enabled: true })
+  await nextTick()
+  if (!isOpen.value) return
+  const inputs = urlRowsRef.value?.querySelectorAll<HTMLInputElement>('[data-subscription-url]')
+  const last = inputs?.[inputs.length - 1]
+  last?.focus({ preventScroll: true })
+  last?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
+}
+
+// 登录来源:密码只在这里的表单里停留,登录成功后服务端存账号、回一个 loginId,
+// 之后预览和保存只带 loginId。改了站点 / UA / 用户名就作废这个 loginId,要重新登录。
+const initialLoginForm = () => ({
+  url: props.subscription?.account?.url || '',
+  userAgent: props.subscription?.account?.userAgent || '',
+  username: props.subscription?.account?.username || '',
+  password: '',
+})
+const loginForm = reactive(initialLoginForm())
+const loginUrlRef = ref<HTMLInputElement | null>(null)
+const loginId = ref(props.subscription?.account?.id || '')
+// 这次会话里刚登录成功(或刚用 loginId 预览过)= 密码在服务端手上,占位符说「已保存密码」;
+// 只是编辑一条老的登录订阅、又没有 hasSavedPassword 时,说「重新登录时填写」
+const loginPasswordFresh = ref(false)
+const account = ref<OpenboxSubscriptionAccount | null>(props.subscription?.account || null)
+const usage = ref<OpenboxSubscriptionUsage | null>(props.subscription?.usage || null)
+const loggingIn = ref(false)
+let loginSeq = 0
+const canLogin = computed(() => Boolean(loginForm.url.trim() && loginForm.username.trim() && loginForm.password))
+
+const accountRows = computed(() => {
+  const acc = account.value
+  const u = usage.value
+  if (!acc) return []
+  const unknown = t('subscriptionAccountUnknown')
+  const used = u && (u.upload !== null || u.download !== null) ? (u.upload || 0) + (u.download || 0) : null
+  const bytes = (n: number | null | undefined) =>
+    n == null ? unknown : prettyBytesHelper(Math.max(0, n), { maximumFractionDigits: 2 })
+  const date = (sec: number) => dayjs(sec * 1000).format('YYYY-MM-DD')
+  return [
+    { label: 'subscriptionAccountPlan', value: acc.planName || unknown },
+    { label: 'subscriptionAccountTotal', value: bytes(u?.total) },
+    { label: 'subscriptionAccountUsed', value: bytes(used) },
+    { label: 'subscriptionAccountRemaining', value: bytes(u?.total != null && used !== null ? u.total - used : null) },
+    {
+      label: 'subscriptionAccountReset',
+      value: acc.resetAt
+        ? date(acc.resetAt)
+        : acc.resetDays !== null && acc.resetDays !== undefined
+          ? t('subscriptionAccountResetDays', { days: acc.resetDays })
+          : acc.resetKnown
+            ? t('subscriptionAccountNoReset')
+            : unknown,
+    },
+    {
+      label: 'subscriptionAccountExpiry',
+      value: u?.expire ? date(u.expire) : acc.expiryKnown ? t('subscriptionAccountNoExpiry') : unknown,
+    },
+  ]
+})
+
+watch(
+  () => [loginForm.url, loginForm.userAgent, loginForm.username],
+  () => {
+    loginSeq += 1
+    loginId.value = ''
+    account.value = null
+    usage.value = null
+    loginPasswordFresh.value = false
+  },
+  { flush: 'sync' },
+)
+watch(sourceMode, async (mode) => {
+  if (mode !== 'login') return
+  await nextTick()
+  loginUrlRef.value?.focus({ preventScroll: true })
+})
 const content = ref(props.subscription?.content ?? '')
 // 定期更新计划;默认关着,打开时默认每天 04:00
+// 间隔可以按小时(每隔 N 小时,mode = 'hours')或按天(每隔 N 天的几点,没有 mode)
+const AUTO_UPDATE_HOURS = [1, 2, 3, 4, 6, 8, 12]
 const initialAutoUpdate = (): OpenboxSubscriptionAutoUpdate => ({
   enabled: props.subscription?.autoUpdate?.enabled === true,
   days: props.subscription?.autoUpdate?.days || 1,
   hour: props.subscription?.autoUpdate?.hour ?? 4,
+  ...(props.subscription?.autoUpdate?.mode === 'hours'
+    ? { mode: 'hours', hours: props.subscription.autoUpdate.hours || 6 }
+    : {}),
 })
 const autoUpdate = ref<OpenboxSubscriptionAutoUpdate>(initialAutoUpdate())
+// 下拉里的值:h6 = 每 6 小时,d3 = 每 3 天
+const autoUpdateInterval = computed({
+  get: () => (autoUpdate.value.mode === 'hours' ? `h${autoUpdate.value.hours || 6}` : `d${autoUpdate.value.days || 1}`),
+  set: (value: string) => {
+    const n = Number(value.slice(1)) || 1
+    const { enabled, hour } = autoUpdate.value
+    autoUpdate.value = value.startsWith('h')
+      ? { enabled, days: autoUpdate.value.days, hour, mode: 'hours', hours: n }
+      : { enabled, days: n, hour }
+  },
+})
 
+// 订阅 DNS 解析:没配就都留空。展开状态:已经配过就展开,否则收起(和 v0.1.317 一样)
+// 带宽定期检查:开关跟着订阅存(bandwidthCheck);周期和单次上限是后端统一设置,这里只读来显示
+const bandwidthCheck = ref(props.subscription?.bandwidthCheck === true)
+
+// 订阅链接直连 / 节点直连:默认开;关了就不把这条订阅的链接主机 / 节点服务器地址加进直连。
+// 编辑已有订阅时点一下就存(失败了开关弹回去);新建时只记在这里,跟着保存一起提交。
+const directSubscription = ref(props.subscription?.directSubscription !== false)
+const directNodes = ref(props.subscription?.directNodes !== false)
+const directSaving = ref(false)
+const setDirect = async (key: 'directSubscription' | 'directNodes', value: boolean) => {
+  const target = key === 'directSubscription' ? directSubscription : directNodes
+  const previous = target.value
+  target.value = value
+  const sub = props.subscription
+  if (!sub) return
+  directSaving.value = true
+  try {
+    await updateSubscription(sub.id, { [key]: value })
+    emit('refresh')
+  } catch (error) {
+    target.value = previous
+    showNotification({
+      content: 'subscriptionSaveFailed',
+      type: 'alert-error',
+      params: { message: error instanceof Error ? error.message : String(error) },
+    })
+  } finally {
+    directSaving.value = false
+  }
+}
+const bandwidthHelpOpen = ref(false)
+// 帮助弹窗要看档案里已保存的测速参数和评分权重;弹窗打开时取一次
+const helpProfile = ref<OpenboxProfile | null>(null)
+const helpLoading = ref(false)
+// 订阅 DNS 解析:协议 / 地址 / 端口 / 引导 DNS 的输入和校验都在 CustomDnsFields 和 helper/customDns 里。
+// 存的仍是 nodeDns.url(https:// tls:// tcp:// udp://)+ 可选的 bootstrap。
+// 填写有错就不能保存,并自动展开输入框把提示显示出来。
+const nodeDnsDraft = reactive(createDnsDraft(props.subscription?.nodeDns))
+const nodeDnsOpen = ref(Boolean(props.subscription?.nodeDns?.url))
+const nodeDnsError = computed(() => dnsDraftError(nodeDnsDraft))
+watch(nodeDnsError, (error) => {
+  if (error) nodeDnsOpen.value = true
+})
+// 实际发出去的值:地址留空或校验没过就是 null(服务端存成没有)
+const effectiveNodeDns = computed<{ url: string; bootstrap?: string } | null>(() => dnsDraftValue(nodeDnsDraft))
+
+const renameEditor = ref<InstanceType<typeof RenameRulesEditor> | null>(null)
 const renameOptions = ref<OpenboxRenameOptions>({})
 const handleRenameOptionsChange = (value: OpenboxRenameOptions) => {
   renameOptions.value = value
@@ -327,20 +716,24 @@ const saving = ref(false)
 // 预览里的前缀和保存后的不一样。
 const effectiveName = computed(() => name.value.trim() || t('subscriptionDefaultName'))
 
-const effectiveSource = computed<{ urls?: string[]; content?: string; name?: string } | null>(() => {
+const effectiveSource = computed<{ urlEntries?: OpenboxSubscriptionUrlEntry[]; directSubscription?: boolean; content?: string; name?: string; loginId?: string; userAgent?: string } | null>(() => {
   // 只有开了前缀,名字才影响解析结果;否则不带上,免得改个名字就重新拉一次订阅。
   const withName = renameOptions.value.usePrefix ? { name: effectiveName.value } : {}
+  if (sourceMode.value === 'login') return loginId.value ? { loginId: loginId.value, ...withName } : null
   if (sourceMode.value === 'paste') {
     const trimmedContent = content.value.trim()
     return trimmedContent ? { content: trimmedContent, ...withName } : null
   }
-  // 空行和重复的地址不算;顺序保留,服务端拿第一条当老字段 url
-  const list = [...new Set(urls.value.map((u) => u.trim()).filter(Boolean))]
-  return list.length ? { urls: list, ...withName } : null
+  // 空行不算;顺序保留,重复的地址服务端按字面去重。带上订阅链接直连的开关,预览跟保存用同一份
+  const list = urlEntries.value.map(({ url, enabled }) => ({ url: url.trim(), enabled })).filter(({ url }) => url)
+  const userAgent = props.subscription?.userAgent
+  return list.length
+    ? { urlEntries: list, directSubscription: directSubscription.value, ...(userAgent ? { userAgent } : {}), ...withName }
+    : null
 })
 const hasSource = computed(() => effectiveSource.value !== null)
 
-const canSave = computed(() => hasSource.value && !previewing.value)
+const canSave = computed(() => hasSource.value && !previewing.value && !loggingIn.value && !nodeDnsError.value)
 
 // Monotonic guard against out-of-order responses: a slow preview call for stale input must
 // never clobber a newer one that resolved first.
@@ -358,6 +751,11 @@ const runPreviewNow = async () => {
     const result = await previewSubscription({ ...src, renameOptions: effectiveRenameOptions.value })
     if (seq !== previewSeq) return
     preview.value = result
+    if (result.account) {
+      account.value = result.account
+      usage.value = result.usage || null
+      loginPasswordFresh.value = true
+    }
   } catch (error) {
     if (seq !== previewSeq) return
     preview.value = null
@@ -390,18 +788,69 @@ watch(
   { deep: true },
 )
 
+const handleLogin = async () => {
+  if (!canLogin.value || loggingIn.value) return
+  const seq = ++loginSeq
+  const rules = JSON.stringify(effectiveRenameOptions.value)
+  const prefixName = effectiveName.value
+  loggingIn.value = true
+  loginId.value = ''
+  try {
+    const result = await loginSubscription({ ...loginForm, name: effectiveName.value, renameOptions: effectiveRenameOptions.value })
+    if (seq !== loginSeq || !isOpen.value) return
+    loginId.value = result.loginId
+    account.value = result.account
+    usage.value = result.usage || null
+    loginPasswordFresh.value = true
+    loginForm.password = ''
+    preview.value = result
+    previewErrorMessage.value = ''
+    await nextTick()
+    // 登录返回的就是预览;等待期间规则和名字没动过,就不必再预览一次
+    if (rules === JSON.stringify(effectiveRenameOptions.value) && prefixName === effectiveName.value) debouncedPreview.cancel()
+    showNotification({
+      content: 'subscriptionLoginFetched',
+      type: 'alert-success',
+      params: { count: String(result.nodes.length) },
+    })
+  } catch (error) {
+    if (seq === loginSeq && isOpen.value) {
+      showNotification({
+        content: 'subscriptionLoginFailed',
+        type: 'alert-error',
+        params: { message: error instanceof Error ? error.message : String(error) },
+      })
+    }
+  } finally {
+    if (seq === loginSeq) loggingIn.value = false
+  }
+}
+
 const resetForm = () => {
   debouncedPreview.cancel()
   previewSeq += 1
   activeTab.value = 'source'
   // 编辑模式下用现存值预填;新建时清空
   name.value = props.subscription?.name ?? ''
-  urls.value = initialUrls()
+  urlEntries.value = initialUrls()
+  directSubscription.value = props.subscription?.directSubscription !== false
+  directNodes.value = props.subscription?.directNodes !== false
+  directSaving.value = false
   autoUpdate.value = initialAutoUpdate()
+  bandwidthCheck.value = props.subscription?.bandwidthCheck === true
+  bandwidthHelpOpen.value = false
+  loginPasswordFresh.value = false
+  Object.assign(nodeDnsDraft, createDnsDraft(props.subscription?.nodeDns))
   content.value = props.subscription?.content ?? ''
   overrides.value = { ...(props.subscription?.renameOptions?.overrides || {}) }
   disabledTags.value = [...(props.subscription?.renameOptions?.disabled || [])]
-  sourceMode.value = props.subscription && !hasUrlSource(props.subscription) ? 'paste' : 'url'
+  sourceMode.value = initialSourceMode()
+  Object.assign(loginForm, initialLoginForm())
+  loginId.value = props.subscription?.account?.id || ''
+  account.value = props.subscription?.account || null
+  usage.value = props.subscription?.usage || null
+  loginSeq += 1
+  loggingIn.value = false
   preview.value = null
   previewing.value = false
   previewErrorMessage.value = ''
@@ -409,33 +858,83 @@ const resetForm = () => {
 }
 
 watch(isOpen, (open) => {
-  if (open) resetForm()
+  if (open) {
+    resetForm()
+    helpLoading.value = true
+    fetchProfile()
+      .then((profile) => {
+        if (isOpen.value) helpProfile.value = profile
+      })
+      .catch(() => {
+        if (isOpen.value) helpProfile.value = null
+      })
+      .finally(() => {
+        helpLoading.value = false
+      })
+  } else {
+    // 关掉就别让密码留在内存里,也别让还在飞的登录结果落回表单
+    loginSeq += 1
+    loginForm.password = ''
+    loggingIn.value = false
+  }
 })
 
 onBeforeUnmount(() => {
+  loginSeq += 1
+  loginForm.password = ''
   debouncedPreview.cancel()
 })
+
+// 登录来源开定期更新时,到点要自动登录:密码必须先落到服务端(加密保存)。
+// 已经存过(hasSavedPassword)或者这条订阅本来就开着定期更新的,不用再拦。
+const loginPasswordStored = computed(
+  () =>
+    loginPasswordFresh.value ||
+    !!(loginId.value && loginId.value === props.subscription?.account?.id && account.value?.hasSavedPassword),
+)
 
 const handleSave = async () => {
   if (saving.value || !canSave.value) return
 
+  if (
+    sourceMode.value === 'login' &&
+    autoUpdate.value.enabled &&
+    !loginPasswordStored.value &&
+    props.subscription?.autoUpdate?.enabled !== true &&
+    !loginForm.password
+  ) {
+    activeTab.value = 'source'
+    showNotification({ content: 'subscriptionLoginAutoUpdateNeedPassword', type: 'alert-warning' })
+    return
+  }
+
   saving.value = true
 
   try {
+    // 规则编辑器里「打了字但没回车」的关键词先收进标签再取快照
+    const committed = renameEditor.value?.commitAll()
+    if (committed) renameOptions.value = committed
     // 保存哪一路由当前模式决定,和预览用的是同一个来源
     const payload = {
       ...(effectiveSource.value || {}),
       name: effectiveName.value,
       renameOptions: effectiveRenameOptions.value,
       // 粘贴来的订阅没有地址可回源,计划一律关
-      autoUpdate: sourceMode.value === 'url' ? autoUpdate.value : { enabled: false, days: 1, hour: 4 },
+      autoUpdate: sourceMode.value !== 'paste' ? autoUpdate.value : { enabled: false, days: 1, hour: 4 },
+      // 地址留空或没通过校验 = 不用专用解析器(服务端存成没有);「订阅」「节点」两种来源都能配
+      nodeDns: effectiveNodeDns.value,
+      bandwidthCheck: bandwidthCheck.value,
+      // 粘贴来的订阅没有链接,不带这两个开关
+      ...(sourceMode.value !== 'paste'
+        ? { directSubscription: directSubscription.value, directNodes: directNodes.value }
+        : {}),
     }
     const res = props.subscription
       ? await updateSubscription(props.subscription.id, payload)
       : await createSubscription(payload)
     emit('saved')
     isOpen.value = false
-    notifySubscriptionSaved(res.changed)
+    notifySubscriptionSaved(res.changed, 'saved', res.skipped, res.applied)
   } catch (error) {
     showNotification({
       content: 'subscriptionSaveFailed',

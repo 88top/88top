@@ -4,7 +4,7 @@
       class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
       :style="padding"
     >
-      <div class="flex flex-col gap-2 px-2 md:py-2">
+      <div class="flex flex-col app-page-content app-card-gap">
         <!-- 订阅管理 / 节点管理 是设置页的两个一级页签(由父组件通过 tab 属性告诉这里显示
              哪一半);操作按钮 Teleport 到顶部页签栏右上角(SettingsMenu 的
              #settings-header-actions),位置固定。 -->
@@ -24,6 +24,15 @@
           </button>
           <!-- 节点管理:两个图标按钮,悬停显示说明 -->
           <template v-else>
+            <button
+              type="button"
+              class="btn btn-sm btn-square"
+              v-tip="$t('groupRestore')"
+              :aria-label="$t('groupRestore')"
+              @click="groupsPanel?.restoreDefaults()"
+            >
+              <ArrowUturnLeftIcon class="h-4 w-4" />
+            </button>
             <button
               type="button"
               class="btn btn-sm btn-square"
@@ -65,7 +74,7 @@
 
         <div
           v-else-if="subscriptions.length === 0"
-          class="border-base-content/15 flex flex-col items-center gap-3 rounded-lg border border-dashed py-14 text-center"
+          class="flex flex-col items-center gap-3 py-14 text-center"
         >
           <RssIcon class="text-base-content/30 h-10 w-10" />
           <p class="text-base-content/60 text-sm">
@@ -93,13 +102,15 @@
           handle=".drag-handle"
           ghost-class="opacity-40"
           item-key="id"
-          class="flex flex-col gap-2"
+          class="app-card-gap flex flex-col"
           @end="persistOrder"
         >
           <template #item="{ element: sub }">
             <SubscriptionCard
               :subscription="sub"
+              :max-total="maxTotal"
               :refreshing="refreshingId === sub.id"
+              editable
               deletable
               sortable
               toggleable
@@ -127,6 +138,7 @@
       v-model="showEditDialog"
       :subscription="editing"
       @saved="handleEdited"
+      @refresh="handleSaved"
     />
 
     <DialogWrapper
@@ -164,8 +176,8 @@
 </template>
 
 <script setup lang="ts">
-import { notifySubscriptionSaved } from '@/store/openboxSubscriptions'
 import MarketLink from '@/components/common/MarketLink.vue'
+import { notifySubscriptionSaved, useSubscriptionUpdates } from '@/store/openboxSubscriptions'
 import type { OpenboxSubscription, OpenboxSubscriptionShare } from '@/api/openbox'
 import { deleteSubscription, fetchSubscriptions, fetchSubscriptionShares, refreshSubscription, reorderSubscriptions, updateSubscription } from '@/api/openbox'
 import DialogWrapper from '@/components/common/DialogWrapper.vue'
@@ -175,12 +187,14 @@ import SubscriptionCard from '@/components/subscription/SubscriptionCard.vue'
 import SubscriptionShareCard from '@/components/subscription/SubscriptionShareCard.vue'
 import { usePaddingForViews } from '@/composables/paddingViews'
 import {
+  ArrowUturnLeftIcon,
   PlusIcon,
   RssIcon,
   SparklesIcon,
 } from '@heroicons/vue/24/outline'
 import { showNotification } from '@/helper/notification'
 import { loadOpenboxNodeGroups } from '@/store/openboxSiteSets'
+import { loadNodeScores } from '@/store/nodeScore'
 import { fetchProxies } from '@/store/proxies'
 import { computed, onMounted, ref, useTemplateRef } from 'vue'
 import Draggable from 'vuedraggable'
@@ -198,6 +212,11 @@ const pageTab = computed(() => props.tab ?? 'subs')
 const subscriptions = ref<OpenboxSubscription[]>([])
 const shares = ref<OpenboxSubscriptionShare[]>([])
 const loading = ref(false)
+
+// 卡片右侧流量进度条的参照:所有订阅里最大的总流量,最大的那条满宽,其余按比例缩短
+const maxTotal = computed(() =>
+  Math.max(0, ...subscriptions.value.map((s) => (s.usage?.total && s.usage.total > 0 ? s.usage.total : 0))),
+)
 
 const loadSubscriptions = async () => {
   loading.value = true
@@ -219,7 +238,7 @@ const loadShares = async () => {
     shares.value = await fetchSubscriptionShares()
   } catch (error) {
     showNotification({
-      content: '订阅分享加载失败',
+      content: 'subscriptionShareLoadFailed',
       type: 'alert-error',
       params: { message: error instanceof Error ? error.message : String(error) },
     })
@@ -233,6 +252,23 @@ onMounted(() => {
   void loadShares()
   void loadOpenboxNodeGroups()
   void fetchProxies()
+})
+
+// 订阅 / 节点在别处变了(别的标签页、后台自动更新)自动同步:列表静默刷新(失败不弹通知,下一轮再试),
+// 节点变了再重拉节点归属和内核数据
+useSubscriptionUpdates({
+  reloadSubscriptions: async () => {
+    try {
+      subscriptions.value = await fetchSubscriptions()
+      return true
+    } catch {
+      return false
+    }
+  },
+  reloadNodes: async () => {
+    await Promise.all([loadOpenboxNodeGroups(), fetchProxies()])
+    void loadNodeScores(true)
+  },
 })
 
 // 「添加分组」按钮挪到了页签那一行(和「添加订阅」同一个位置),按钮在父组件、
@@ -277,7 +313,7 @@ const handleToggle = async (sub: OpenboxSubscription, enabled: boolean) => {
   try {
     const res = await updateSubscription(sub.id, { enabled })
     await loadSubscriptions()
-    notifySubscriptionSaved(res.changed, 'saved')
+    notifySubscriptionSaved(res.changed, 'saved', res.skipped, res.applied)
   } catch (error) {
     showNotification({
       content: 'saveFailed',
@@ -295,7 +331,7 @@ const handleRefresh = async (id: string) => {
   try {
     const res = await refreshSubscription(id)
     await loadSubscriptions()
-    notifySubscriptionSaved(res.changed, 'refreshed')
+    notifySubscriptionSaved(res.changed, 'refreshed', res.skipped, res.applied, res.warning)
   } catch (error) {
     showNotification({
       content: 'subscriptionRefreshFailed',

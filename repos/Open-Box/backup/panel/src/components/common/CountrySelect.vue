@@ -2,21 +2,23 @@
   <!-- 带搜索的图标/国家选择器。不用原生 <select>:它既放不下国旗,也没法打字筛选。
        面板 Teleport 到 #app-content 并用 fixed 定位(见 composables/anchoredDropdown.ts)
        ——留在原地会被弹窗的 overflow 裁掉,只露出上面一小截。 -->
-  <div class="w-full">
+  <div :class="iconOnly ? 'w-auto shrink-0' : 'w-full'">
     <div
       ref="triggerRef"
       tabindex="0"
       role="button"
-      class="input input-sm hover:border-base-content/30 flex w-full cursor-pointer items-center gap-1.5"
+      class="input input-sm hover:border-base-content/30 flex cursor-pointer items-center gap-1.5"
+      :class="iconOnly ? 'w-16 justify-center px-2' : 'w-full'"
       @click="toggle"
       @keydown.enter.prevent="toggle"
     >
       <CountryFlag
-        :code="modelValue"
-        :size="16"
+        :code="modelValue || placeholderFlag"
+        :size="iconOnly ? 20 : 16"
         :title="label"
       />
       <span
+        v-if="!iconOnly"
         class="min-w-0 flex-1 truncate text-left"
         :class="{ 'text-base-content/40': !label }"
       >
@@ -42,6 +44,7 @@
         <div
           v-if="brands"
           role="tablist"
+          v-segmented
           class="tabs-box tabs tabs-xs mt-1 w-full"
         >
           <a
@@ -185,6 +188,10 @@ const props = defineProps<{
   // 只给这些国家可选(按给定顺序,不再按名字排)。调用方用它把范围收窄到
   // "当前节点里真有的国家"——给一个选了也没用的选项没有意义。
   only?: string[]
+  // 只显示图标、不显示名称(路由器标识里的图标选择器用)
+  iconOnly?: boolean
+  // 没选时,占位文字前面显示的图标代码
+  placeholderFlag?: string
 }>()
 
 const emit = defineEmits<{ 'update:modelValue': [string] }>()

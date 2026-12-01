@@ -5,13 +5,13 @@
       class="w-12 max-w-64 flex-1 sm:w-36"
       :menus="sourceList"
       v-model="sourceIPLabel.key"
-      placeholder="IP/CIDR | eui64 | /Regex"
+      placeholder="IP/CIDR | MAC | eui64 | /Regex"
     />
     <ArrowRightCircleIcon class="h-4 w-4 shrink-0" />
     <TextInput
       class="w-24 sm:w-40"
       v-model="sourceIPLabel.label"
-      :placeholder="$t('label')"
+      :placeholder="$t('sourceIPLabelName')"
     />
     <slot></slot>
   </div>
@@ -27,10 +27,10 @@ import { computed } from 'vue'
 import TextInput from '../common/TextInput.vue'
 
 const sourceIPLabel = defineModel<Partial<SourceIPLabel>>({
-  default: {
+  default: () => ({
     key: '',
     label: '',
-  },
+  }),
 })
 const sourceList = computed(() => {
   return uniq(connections.value.map((conn) => conn.metadata.sourceIP))

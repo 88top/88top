@@ -21,7 +21,7 @@
       class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
       :style="padding"
     >
-      <div class="flex flex-col gap-2 px-2 md:py-2">
+      <div class="flex flex-col app-page-content app-card-gap">
         <div
           v-if="loading"
           class="flex justify-center py-14"
@@ -29,13 +29,21 @@
           <span class="loading loading-spinner loading-md" />
         </div>
 
-        <div
+        <EmptyAction
           v-else-if="!routes.length"
-          class="card"
+          :icon="DevicePhoneMobileIcon"
+          :action="$t('clientRouteAdd')"
+          @action="openCreate"
         >
-          <div class="app-card-inset text-base-content/50 text-sm">
-            {{ $t('clientRouteEmpty') }}
-          </div>
+          {{ $t('clientRouteEmpty') }}
+        </EmptyAction>
+
+        <div
+          v-if="!loading && admitCount"
+          role="alert"
+          class="alert alert-info alert-soft py-2 text-sm"
+        >
+          {{ $t('clientRouteAdmitActive', { count: admitCount }) }}
         </div>
 
         <!-- 拖拽排序:规则按这个顺序写进内核,先命中的先生效 -->
@@ -59,7 +67,7 @@
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
               <span class="max-w-full truncate text-base font-medium">{{ r.name }}</span>
-              <span class="badge badge-outline badge-sm shrink-0 whitespace-nowrap">{{ r.bypass ? $t('clientRouteBypassBadge') : r.outbound }}</span>
+              <span class="badge badge-outline badge-sm shrink-0 whitespace-nowrap">{{ r.admit ? $t('clientRouteAdmitBadge') : r.bypass ? $t('clientRouteBypassBadge') : r.outbound }}</span>
               <StatusBadge
                 v-if="r.enabled === false"
                 :on="false"
@@ -67,12 +75,13 @@
                 :off-text="$t('groupDisabledBadge')"
               />
               <span
-                v-if="!r.bypass && !outboundExists(r.outbound)"
+                v-if="!r.bypass && !r.admit && !outboundExists(r.outbound)"
                 class="text-warning text-xs"
               >{{ $t('clientRouteOutboundMissing', { name: r.outbound }) }}</span>
             </div>
             <div class="text-base-content/60 mt-0.5 text-xs break-all">
-              {{ r.sources.map(labelOf).join(' · ') }}<template v-if="r.bypass && r.macs?.length"> · {{ r.macs.join(' · ') }}</template>
+              <template v-if="matchOf(r) === 'mac'">{{ (r.macs || []).map(labelOfMac).join(' · ') }}</template>
+              <template v-else>{{ r.sources.map(labelOf).join(' · ') }}</template>
             </div>
           </div>
           <button
@@ -117,6 +126,7 @@
 </template>
 
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
 import {
   fetchKnownClients,
   fetchNodeGroups,
@@ -127,13 +137,16 @@ import {
   type OpenboxUserGroup,
 } from '@/api/openbox'
 import ClientRouteEditDialog from '@/components/clients/ClientRouteEditDialog.vue'
+import EmptyAction from '@/components/common/EmptyAction.vue'
 import StatusBadge from '@/components/common/StatusBadge.vue'
 import { usePaddingForViews } from '@/composables/paddingViews'
 import { showNotification } from '@/helper/notification'
-import { Bars3Icon, PencilSquareIcon, PlusIcon, PowerIcon, TrashIcon } from '@heroicons/vue/24/outline'
+import { getDeviceName, getDeviceNameByMac, refreshKnownClients } from '@/helper/sourceip'
+import { Bars3Icon, DevicePhoneMobileIcon, PencilSquareIcon, PlusIcon, PowerIcon, TrashIcon } from '@heroicons/vue/24/outline'
 import { computed, onMounted, ref, watch } from 'vue'
 import Draggable from 'vuedraggable'
 
+const { t } = useI18n()
 const { padding } = usePaddingForViews({ offsetTop: 0, offsetBottom: 0 })
 
 const profile = ref<OpenboxProfile | null>(null)
@@ -161,9 +174,27 @@ const outboundExists = (name: string) => {
 }
 const labelOf = (src: string) => {
   const ip = src.replace(/\/(32|128)$/, '')
-  const known = knownClients.value.find((c) => c.ip === ip)
-  return known?.name ? `${ip} (${known.name})` : src
+  if (ip.includes('/')) return src
+  const name = getDeviceName(ip)
+  return name ? `${ip} (${name})` : src
 }
+
+// 按什么认终端:ip 或 mac(老档案没有 match 字段,「不进内核」「白名单」带 MAC 的算 mac)
+const matchOf = (r: OpenboxClientRoute) =>
+  r.match === 'ip' || r.match === 'mac' ? r.match : (r.bypass || r.admit) && r.macs?.length ? 'mac' : 'ip'
+const labelOfMac = (mac: string) => {
+  const name = getDeviceNameByMac(mac)
+  return name ? `${mac} (${name})` : mac
+}
+// 白名单生效时,局域网里进内核的终端 / 网段个数
+const admitCount = computed(
+  () =>
+    new Set(
+      rows.value
+        .filter((r) => r.enabled !== false && r.admit)
+        .flatMap((r) => (matchOf(r) === 'mac' ? (r.macs || []).map((m) => m.toLowerCase().replace(/-/g, ':')) : r.sources)),
+    ).size,
+)
 
 const load = async () => {
   loading.value = true
@@ -186,6 +217,8 @@ const load = async () => {
   } catch {
     knownClients.value = []
   }
+  // 名字按 MAC > IP 标签 > 主机名取,进页面先把邻居表刷新一次
+  await refreshKnownClients(true)
 }
 
 const persist = async (next: OpenboxClientRoute[]) => {
@@ -220,6 +253,7 @@ const toggle = (r: OpenboxClientRoute) => {
   void persist(routes.value.map((x) => (x.id === r.id ? { ...x, enabled: x.enabled === false } : x)))
 }
 const remove = (r: OpenboxClientRoute) => {
+  if (!window.confirm(t('clientRouteDeleteConfirm', { name: r.name }))) return
   void persist(routes.value.filter((x) => x.id !== r.id))
 }
 

@@ -3,6 +3,7 @@
     <ProxiesCtrl />
     <div
       ref="proxiesRef"
+      v-tab-content="proxiesTabShow"
       class="max-md:scrollbar-hidden min-h-0 flex-1 overflow-x-hidden"
       :class="disableProxiesPageScroll ? 'overflow-y-hidden' : 'overflow-y-scroll'"
       :style="padding"
@@ -28,13 +29,13 @@
       <!-- 分列:设置里选的列数,组按 index % 列数 轮流落到各列(策略 / 节点两个页签) -->
       <template v-else-if="displayColumns > 1 && proxiesTabShow !== PROXY_TAB_TYPE.PROVIDER">
         <div
-          class="grid gap-2 p-2"
+          class="grid app-page-content app-card-gap"
           :class="displayColumns === 3 ? 'grid-cols-3' : 'grid-cols-2'"
         >
           <div
             v-for="idx in displayColumns"
             :key="idx"
-            class="flex flex-1 flex-col gap-2"
+            class="app-card-gap flex flex-1 flex-col"
           >
             <component
               v-for="name in filterContent(
@@ -52,7 +53,7 @@
            Clash 的 provider 概念在 Open-Box 里不存在)。分列和策略 / 节点页签同一个设置(GitHub #33) -->
       <div
         v-else-if="proxiesTabShow === PROXY_TAB_TYPE.PROVIDER"
-        class="grid gap-2 px-2 md:py-2"
+        class="grid app-page-content app-card-gap"
         :class="displayColumns === 3 ? 'grid-cols-3' : displayColumns === 2 ? 'grid-cols-2' : 'grid-cols-1'"
       >
         <p
@@ -66,7 +67,7 @@
         <div
           v-for="idx in displayColumns"
           :key="idx"
-          class="flex flex-1 flex-col gap-2"
+          class="app-card-gap flex flex-1 flex-col"
         >
           <SubscriptionCard
             v-for="sub in filterContent(openboxSubscriptions, idx - 1)"
@@ -74,12 +75,11 @@
             :subscription="sub"
             :refreshing="refreshingSubId === sub.id"
             @refresh="handleSubscriptionRefresh(sub.id)"
-            @edit="requestEdit(sub)"
           />
         </div>
       </div>
       <div
-        class="grid grid-cols-1 gap-2 px-2 md:py-2"
+        class="grid grid-cols-1 app-page-content app-card-gap"
         v-else
       >
         <component
@@ -92,15 +92,6 @@
     </div>
     <ProxyGroupRulePenetrationDialog />
 
-    <!-- 订阅卡片上的「修改」就在这一页弹窗改,和订阅设置页用同一个弹窗组件;保存后留在这一页。
-         v-if 保证每次打开都是全新实例(弹窗里重命名规则的初始值只在挂载时读一次),
-         关掉就把 editing 清掉,下次打开才会重建 -->
-    <AddSubscriptionDialog
-      v-if="editing"
-      v-model="showEditDialog"
-      :subscription="editing"
-      @saved="handleEdited"
-    />
   </div>
 </template>
 
@@ -111,11 +102,10 @@ import ProxyGroupRulePenetrationDialog from '@/components/proxies/ProxyGroupRule
 import ProxyGroupForMobile from '@/components/proxies/ProxyGroupForMobile.vue'
 import ProxyProvider from '@/components/proxies/ProxyProvider.vue'
 import ProxiesCtrl from '@/components/sidebar/ProxiesCtrl.tsx'
-import { fetchServiceStatus, type OpenboxSubscription } from '@/api/openbox'
+import { fetchServiceStatus } from '@/api/openbox'
 import { CpuChipIcon } from '@heroicons/vue/24/outline'
 import { RouterLink } from 'vue-router'
 import { isEmpty } from 'lodash'
-import AddSubscriptionDialog from '@/components/subscription/AddSubscriptionDialog.vue'
 import SubscriptionCard from '@/components/subscription/SubscriptionCard.vue'
 import { usePaddingForViews } from '@/composables/paddingViews'
 import {
@@ -131,6 +121,8 @@ import {
   loadOpenboxSubscriptions,
   notifySubscriptionSaved,
   openboxSubscriptions,
+  openboxSubscriptionsError,
+  useSubscriptionUpdates,
 } from '@/store/openboxSubscriptions'
 import { isMiddleScreen } from '@/helper/utils'
 import {
@@ -140,9 +132,10 @@ import {
   getProxyAutoRefreshSchedule,
   proxiesTabShow,
 } from '@/store/proxies'
-import { proxyGroupColumns } from '@/store/settings'
+import { proxyGroupColumnsCurrent } from '@/store/settings'
 import { useDocumentVisibility, useIntervalFn, useSessionStorage } from '@vueuse/core'
 import { pollLatencyHistoryVersion } from '@/store/latencyHistory'
+import { loadNodeScores } from '@/store/nodeScore'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
 const { padding } = usePaddingForViews({
@@ -156,6 +149,18 @@ onMounted(async () => {
   // 节点管理的数据要先到,fetchProxies 才能给条目配上图标;顺序反了图标就等下一次刷新
   await Promise.all([loadOpenboxSiteSets(), loadOpenboxNodeGroups()])
   void fetchProxies()
+})
+
+// 订阅 / 节点在别处变了(别的标签页、后台自动更新)自动同步:订阅列表静默刷新,节点变了再重拉节点数据
+useSubscriptionUpdates({
+  reloadSubscriptions: async () => {
+    await loadOpenboxSubscriptions(true)
+    return !openboxSubscriptionsError.value
+  },
+  reloadNodes: async () => {
+    await Promise.all([loadOpenboxSiteSets(), loadOpenboxNodeGroups()])
+    await fetchProxies()
+  },
 })
 
 // 内核没在跑时 proxyMap 是空的。空的时候问一次内核状态,把"没在跑"和"在跑但没数据"
@@ -182,28 +187,13 @@ const handleSubscriptionRefresh = async (id: string) => {
   try {
     const res = await refreshSubscription(id)
     await loadOpenboxSubscriptions()
-    notifySubscriptionSaved(res.changed, 'refreshed')
+    notifySubscriptionSaved(res.changed, 'refreshed', res.skipped, res.applied)
   } catch {
     // 失败原因在订阅设置页会逐条显示;这里是只读入口,不重复铺错误文案
   } finally {
     refreshingSubId.value = null
   }
 }
-
-// 「修改」就在这一页弹窗改(弹窗自己负责保存和提示),保存后重新拉一遍订阅列表;
-// 删除仍留在订阅设置页做
-const showEditDialog = ref(false)
-const editing = ref<OpenboxSubscription | null>(null)
-const requestEdit = (sub: OpenboxSubscription) => {
-  editing.value = sub
-  showEditDialog.value = true
-}
-const handleEdited = () => {
-  void loadOpenboxSubscriptions()
-}
-watch(showEditDialog, (open) => {
-  if (!open) editing.value = null
-})
 
 const proxiesRef = ref()
 const documentVisible = useDocumentVisibility()
@@ -213,7 +203,10 @@ const documentVisible = useDocumentVisibility()
 // 一次服务端历史的版本号(一个很小的 JSON),变了才重新拉节点数据(顺带拉整份历史)。
 useIntervalFn(async () => {
   if (documentVisible.value !== 'visible') return
-  if (await pollLatencyHistoryVersion()) void fetchProxies()
+  if (await pollLatencyHistoryVersion()) {
+    void fetchProxies()
+    void loadNodeScores(true)
+  }
 }, 15_000)
 const autoRefreshTimer = ref<number>()
 const scrollStatus = useSessionStorage('cache/proxies-scroll-status', {
@@ -344,6 +337,8 @@ const scheduleAutoRefresh = () => {
 isProxiesPageMounted.value = false
 
 onMounted(() => {
+  // 上游 v0.1.494:节点标签显示「延迟 | 评分」,进页面时拉一次评分表(30 秒内不重复拉)
+  void loadNodeScores()
   setTimeout(() => {
     isProxiesPageMounted.value = true
     nextTick(() => {
@@ -373,7 +368,7 @@ const renderComponent = computed(() => {
   return ProxyGroup
 })
 
-// 实际摆几列:设置里的列数,三个页签(策略 / 节点 / 订阅)共用;窄屏最多两列(三列摆不下),
+// 实际摆几列:设置里的列数,三个页签(策略 / 节点 / 订阅)共用;手机端单独一份设置(最多两列),
 // 条目不够多也不硬拆。以前只有策略页签分列,节点页签选了双列也是单列(GitHub #33)
 const columnItemCount = computed(() => {
   if (proxiesTabShow.value === PROXY_TAB_TYPE.NODE) return nodeGroups.value.length
@@ -382,8 +377,8 @@ const columnItemCount = computed(() => {
 })
 const displayColumns = computed(() => {
   if (columnItemCount.value < 2) return 1
-  const wanted = Math.min(Math.max(Math.trunc(proxyGroupColumns.value) || 1, 1), 3)
-  return Math.min(wanted, isMiddleScreen.value ? 2 : 3, columnItemCount.value)
+  // 列数设置 PC / 手机各一份,已按设备取好并限制在各自上限内;条目不够多也不硬拆
+  return Math.min(proxyGroupColumnsCurrent.value, columnItemCount.value)
 })
 
 const filterContent: <T>(all: T[], target: number) => T[] = (all, target) => {

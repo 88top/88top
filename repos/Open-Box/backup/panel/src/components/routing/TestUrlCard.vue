@@ -3,10 +3,10 @@
     <div class="card-body gap-3 p-4">
       <div>
         <h2 class="text-base font-semibold">{{ $t('testUrlTitle') }}</h2>
-        <p class="text-base-content/60 text-xs">{{ $t('testUrlDescription') }}</p>
+        <p class="text-base-content/60 text-xs leading-relaxed">{{ $t('testUrlDescription') }}</p>
       </div>
 
-      <div class="flex flex-col gap-3 sm:flex-row">
+      <div class="app-card-gap flex flex-col sm:flex-row">
         <div class="flex min-w-0 flex-1 flex-col gap-1">
           <label class="text-xs font-medium">{{ $t('testUrlLabel') }}</label>
           <input
@@ -31,11 +31,27 @@
         </div>
       </div>
 
+      <div class="app-card-gap flex flex-col sm:flex-row">
+        <div class="flex min-w-0 flex-1 flex-col gap-1">
+          <label class="text-xs font-medium">{{ $t('testExpectedStatusLabel') }}</label>
+          <TagInput
+            v-model="statusTags"
+            :label="$t('testExpectedStatusLabel')"
+            :separator="STATUS_SEPARATOR"
+            placeholder="*"
+            @commit="saveExpectedStatus"
+          />
+          <p class="text-base-content/50 text-xs">{{ $t('testExpectedStatusHint') }}</p>
+        </div>
+        <div class="hidden flex-1 sm:block" />
+      </div>
+
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import TagInput from '@/components/common/TagInput.vue'
 import { showNotification } from '@/helper/notification'
 import type { OpenboxProfile } from '@/api/openbox'
 import { DIRECT_TEST_URL, TEST_URL } from '@/constant'
@@ -50,11 +66,16 @@ const props = defineProps<{
 
 const testUrl = ref(props.profile.testUrl || '')
 const directUrl = ref(props.profile.directTestUrl || '')
+// 状态码按「/」分段显示成标签,存进档案时再用「/」连起来
+const STATUS_SEPARATOR = /[/\r\n]+/
+const toTags = (value?: string) => (value ? value.split('/') : [])
+const statusTags = ref(toTags(props.profile.testExpectedStatus))
 watch(
   () => props.profile,
   (p) => {
     testUrl.value = p.testUrl || ''
     directUrl.value = p.directTestUrl || ''
+    statusTags.value = toTags(p.testExpectedStatus)
   },
 )
 
@@ -67,6 +88,39 @@ const save = async (key: 'testUrl' | 'directTestUrl', raw: string) => {
     if (key === 'testUrl') { speedtestUrl.value = value; testUrl.value = value }
     else { directTestUrl.value = value; directUrl.value = value }
   } catch (err) {
+    showNotification({ content: 'routingSaveFailed', params: { message: err instanceof Error ? err.message : String(err) }, type: 'alert-error' })
+  }
+}
+
+// 「可接受状态码」:200-399 或 204,多段用 / 连接;空 / * = 不限。写法不对返回 null(服务端校验同一套规则)
+const normalizeExpectedStatus = (raw: string): string | null => {
+  const text = raw.trim().replace(/\s+/g, '')
+  if (!text || text === '*') return ''
+  const parts = text.split('/')
+  for (const part of parts) {
+    const m = /^(\d{3})(?:-(\d{3}))?$/.exec(part)
+    if (!m) return null
+    const lo = Number(m[1])
+    const hi = m[2] ? Number(m[2]) : lo
+    if (lo < 100 || hi > 599 || lo > hi) return null
+  }
+  return parts.join('/')
+}
+
+const saveExpectedStatus = async (tags: string[]) => {
+  const saved = props.profile.testExpectedStatus || ''
+  const value = normalizeExpectedStatus(tags.join('/'))
+  if (value === null) {
+    showNotification({ content: 'expectedStatusInvalid', type: 'alert-error' })
+    statusTags.value = toTags(saved)
+    return
+  }
+  statusTags.value = toTags(value)
+  if (value === saved) return
+  try {
+    await props.patchProfile({ testExpectedStatus: value })
+  } catch (err) {
+    statusTags.value = toTags(saved)
     showNotification({ content: 'routingSaveFailed', params: { message: err instanceof Error ? err.message : String(err) }, type: 'alert-error' })
   }
 }

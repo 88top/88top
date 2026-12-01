@@ -1,49 +1,49 @@
 <template>
   <section class="card bg-base-100 border-base-300/60 border">
     <div class="card-body gap-3 p-4 text-sm">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-2">
-          <h2 class="text-base font-semibold">{{ $t('dfTitle') }}</h2>
-          <input
-            type="checkbox"
-            class="toggle toggle-sm shrink-0"
-            :aria-label="$t('dfTitle')"
-            :checked="status.settings.enabled"
-            :disabled="saving || busy"
-            @change="toggle"
-          />
-          <span
-            class="badge badge-sm"
-            :class="
-              status.pending ? 'badge-warning' : status.applied?.enabled ? 'badge-success' : ''
-            "
-            >{{
-              $t(
-                status.pending ? 'dfPending' : status.applied?.enabled ? 'dfEnabled' : 'dfDisabled',
-              )
-            }}</span
-          >
+      <div class="flex flex-col gap-1">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-base font-semibold">{{ $t('dfTitle') }}</h2>
+            <input
+              type="checkbox"
+              class="toggle toggle-sm shrink-0"
+              :aria-label="$t('dfTitle')"
+              :checked="status.settings.enabled"
+              :disabled="saving || busy"
+              @change="toggle"
+            />
+            <span
+              class="badge badge-sm"
+              :class="status.settings.enabled ? 'badge-success' : ''"
+              >{{ $t(status.settings.enabled ? 'dfEnabled' : 'dfDisabled') }}</span
+            >
+          </div>
+          <div class="flex shrink-0 items-center app-inline-gap">
+            <button
+              v-tip="$t('dfUpdate')"
+              type="button"
+              class="btn btn-ghost btn-square btn-sm"
+              :disabled="busy || saving || !status.settings.lists.some((l) => l.enabled)"
+              :aria-label="$t('dfUpdate')"
+              @click="$emit('update')"
+            >
+              <ArrowPathIcon class="h-4 w-4" />
+            </button>
+            <button
+              v-tip="$t('dfAdd')"
+              type="button"
+              class="btn btn-primary btn-sm btn-square"
+              :disabled="busy || saving"
+              :aria-label="$t('dfAdd')"
+              @click="edit()"
+            >
+              <PlusIcon class="h-4 w-4" />
+            </button>
+          </div>
         </div>
-        <div class="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            :disabled="busy || saving || !status.settings.lists.some((l) => l.enabled)"
-            @click="$emit('update')"
-          >
-            {{ $t('dfUpdate') }}
-          </button>
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            :disabled="busy || saving"
-            @click="edit()"
-          >
-            {{ $t('dfAdd') }}
-          </button>
-        </div>
+        <p class="text-base-content/60 text-xs leading-relaxed">{{ $t('dfDescription') }}</p>
       </div>
-      <p class="text-base-content/60 text-xs leading-relaxed">{{ $t('dfDescription') }}</p>
       <p
         v-if="!status.settings.lists.length"
         class="text-base-content/50 text-xs"
@@ -57,7 +57,7 @@
         <div
           v-for="list in status.settings.lists"
           :key="list.id"
-          class="flex items-center gap-2 py-2"
+          class="flex items-center gap-2 py-2 first:pt-0 last:pb-0"
           :class="!list.enabled && 'opacity-50'"
         >
           <input
@@ -140,7 +140,7 @@
         </div>
       </div>
       <div class="bg-base-content/10 h-px" />
-      <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <div class="flex flex-wrap items-center app-inline-gap gap-y-2">
         <span class="font-medium">{{ $t('dfAuto') }}</span>
         <input
           type="checkbox"
@@ -179,7 +179,7 @@
         </template>
         <span class="text-base-content/50 text-xs">{{ $t('dfAutoHint') }}</span>
       </div>
-      <div class="border-base-300/50 border-t pt-3">
+      <div class="border-base-300/50 border-t pt-[var(--app-card-space)]">
         <button
           type="button"
           class="inline-flex cursor-pointer items-center gap-1.5 font-medium"
@@ -197,8 +197,9 @@
         <div
           v-show="allowExpanded"
           id="dns-filter-allow-domains"
+          class="flex flex-col gap-2 pt-[var(--app-card-space)]"
         >
-          <p class="text-base-content/60 my-2 text-xs">{{ $t('dfAllowHint') }}</p>
+          <p class="text-base-content/60 text-xs">{{ $t('dfAllowHint') }}</p>
           <textarea
             v-model="allowText"
             class="textarea w-full font-mono text-xs"
@@ -208,7 +209,7 @@
           />
           <button
             type="button"
-            class="btn btn-sm mt-2"
+            class="btn btn-sm w-fit"
             :disabled="busy || saving"
             @click="saveAllow"
           >
@@ -225,6 +226,7 @@
     >
       <form
         v-if="editing"
+        id="dns-filter-list-form"
         class="flex flex-col gap-3"
         @submit.prevent="saveEdit"
       >
@@ -260,16 +262,22 @@
             </button>
           </div>
         </label>
+      </form>
+
+      <!-- 取消 / 保存放底栏:内容区下面一条分割线(两端缩进到和内容边界对齐),对齐 v0.1.359 -->
+      <template #footer>
         <div class="flex justify-end gap-2">
           <button
             class="btn btn-sm"
             type="button"
             @click="showEditor = false"
           >
-            {{ $t('cancel') }}</button
-          ><button
+            {{ $t('cancel') }}
+          </button>
+          <button
             class="btn btn-primary btn-sm"
             type="submit"
+            form="dns-filter-list-form"
             :disabled="saving"
           >
             <span
@@ -279,7 +287,7 @@
             {{ $t('save') }}
           </button>
         </div>
-      </form>
+      </template>
     </DialogWrapper>
     <DnsFilterPreviewDialog
       v-if="showPreview && previewList"
@@ -295,6 +303,9 @@
           <p class="text-sm">{{ deleting?.name }}</p>
           <p class="text-base-content/60 font-mono text-xs break-all">{{ deleting?.url }}</p>
         </div>
+      </div>
+
+      <template #footer>
         <div class="flex justify-end gap-2">
           <button
             type="button"
@@ -312,7 +323,7 @@
             {{ $t('confirm') }}
           </button>
         </div>
-      </div>
+      </template>
     </DialogWrapper>
   </section>
 </template>
@@ -327,7 +338,7 @@ import {
 import DialogWrapper from '@/components/common/DialogWrapper.vue'
 import DnsFilterPreviewDialog from '@/components/dns/DnsFilterPreviewDialog.vue'
 import { showNotification } from '@/helper/notification'
-import { ArrowPathIcon, ChevronDownIcon, EyeIcon, PencilSquareIcon, TrashIcon } from '@heroicons/vue/24/outline'
+import { ArrowPathIcon, ChevronDownIcon, EyeIcon, PencilSquareIcon, PlusIcon, TrashIcon } from '@heroicons/vue/24/outline'
 import { computed, ref, watch } from 'vue'
 const props = defineProps<{ status: DnsFilterStatus; busy: boolean }>()
 const emit = defineEmits<{ saved: []; update: [list?: DnsFilterList] }>()
