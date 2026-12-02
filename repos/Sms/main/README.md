@@ -58,20 +58,22 @@ flutter build apk --debug
 flutter build apk --release
 ```
 
-Requires Flutter 3.47+ (Dart 3.13+), Android minSdk 29.
+Requires Flutter 3.50.1 / Dart 3.14 (pinned in `.github/flutter-version`), Android minSdk 29.
 
 ## Release signing
 
-Release builds use signing material shipped with the repo (same as 1.x):
+Release builds use the keystore in the repo, the same certificate as 1.9.0 (`CN=sms`):
 
-- `android/key.properties` — passwords and alias
-- `android/app/key/sms.keystore` — keystore (`storeFile` is relative to `android/app/`)
+- `android/key.properties`
+- `android/app/key/sms.keystore` (`storeFile` is relative to `android/app/`)
 
 ```bash
 flutter build apk --release
 ```
 
-If `key.properties` is missing, release falls back to the debug signature (local testing only).
+If those files are missing, a local release falls back to the debug signature. A version-tag build does not: it fails unless the APK certificate SHA-256 is `172fa47b456bfc4667320ae6d87b33c8791b8b2ade48b412dbd5005525909ce3`.
+
+Actions secrets `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`, and `KEY_ALIAS`, when all four are set, replace the in-repo key for that job. The certificate check still applies. See [docs/distribution.md](docs/distribution.md).
 
 ## Project structure
 

@@ -58,20 +58,22 @@ flutter build apk --debug
 flutter build apk --release
 ```
 
-需要 Flutter 3.47+（Dart 3.13+），Android minSdk 29。
+需要 Flutter 3.50.1 / Dart 3.14（版本钉在 `.github/flutter-version`），Android minSdk 29。
 
 ## 发布签名
 
-release 使用随仓库分发的签名材料（与 1.x 一致）：
+release 使用仓库里的密钥，证书与 1.9.0 相同（`CN=sms`）：
 
-- `android/key.properties` — 口令与别名
-- `android/app/key/sms.keystore` — 密钥库（`storeFile` 相对 `android/app/`）
+- `android/key.properties`
+- `android/app/key/sms.keystore`（`storeFile` 相对 `android/app/`）
 
 ```bash
 flutter build apk --release
 ```
 
-若缺少 `key.properties`，release 会回退 debug 签名（仅本地自测）。
+缺少这两份文件时，本地 release 才回退 debug 签名。版本标签构建不会：证书 SHA-256 不是 `172fa47b456bfc4667320ae6d87b33c8791b8b2ade48b412dbd5005525909ce3` 就失败。
+
+Actions secrets `KEYSTORE_BASE64`、`STORE_PASSWORD`、`KEY_PASSWORD`、`KEY_ALIAS` 四个都配置时，会覆盖仓库内的钥匙。证书校验仍然执行。详见 [docs/distribution.md](docs/distribution.md)。
 
 ## 项目结构
 

@@ -2,7 +2,7 @@
   <DialogWrapper
     v-model="open"
     :title="$t('nodePortTitle')"
-    box-class="grid! w-full max-w-4xl grid-rows-[auto_minmax(0,max-content)_minmax(12rem,1fr)_auto] max-sm:grid-rows-[auto_minmax(0,max-content)_minmax(16rem,1fr)_auto]"
+    box-class="grid! h-[min(46rem,90dvh)] w-full max-w-4xl grid-rows-[auto_minmax(0,max-content)_minmax(12rem,1fr)_auto] max-md:h-[70dvh] max-sm:grid-rows-[auto_minmax(0,max-content)_minmax(16rem,1fr)_auto]"
     content-class="contents"
   >
     <template #title-right>
@@ -120,7 +120,10 @@
             </div>
           </label>
 
-          <label class="mb-2 ml-auto flex cursor-pointer items-center gap-2">
+          <!-- http 代理只有 TCP,UDP 开关没有意义,隐藏 -->
+          <label
+            v-if="draft.type !== 'http'"
+            class="mb-2 ml-auto flex cursor-pointer items-center gap-2">
             <span class="text-xs">{{ $t('nodePortUdp') }}</span>
             <input
               v-model="draft.udp"
@@ -183,9 +186,11 @@
       </template>
     </div>
 
-    <!-- 左右穿梭 -->
+    <!-- 左右穿梭:关闭总开关时也占着这一行(invisible),弹框高度固定,底栏不会跳到中间 -->
     <div
-      v-if="draft && draft.enabled"
+      v-if="draft"
+      :class="{ invisible: !draft.enabled }"
+      :aria-hidden="!draft.enabled"
       class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_auto_minmax(0,1.2fr)] grid-rows-[minmax(0,1fr)] gap-3 px-3 py-3 max-md:grid-cols-1 max-md:grid-rows-[minmax(0,1fr)_auto_minmax(0,1fr)]"
     >
       <!-- 左:所有订阅节点 -->
@@ -604,12 +609,6 @@ const startPortOk = computed(() => {
   if (!Number.isInteger(v) || v < START_PORT_MIN || v > START_PORT_MAX) return false
   // 起点 + 条目数不能越过 65535
   return v + Math.max(0, rows.value.length - 1) <= MAX_PORT
-})
-
-// 提示里要显示的结束端口:起点 + 条目数 - 1
-const portRangeTo = computed(() => {
-  const v = Number(startPort.value) || DEFAULT_PORT
-  return Math.min(MAX_PORT, v + Math.max(0, rows.value.length - 1))
 })
 
 // 失焦时生效:按新起点重新分配所有条目的端口(顺序不变)

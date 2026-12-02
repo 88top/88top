@@ -308,8 +308,9 @@ func checkDNS(p map[string]any) error {
 	return nil
 }
 
-// checkFakeIPFilter:面板 DNS 页「不进 FakeIP 的域名」(档案 dns.fakeIpFilter = {enabled, entries}),
+// checkFakeIPFilter:面板 DNS 页「不进 FakeIP 的域名」(档案 dns.fakeIpFilter = {enabled, mode, entries}),
 // entries 是文本框按行切开的字符串数组(含注释与空行,原样存)。
+// mode 三选一:blacklist(默认)/ whitelist / rule,见 fakeipfilter.NormalizeMode。
 // 格式、类型白名单、正则可编译、条数与单行上限都在 fakeipfilter.Parse 里;写错就不让保存,并说明是第几行。
 // RULE-SET「是否已注册」取决于本次装配用到的规则集,保存时看不到,留给渲染时的安全网(跳过并警告)。
 func checkFakeIPFilter(dns map[string]any) error {
@@ -324,6 +325,61 @@ func checkFakeIPFilter(dns map[string]any) error {
 	if err := wantBool(f, "enabled", "dns.fakeIpFilter.enabled"); err != nil {
 		return err
 	}
+	// mode:老档案没有这个字段,必须按 rule 解析——那些条目本来就是 rule 写法,
+	// 若按 blacklist 校验会整批报错,升级即损坏数据。面板上新档案的默认值是 blacklist,
+	// 由界面显式写入,不靠这里的缺省。
+	mode := fakeipfilter.ModeRule
+	if raw, has := f["mode"]; has && raw != nil {
+		s, isStr := raw.(string)
+		if !isStr {
+			return fmt.Errorf("dns.fakeIpFilter.mode 必须是字符串")
+		}
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "", fakeipfilter.ModeRule:
+			mode = fakeipfilter.ModeRule
+		case fakeipfilter.ModeBlacklist:
+			mode = fakeipfilter.ModeBlacklist
+		case fakeipfilter.ModeWhitelist:
+			mode = fakeipfilter.ModeWhitelist
+		default:
+			return fmt.Errorf("dns.fakeIpFilter.mode 只能是 blacklist / whitelist / rule,不能是 %q", s)
+		}
+	}
+
+	// 按模式分开校验:每个模式只校验自己那份名单。三种模式的语法互不通用,
+	// 混在一起校验会让另一套语法的行整片报错(用户从黑名单切到规则模式时尤其明显)。
+	// 新结构优先,但**只有里面真的有内容时才走这条路**:
+	// 默认值里就带着一个三格全空的 entriesByMode,若只看键存在,
+	// 老档案的 entries(比如 501 行超限)就会被整个忽略,该报的错不报了。
+	if byMode, ok := f[fakeipfilter.EntriesKey]; ok && byMode != nil {
+		modes, isObj := byMode.(map[string]any)
+		if !isObj {
+			return fmt.Errorf("dns.fakeIpFilter.%s 必须是对象", fakeipfilter.EntriesKey)
+		}
+		if anyNonEmpty(modes) {
+			for m, raw := range modes {
+				name := fakeipfilter.NormalizeMode(m)
+				list, isList := raw.([]any)
+				if !isList {
+					return fmt.Errorf("dns.fakeIpFilter.%s.%s 必须是数组", fakeipfilter.EntriesKey, m)
+				}
+				lines := make([]string, 0, len(list))
+				for idx, it := range list {
+					s, isStr := it.(string)
+					if !isStr {
+						return fmt.Errorf("dns.fakeIpFilter.%s.%s 第 %d 行必须是字符串", fakeipfilter.EntriesKey, m, idx+1)
+					}
+					lines = append(lines, s)
+				}
+				if err := checkFilterLines(name, lines); err != nil {
+					return fmt.Errorf("dns.fakeIpFilter.%s.%s %s", fakeipfilter.EntriesKey, m, err.Error())
+				}
+			}
+			return nil
+		}
+	}
+
+	// 旧档案:只有一份 entries,按档案当前的 mode 校验。
 	list, hasList := f["entries"]
 	if !hasList || list == nil {
 		return nil
@@ -340,7 +396,15 @@ func checkFakeIPFilter(dns map[string]any) error {
 		}
 		lines = append(lines, s)
 	}
-	res := fakeipfilter.Parse(lines)
+	if err := checkFilterLines(mode, lines); err != nil {
+		return fmt.Errorf("dns.fakeIpFilter.entries %s", err.Error())
+	}
+	return nil
+}
+
+// checkFilterLines 解析并汇总某个模式名单的错误,最多列 10 条。
+func checkFilterLines(mode string, lines []string) error {
+	res := fakeipfilter.Parse(mode, lines)
 	if len(res.Errors) == 0 {
 		return nil
 	}
@@ -353,7 +417,7 @@ func checkFakeIPFilter(dns map[string]any) error {
 		}
 		msgs = append(msgs, e.String())
 	}
-	return fmt.Errorf("dns.fakeIpFilter.entries 有错误:\n%s", strings.Join(msgs, "\n"))
+	return fmt.Errorf("有错误:%s", strings.Join(msgs, "; "))
 }
 
 // 域名指定上游的条数上限:与面板一致(单条规则的域名数上限 64 在 checkDomainUpstreamRule 里)。
@@ -715,8 +779,48 @@ func checkNodePorts(p map[string]any) error {
 	if !ok || v == nil {
 		return nil
 	}
-	if _, err := nodeport.Parse(v); err != nil {
+	cfg, err := nodeport.Parse(v)
+	if err != nil {
 		return fmt.Errorf("nodePorts 有错误:%w", err)
 	}
+	// 端口不能和固定端口、共享网络入口撞车:撞了内核会因端口被占用起不来,
+	// 而用户从面板上看不出是哪一个撞了。保存时直接拦住。
+	if msg := cfg.CheckPortsAgainst(nodeport.ReservedPorts(enabledServers(p))); len(msg) > 0 {
+		return fmt.Errorf("nodePorts 端口冲突:%s", strings.Join(msg, ";"))
+	}
 	return nil
+}
+
+// enabledServers 取档案里启用中的共享网络入口(端口占用表要用)。
+func enabledServers(p map[string]any) []map[string]any {
+	list, ok := p["servers"].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, it := range list {
+		m, isObj := it.(map[string]any)
+		if !isObj {
+			continue
+		}
+		if en, has := m["enabled"].(bool); has && !en {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// anyNonEmpty 报告 entriesByMode 里是否有任何一格放了内容。
+// 全空时不走新结构,让老档案的 entries 仍然参与校验。
+func anyNonEmpty(modes map[string]any) bool {
+	for _, raw := range modes {
+		if list, ok := raw.([]any); ok && len(list) > 0 {
+			return true
+		}
+		if list, ok := raw.([]string); ok && len(list) > 0 {
+			return true
+		}
+	}
+	return false
 }

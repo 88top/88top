@@ -340,6 +340,11 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	providers := map[string]Provider{}
 	policy := NewOrdered()
 	var fakeIPFilter []string
+	// 集合模式(blacklist / whitelist)下,内核整张表只能有一份名单:
+	// DNS 重写、本地主机名这些 rule 写法的条目不能混进去(会被当域名,多字段直接报错)。
+	// 所以这两类先单独攒着,最后按模式决定要不要合流。
+	var rewriteFilter []string
+	var localNameFilter []string
 	var rewriteMatches []string
 
 	// DNS 重写:源域名 → 本地 7854
@@ -358,7 +363,7 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 			if strings.HasPrefix(name, ".") {
 				match = `DOMAIN-REGEX,^.+\.` + strings.ReplaceAll(name[1:], ".", `\.`) + "$"
 			}
-			fakeIPFilter = append(fakeIPFilter, match+",real-ip")
+			rewriteFilter = append(rewriteFilter, match+",real-ip")
 			rewriteMatches = append(rewriteMatches, match)
 		}
 	}
@@ -379,7 +384,7 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 			local = "udp://127.0.0.1:53"
 		}
 		policy.Set("rule-set:ob-local-dns", local)
-		fakeIPFilter = append(fakeIPFilter, "RULE-SET,ob-local-dns,real-ip")
+		localNameFilter = append(localNameFilter, "RULE-SET,ob-local-dns,real-ip")
 	}
 
 	// 分流里能落到 DNS 的那几类规则:每条按它的出口分类选上游
@@ -442,20 +447,34 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		return directURLs
 	}
 
-	// FakeIP:同一条规则在 fake-ip-filter 里带 fake-ip / real-ip,决定哪些域名不进假 IP 池
+	// FakeIP:决定哪些域名进假 IP 池
 	var warnings []string
+	filterMode := ""
 	if fakeIP {
-		// 用户的「不进 FakeIP 的域名」:排在 DNS 重写、本地主机名之后,自动条目之前。
-		// 先到先得,所以它压得过下面按分流推出的条目,盖不过前两项。
-		userLines, userWarnings := userFakeIPFilter(dns, in.Kinds, providers)
+		// 用户的「不进 FakeIP 的域名」。三种模式的语义不同,详见 userFakeIPFilter:
+		//   rule                → 用户条目 + 按分流推出的自动条目 + MATCH(先到先得)
+		//   blacklist/whitelist → 只有用户名单,交给内核按集合语义匹配
+		userMode, userLines, userWarnings := userFakeIPFilter(dns, in.Kinds, providers)
+		filterMode = userMode
+		fakeIPFilter = append(fakeIPFilter, rewriteFilter...)
+		fakeIPFilter = append(fakeIPFilter, localNameFilter...)
 		fakeIPFilter = append(fakeIPFilter, userLines...)
 		warnings = append(warnings, userWarnings...)
-		for _, r := range parsed {
-			suffix := "real-ip"
-			if r.class == "proxy" {
-				suffix = "fake-ip"
+		// 只有用户真的选了集合模式才走集合分支;功能没启用(空模式)必须按 rule,
+		// 否则自动条目会被一起跳过,等于把「按分流决定方向」这个能力弄丢。
+		if userMode == "blacklist" || userMode == "whitelist" {
+			// 集合模式:整张表只放用户名单。DNS 重写与本地主机名虽然是 real-ip 语义,
+			// 但它们是 rule 写法(带动作三段式),内核在集合模式里会把整串当域名,不能混进去。
+			fakeIPFilter = append([]string{}, userLines...)
+		} else {
+			filterMode = "rule"
+			for _, r := range parsed {
+				suffix := "real-ip"
+				if r.class == "proxy" {
+					suffix = "fake-ip"
+				}
+				fakeIPFilter = append(fakeIPFilter, r.typ+","+r.value+","+suffix)
 			}
-			fakeIPFilter = append(fakeIPFilter, r.typ+","+r.value+","+suffix)
 		}
 	}
 
@@ -555,12 +574,28 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		}
 	}
 	if fakeIP {
-		tail := "real-ip"
-		if fallback == "proxy" {
-			tail = "fake-ip"
+		// rule 模式要补收尾 MATCH;集合模式(blacklist / whitelist)不收尾,
+		// 未命中时的方向由模式本身决定(blacklist → 发假 IP,whitelist → 拿真 IP)。
+		if filterMode == "rule" {
+			tail := "real-ip"
+			if fallback == "proxy" {
+				tail = "fake-ip"
+			}
+			cfg.Set("fake-ip-filter-mode", "rule")
+			cfg.Set("fake-ip-filter", append(append([]string{}, fakeIPFilter...), "MATCH,"+tail))
+		} else {
+			// 集合模式(blacklist / whitelist):不写 MATCH,也不掺系统自动条目。
+			// 语义与内核一致,两者都是「集合 + 单一方向」,与顺序无关:
+			//   blacklist —— 命中任何一行就返回真实 IP,没命中一律发 fake-ip
+			//   whitelist —— 命中才发 fake-ip,没命中返回真实 IP
+			// 注意这与本模块自己的 rule 模式结果不同:rule 末尾补 MATCH,<tail>,
+			// 按分流自动推出的条目也在里面,所以没命中的域名方向由 tail 决定。
+			// 用户选了集合模式,就是只要这一张名单,不再跟随分流。
+			cfg.Set("fake-ip-filter-mode", filterMode)
+			if len(fakeIPFilter) > 0 {
+				cfg.Set("fake-ip-filter", fakeIPFilter)
+			}
 		}
-		cfg.Set("fake-ip-filter-mode", "rule")
-		cfg.Set("fake-ip-filter", append(append([]string{}, fakeIPFilter...), "MATCH,"+tail))
 	}
 
 	return &DNSBuildResult{Providers: providers, Config: cfg, Warnings: warnings}, nil

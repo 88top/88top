@@ -72,7 +72,7 @@
 | POST | `/api/openbox/activation` | `activate` (api/clientApp.ts) | OpenboxActivation | (code: string, left: string, right: string) |
 | PUT | `/api/openbox/activation` | `updateActivationText` (api/clientApp.ts) | OpenboxActivation | (left: string, right: string) |
 
-实现约定(M5,DESIGN D9):四个方法都回同一份固定状态 `{ activated: true, left: "", right: "", defaults: { left: "Open-Box Latest <后端版本>", right: "sing-box <内核版本>" } }`,不保存任何东西(POST 的激活码随便给、PUT 的文字不存),不会出现「激活码不对」。`defaults.left` 是 main 有意不同的文案(例外 B):概览顶栏不显示上游的市场推广,固定「Open-Box Latest」,构建时注入了发布版本号(等于发布 tag)就带上,本地 `dev` 构建不带;`defaults.right` 是随包内核的版本字符串(魔改 sing-box)。内核版本读不到时右边只显示 `sing-box`。
+实现约定(M5,DESIGN D9):四个方法都回同一份固定状态 `{ activated: true, left: "", right: "", defaults: { left: "Open-Box <本机安装版本>", right: "<当前内核> <版本>" } }`,不保存任何东西(POST 的激活码随便给、PUT 的文字不存),不会出现「激活码不对」。`defaults.left` 是 main 有意不同的文案(例外 B):概览顶栏不显示上游的市场推广,只显示本机安装版本(构建时注入的发布 tag,本地 `dev` 构建只显示 `Open-Box`),不查线上发布。`defaults.right` 跟着 `router-kernel` 里当前选中的内核走:`sing-box <版本>`(如 `sing-box 1.14.4-openbox-66`)或 `mihomo <版本>`(从 `mihomo -v` 第一行取,写法同设置页内核卡片,如 `mihomo 1.19.34-openbox-27`)。内核版本读不到时只显示内核名;内核选择文件无效时右边为空串。面板顶栏右侧实际按 `/api/openbox/kernel/version` 显示(写法同后端设置内核卡片,`helper/kernelVersionText`),只有该接口取不到时才用 `defaults.right`。
 另有 `GET /api/openbox/tutorial-videos`(前端没有调用,DESIGN 第 8 节规定):固定回 `{ "videos": [], "updatedAt": 0, "staleAfterMs": 86400000 }`。
 
 ## `/api/openbox/backup`
@@ -452,6 +452,7 @@
 |---|---|---|---|---|
 | GET | `/api/openbox/rulesets/entries?{x}` | `fetchRulesetEntries` (api/openbox.ts) | OpenboxRulesetEntries | ( tag: string, { q = '', offset = 0, limit = 50 }: { q?: string; offset?: number |
 | GET | `/api/openbox/rulesets/import?{x}` | `importRuleList` (api/openbox.ts) | OpenboxRulesetEntries | (url: string) |
+| GET | `/api/openbox/rulesets/raw?{x}` | `fetchRuleListRaw` (api/openbox.ts) | { url, text } | (url: string) |
 | GET | `/api/openbox/rulesets/preview?{x}` | `fetchRuleListPreview` (api/openbox.ts) | OpenboxRulesetEntries | ( url: string, { q = '', offset = 0, limit = 50 }: { q?: string; offset?: number |
 | POST | `/api/openbox/rulesets/refresh` | `refreshRuleList` (api/openbox.ts) | OpenboxRulesetRefreshResult | (url: string) |
 

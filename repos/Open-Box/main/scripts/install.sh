@@ -1710,6 +1710,28 @@ fi
 
 mkdir -p "$INSTALL_ROOT/data" || die "无法创建 $INSTALL_ROOT/data。"
 
+# 规则库自检:默认分流引用了 geosite-cn / geoip-cn,而发布包默认**不含**规则库
+# (packaging/versions.env 的 INCLUDE_GEODATA=0)。缺了不会让安装失败——后端会用空规则集
+# 占位,内核照样能起来、面板会提示哪些分类不生效——但用户很难自己想到是这里缺东西,
+# 所以装的时候就说清楚:缺哪些、放哪里、然后怎么让它生效。
+if [ -d "$INSTALL_ROOT/geodata" ]; then
+  _ob_geo_missing=""
+  for _ob_tag in geosite-cn geoip-cn; do
+    [ -s "$INSTALL_ROOT/geodata/$_ob_tag.srs" ] || _ob_geo_missing="$_ob_geo_missing $_ob_tag"
+  done
+  if [ -n "$_ob_geo_missing" ]; then
+    warn "规则库里缺这些分类:$_ob_geo_missing"
+    warn "  它们不影响安装与启动:缺失的分类会退化成空规则集(该分类不命中),其余分流照常。"
+    warn "  要用上它们,把对应的 .srs 放进 $INSTALL_ROOT/geodata/,再在面板里重切一次内核:"
+    warn "    geosite-cn.srs  geoip-cn.srs"
+  fi
+  unset _ob_geo_missing _ob_tag
+else
+  warn "没有 $INSTALL_ROOT/geodata 目录(发布包默认不含规则库)。"
+  warn "  安装与启动不受影响,但「国内直连」等依赖 geosite-cn / geoip-cn 的分流不会生效。"
+  warn "  需要时把 geosite-cn.srs / geoip-cn.srs 放进 $INSTALL_ROOT/geodata/,再重切一次内核。"
+fi
+
 # 面板端口落盘:init 脚本启动面板时读它(没有这个文件的老机器继续用 2026)
 mkdir -p "$INSTALL_ROOT/data" || die "无法创建 $INSTALL_ROOT/data。"
 printf '%s\n' "$PANEL_PORT" > "$INSTALL_ROOT/data/panel-port" || die "无法写入面板端口文件。"
@@ -1727,6 +1749,18 @@ else
   cp "$INSTALL_ROOT/openwrt/initd/openbox" /etc/init.d/openbox || die "无法安装 /etc/init.d/openbox。"
   cp "$INSTALL_ROOT/openwrt/initd/openbox-panel" /etc/init.d/openbox-panel || die "无法安装 /etc/init.d/openbox-panel。"
   chmod +x /etc/init.d/openbox /etc/init.d/openbox-panel
+  # 装完自检:这两个脚本是后端查内核状态的依据,缺了面板三项都会显示「—」、启停按钮全灰,
+  # 而用户看不出原因。真正会删它的是卸载脚本(scripts/uninstall.sh 的 rm -f),所以这里
+  # 再确认一次,不在就从包里重铺——装完就保证它在,不把这个坑留给用户。
+  for _svc in openbox openbox-panel; do
+    if [ ! -x "/etc/init.d/$_svc" ]; then
+      warn "/etc/init.d/$_svc 缺失,正在从安装包补回"
+      cp "$INSTALL_ROOT/openwrt/initd/$_svc" "/etc/init.d/$_svc" \
+        && chmod +x "/etc/init.d/$_svc" \
+        || warn "补回 /etc/init.d/$_svc 失败;面板会提示「找不到内核服务脚本」,请重跑本安装脚本"
+    fi
+  done
+  unset _svc
 fi
 
 # 命令行 open-box:SSH 登上路由器后敲 open-box,看面板密码 / 检查升级(忘了密码的人靠它找回)。
