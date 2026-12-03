@@ -12,8 +12,10 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -118,6 +120,11 @@ import (
 )
 
 // version 由编译时 -ldflags "-X main.version=..." 注入。
+// appDeploySvc 是 newApp 装配出来的部署服务,供 `openbox-panel deploy` 子命令使用。
+// 用包级变量而不是改 newApp 的返回值:那条签名已被多处调用,为一个只在
+// CLI 子命令里用一次的句柄去动它,风险大于收益。
+var appDeploySvc *deploystate.Service
+
 var version = "dev"
 
 // builtAt 由编译时 -ldflags "-X main.builtAt=..." 注入(构建时间,给「组件更新」页显示);没注入就是空串。
@@ -136,8 +143,34 @@ func run(args []string) int {
 	if len(args) >= 1 && args[0] == "cleanup" {
 		return runCleanup(args[1:])
 	}
-	if len(args) == 1 && (args[0] == "-version" || args[0] == "--version") {
-		fmt.Println("openbox-backend", version)
+	// serve:与上游面板同一个启动契约(/etc/init.d/openbox-panel 里是 `openbox-panel serve`)。
+	// 上游那份脚本用 PORT / HOST / OPENBOX_ROOT 三个环境变量传参,这里把它们翻成本程序自己的参数,
+	// 这样可以直接用随包来的官方 init 脚本,不必维护第二份。其余情况(无子命令)走原来的参数解析。
+	if len(args) >= 1 && args[0] == "serve" {
+		args = serveArgs(os.Getenv)
+	}
+	// component-update plan:与上游面板同一个契约(scripts/update.sh:2612 用它决定
+	// 跨代升级时 mihomo 组件是沿用本机还是从新包下载)。只读、不联网。
+	if len(args) >= 1 && args[0] == "component-update" {
+		return runComponentUpdate(args[1:])
+	}
+	// deploy:与上游面板同一个契约。两个调用方:
+	//   scripts/update.sh:2899   → `openbox-panel deploy`
+	//   LuCI 页面 / open-box CLI  → `openbox-panel deploy [sing-box|mihomo]`
+	//     (openwrt/bin/open-box 的 run_deploy 会把「内核名」原样带过来,用于切换内核)
+	//
+	// 输出契约(openwrt/bin/open-box 靠 sed 从最后一行抠 JSON 的 message / warning):
+	//   stdout 最后一行必须是一个 JSON 对象,失败时带 message,成功时可带 warning。
+	// 环境变量与 serve 一致(PORT / HOST / OPENBOX_ROOT),处理完就退出,不进服务循环。
+	if len(args) >= 1 && args[0] == "deploy" {
+		return runDeploy(os.Getenv, args[1:])
+	}
+	// version 子命令:与上游面板的命令行契约一致(scripts/install.sh、
+	// scripts/update.sh 的 openbox_panel_smoke 都是 `bin/openbox-panel version`,
+	// 并要求输出以 "openbox-panel " 开头)。改名成 openbox-panel 之后这条
+	// 变成硬要求 —— 以前名字不同,官方脚本找不到文件会直接报错;同名后它会真的执行到这里。
+	if len(args) == 1 && (args[0] == "-version" || args[0] == "--version" || args[0] == "version") {
+		fmt.Println("openbox-panel", version)
 		return 0
 	}
 	cfg, err := system.LoadConfig(args, os.Getenv, os.Stderr)
@@ -250,7 +283,158 @@ func (r dnsReverter) BeforeKernelStop(ctx context.Context) error {
 	return nil
 }
 
-// runCleanup 是 `openbox-backend cleanup` 的实现。成功时往 stdout 打一行结果,失败时原因在 stderr 与日志里。
+// runDeployOnce 执行一次完整部署然后返回:给 `openbox-panel deploy` 用。
+//
+// scripts/update.sh 升级完面板后,若升级前内核在跑,会调一次它,让内核按新版本
+// 重新生成配置并起来(update.sh:2899)。上游面板有这个子命令,main 改名成
+// openbox-panel 之后也必须提供,否则升级内核不会被自动拉起。
+// runDeploy 实现 `openbox-panel deploy [sing-box|mihomo]`。
+//
+// 调用方与输出契约见 run() 里那个分支的注释。要点:
+//   - 给了内核名就先把 <ConfigDir>/router-kernel 写过去,实现「切换内核并部署」;
+//   - stdout 最后一行打印一个 JSON 对象(openwrt/bin/open-box 从里面抠 message / warning);
+//   - 其余日志照旧走 stderr,不污染最后一行。
+func runDeploy(getenv func(string) string, rest []string) int {
+	// 允许内核名在前面(deploy mihomo),其余(理论上不会有)交给参数解析
+	target := ""
+	if len(rest) >= 1 {
+		switch rest[0] {
+		case system.KernelSingBox, system.KernelMihomo:
+			target = rest[0]
+			rest = rest[1:]
+		}
+	}
+	args := append(serveArgs(getenv), rest...)
+	cfg, err := system.LoadConfig(args, getenv, os.Stderr)
+	if err != nil {
+		fmt.Println(deployJSON(false, "参数错误: "+err.Error(), ""))
+		return 2
+	}
+
+	if target != "" {
+		// 与 kernelswitch 一致:内核选择就是 <ConfigDir>/router-kernel 的内容
+		if err := os.MkdirAll(cfg.ConfigDir, 0o755); err != nil {
+			fmt.Println(deployJSON(false, "写不了配置目录: "+err.Error(), ""))
+			return 1
+		}
+		if err := os.WriteFile(cfg.RouterKernelFile(), []byte(target+"\n"), 0o644); err != nil {
+			fmt.Println(deployJSON(false, "写不了内核选择: "+err.Error(), ""))
+			return 1
+		}
+	}
+
+	warn, derr := deployOnce(cfg)
+	if derr != nil {
+		fmt.Println(deployJSON(false, derr.Error(), warn))
+		return 1
+	}
+	fmt.Println(deployJSON(true, "", warn))
+	return 0
+}
+
+// deployJSON 拼出 openwrt/bin/open-box 要抠的那一行。
+// 字段名与 panel/server/cli/deploy.mjs 一致:ok / message / warning。
+func deployJSON(ok bool, message, warning string) string {
+	b, err := json.Marshal(map[string]any{"ok": ok, "message": message, "warning": warning})
+	if err != nil {
+		return `{"ok":false,"message":"序列化结果失败"}`
+	}
+	return string(b)
+}
+
+// deployOnce 装配一次 app 并跑一遍部署,返回 (warning, error)。
+func deployOnce(cfg system.Config) (string, error) {
+	if err := cfg.Paths.Ensure(); err != nil {
+		return "", err
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	// newApp 里会装配 deploySvc 并记到 appDeploySvc
+	if _, _, err := newApp(cfg, log); err != nil {
+		return "", err
+	}
+	if appDeploySvc == nil {
+		return "", errors.New("部署服务没有装配起来(内部错误)")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	res := appDeploySvc.Run(ctx)
+	if !res.OK {
+		msg := res.Message
+		if msg == "" {
+			msg = "没有更多细节"
+		}
+		return "", fmt.Errorf("%s", msg)
+	}
+	// 部署成功但带降级说明(auto_redirect 起不来改纯 tun 之类):原样带给调用方
+	if res.RolledBack {
+		return res.Message, nil
+	}
+	return "", nil
+}
+
+// serveArgs 把上游面板脚本的启动契约翻成本程序的命令行参数。
+//
+// 上游 /etc/init.d/openbox-panel 里是 `procd_set_param command "$PANEL_BIN" serve`,并用环境变量传参:
+//
+//	PORT=2026         面板监听端口
+//	HOST=::           监听地址(:: = 按系统能力自动选 IPv6/IPv4 双栈)
+//	OPENBOX_ROOT     安装根(默认 /opt/open-box,各子目录由它派生)
+//	ZASHBOARD_DB_PATH  上游的库文件,本程序不用(数据在 data/state/*.json),忽略
+//
+// 本程序自己的参数是 -listen / -config-dir / -data-dir …,这里做一次映射,好处是
+// 可以原样使用随包同步来的官方 init 脚本,不用维护第二份、也不会因为两份脚本漂移而出现
+// 「装了服务名却起不来」。显式给了 -xxx 参数时以参数为准(不能被环境变量盖掉)。
+func serveArgs(getenv func(string) string) []string {
+	root := strings.TrimSpace(getenv("OPENBOX_ROOT"))
+	if root == "" {
+		root = "/opt/open-box"
+	}
+	host := strings.TrimSpace(getenv("HOST"))
+	port := strings.TrimSpace(getenv("PORT"))
+	listen := ""
+	switch {
+	case port == "":
+		// 没给端口:交给本程序自己的默认值(OPENBOX_LISTEN 或 0.0.0.0:2026)
+	case strings.Contains(port, ":"):
+		// PORT 本身就是完整地址(如 0.0.0.0:2026),原样用
+		listen = port
+	case strings.HasPrefix(host, "["):
+		// 已经是方括号包起来的 IPv6 字面量,如 [::1]
+		listen = host + ":" + port
+	default:
+		h := host
+		switch h {
+		case "::", "[::]", "*":
+			// 上游用 :: 表示「双栈」。本程序里空 host(即 ":port")会让 Go 同时听 v4 与 v6,
+			// 而写成 "[::]:port" 在部分环境下只开 v6。用空 host 更接近上游意图。
+			h = ""
+		case "0.0.0.0":
+			h = "0.0.0.0"
+		}
+		listen = h + ":" + port
+	}
+	out := []string{}
+	if listen != "" {
+		out = append(out, "-listen", listen)
+	}
+	// 用 path.Join 而不是 filepath.Join:root 是目标机上的 Unix 绝对路径(/opt/open-box),
+	// filepath.Join 在 Windows 上会拼成 \opt\open-box\etc,交叉编译时把错误路径写进服务配置。
+	out = append(out,
+		"-config-dir", path.Join(root, "etc"),
+		"-data-dir", path.Join(root, "data"),
+		"-web-dir", path.Join(root, "panel", "dist"),
+		"-geo-dir", path.Join(root, "geodata"),
+		"-sing-box", path.Join(root, "bin", "sing-box"),
+		"-mihomo", path.Join(root, "bin", "mihomo"),
+		"-core", path.Join(root, "bin", "openbox-core"),
+		"-core-service", system.DefaultCoreService,
+		"-panel-service", system.DefaultPanelService,
+		"-install-root", root,
+	)
+	return out
+}
+
+// runCleanup 是 `openbox-panel cleanup` 的实现。成功时往 stdout 打一行结果,失败时原因在 stderr 与日志里。
 func runCleanup(args []string) int {
 	cfg, err := system.LoadConfig(args, os.Getenv, os.Stderr)
 	if err != nil {
@@ -260,12 +444,20 @@ func runCleanup(args []string) int {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	initKind := system.DetectInitHere()
 	svcCtl := &system.Services{Kind: initKind, Run: system.ExecRunner, ProcUptime: system.ReadProcUptime}
+	// 接管与虚拟终端的记账现在在库里:cleanup 要读它才知道上次改过什么
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "打开数据目录失败:", err)
+		return 1
+	}
+	defer st.Close()
 	takeover := &system.DNSTakeover{
-		StateFile: filepath.Join(cfg.StateDir(), "dns-takeover.json"),
+		StateFile: "dns-takeover",
+		Store:     st,
 		Services:  svcCtl,
 		QueryLog:  cfg.DNSQueryLog,
 	}
-	vterm := &system.VTermNet{Run: system.ExecRunner, StateFile: filepath.Join(cfg.StateDir(), "terminal-net.json")}
+	vterm := &system.VTermNet{Run: system.ExecRunner, StateFile: "terminal-net", Store: st}
 
 	res, err := (&cleanup.Service{
 		Services:    svcCtl,
@@ -284,12 +476,51 @@ func runCleanup(args []string) int {
 	return 0
 }
 
+// deployHolder 让「服务接口的启动/重启走部署」这件事能跨过声明顺序:
+// serviceapi 在 deploySvc 之前就注册了(它还要用 dnsSync 等更早的东西),这里先用占位,
+// 等 deploySvc 建好后再 Set 进去。未 Set 时 Run 返回一个明确的错误,不会静默退回旧行为。
+type deployHolder struct {
+	mu sync.Mutex
+	s  interface {
+		Run(context.Context) singbox.DeployResult
+	}
+}
+
+func (h *deployHolder) Set(s interface {
+	Run(context.Context) singbox.DeployResult
+}) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.s = s
+}
+
+func (h *deployHolder) Run(ctx context.Context) singbox.DeployResult {
+	h.mu.Lock()
+	s := h.s
+	h.mu.Unlock()
+	if s == nil {
+		return singbox.DeployResult{Stage: singbox.StageError, BadTags: []string{},
+			Message: "部署服务还没就绪(内部初始化未完成),这次没有改动内核"}
+	}
+	return s.Run(ctx)
+}
+
 // newApp 组装存储、各接口分组和中间件。返回的 background 在进程启动后调用(传入随退出信号结束的 ctx),
 // 启动后台任务(每日流量的采样、启动时清 DNS 接管的遗留)并返回等它们收尾的函数。
 func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx context.Context) (wait func()), error) {
-	st, err := store.Open(cfg.StateDir())
+	// 库放在 data/(openbox.sqlite),与上游同一位置:官方面板把这台机器的订阅、
+	// 节点、档案都存在这里,main 从 data/state/*.json 读不到它们(真机:面板一片空白)。
+	st, err := store.Open(cfg.DataDir)
 	if err != nil {
 		return nil, nil, err
+	}
+	// 老版本把业务数据放在 data/state/*.json。现在全走这个库,启动时把还能读的
+	// 老文件搬进去并删掉,免得「改了没生效」或备份时出现两份真相。
+	// 库里已有对应的 key(官方版写过的)一律不覆盖。
+	if res, err := st.MigrateLegacyState(); err != nil {
+		log.Warn("清理旧版 state/*.json 时有问题", "adopted", res.Adopted, "removed", res.Removed, "err", err)
+	} else if res.Removed > 0 {
+		log.Info("旧版 state/*.json 已收尾", "adopted", res.Adopted, "removed", res.Removed)
 	}
 	authMgr, err := auth.NewManager(st)
 	if err != nil {
@@ -345,10 +576,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 免得一启动就报一堆「有改动要重启内核」(真机现象见 pending.go 的 AdoptBaseline 注释)。
 	// 按当前内核选已部署的配置文件;读不到就不猜,保持原行为。
 	go func() {
-		file := filepath.Join(cfg.ConfigDir, "config.json")
-		if k, err := system.ReadRouterKernel(cfg.RouterKernelFile()); err == nil && k == system.KernelMihomo {
-			file = filepath.Join(cfg.ConfigDir, "mihomo.yaml")
-		}
+		file := cfg.KernelConfigFile()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if adopted, err := applied.AdoptBaseline(ctx, file); err != nil {
@@ -372,17 +600,20 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 状态文件放在状态目录;dnsmasq 的配置目录只从它自己的主配置里读,读不到就不动(见 system/dnstakeover.go)
 	// 接管时顺带让 dnsmasq 把查询日志写进 cfg.DNSQueryLog(默认在内存盘;-dns-query-log off 不写),DNS 过滤页的「查询记录」读它;
 	// 用户自己已经设了日志去向、或加了日志 dnsmasq 起不来时不加(见 system/dnstakeover.go),原因由 dns-filter 状态的 queryLog 告诉前端
-	takeover := &system.DNSTakeover{StateFile: filepath.Join(cfg.StateDir(), "dns-takeover.json"), Services: svcCtl, QueryLog: cfg.DNSQueryLog}
+	takeover := &system.DNSTakeover{StateFile: "dns-takeover", Store: st, Services: svcCtl, QueryLog: cfg.DNSQueryLog}
 	dnsSync := &dnssync.Coordinator{
 		Taker: takeover,
 		Mode:  dnssync.ModeFromProfile(profileSvc.Get),
 		Log:   log,
 	}
+	// 启动 / 重启要走真正的部署(生成配置并应用),deploySvc 在下面才建好,先用 holder 占位
+	coreDeploy := &deployHolder{}
 	serviceapi.Register(srv.Mux(), serviceapi.Deps{
 		Services:    svcCtl,
 		Conflicts:   conflictDetector,
 		Pending:     applied,
 		DNS:         dnsSync,
+		Deploy:      coreDeploy,
 		Kind:        initKind,
 		CoreService: cfg.CoreService, PanelName: cfg.PanelService, SingBox: cfg.SingBox,
 		Mihomo: cfg.Mihomo, KernelFile: cfg.RouterKernelFile(),
@@ -420,10 +651,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		if err != nil {
 			return nil, err
 		}
-		file := filepath.Join(cfg.ConfigDir, "config.json")
-		if k == system.KernelMihomo {
-			file = cfg.MihomoConfigFile()
-		}
+		file := cfg.KernelConfigFile()
 		b, err := os.ReadFile(file)
 		if err != nil {
 			return nil, err
@@ -897,6 +1125,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	// 每次部署(面板的「部署」按钮、DNS 过滤的应用)都经这里记下最近一次的结果,GET /deploy/state 读它
 	deploySvc := &deploystate.Service{Store: st, Deploy: kernelDeployer.Deploy}
+	appDeploySvc = deploySvc
+	// 服务接口的「启动 / 重启」也走这条路:界面承诺「按当前设置重新生成配置」,这里兑现它
+	if coreDeploy != nil {
+		coreDeploy.Set(deploySvc)
+	}
 	deployapi.Register(srv.Mux(), deployapi.Deps{Service: deploySvc})
 	filterFiles := singbox.FilterFiles{SingBox: cfg.SingBox}
 	filterSvc := &dnsfilter.Service{
@@ -968,7 +1201,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 邻居表也给 route-test 用:请求带 sourceIp 时按那台终端的 MAC 判断 source_mac_address
 	neighbors := sysres.Neighbors("/proc", system.ExecRunner)
 	// 虚拟终端的实例(sysres 要按它的 MAC 把测试用的假终端排掉,terminal-test 也用它)
-	vterm := &system.VTermNet{Run: system.ExecRunner, StateFile: filepath.Join(cfg.StateDir(), "terminal-net.json")}
+	vterm := &system.VTermNet{Run: system.ExecRunner, StateFile: "terminal-net", Store: st}
 
 	sysresapi.Register(srv.Mux(), sysresapi.Deps{Service: &sysres.Service{
 		Sources: func(ctx context.Context) ([]string, error) {
@@ -1181,7 +1414,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		},
 	}})
 
-	// 每日流量:后台每 10 秒读一次内核的连接快照(/connections),按天、按小时、按终端 / 节点 / 访问目标记进数据目录下的 traffic/;
+	// 每日流量:后台每 10 秒读一次内核的连接快照(/connections),按天、按小时、按终端 / 节点 / 访问目标
+	// 记进 data/openbox.sqlite 的 traffic_daily(官方同一张表,两边互相能读);
 	// 这里只读。终端名取 DHCP 租约;保留月数取档案的 traffic.keepMonths
 	var background func(ctx context.Context) func()
 	// 自动升级调度(档案里的 profile.updates.openbox):每分钟看一眼,到点才动手。
@@ -1204,16 +1438,18 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	var trafficSource trafficapi.Source
 	var trafficStore *traffic.Store // 恢复出厂设置要清它;创建失败时为空
-	if ts, err := traffic.Open(filepath.Join(cfg.DataDir, "traffic"), nil); err != nil {
-		log.Warn("创建流量统计目录失败,每日流量不可用", "error", err)
+	// 流量统计落在 data/openbox.sqlite 的 traffic_daily(官方同一张表)
+	if ts, err := traffic.Open(cfg.DataDir, nil); err != nil {
+		log.Warn("流量统计不可用", "error", err)
 	} else {
 		trafficSource, trafficStore = ts, ts
-		configFile := filepath.Join(cfg.ConfigDir, "config.json")
+		// 按当前内核取配置文件:设备跑 mihomo 时没有 config.json,写死会让这里每天报一次
+		// 「每日流量采样失败」(读不到文件)。内核可以随时切换,所以每次采样都重新取一遍。
 		lastErr := ""
 		collector := &traffic.Collector{
 			Store: ts,
 			Source: func(ctx context.Context) (singbox.KernelSnapshot, error) {
-				snap, err := singbox.KernelConnections(ctx, configFile)
+				snap, err := singbox.KernelConnections(ctx, cfg.KernelConfigFile())
 				if err == nil {
 					lastErr = ""
 				}

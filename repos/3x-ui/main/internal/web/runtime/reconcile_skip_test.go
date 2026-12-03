@@ -17,6 +17,11 @@ import (
 func TestReconcileInbound_SkipsUnchanged(t *testing.T) {
 	var pushes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/panel/api/inbounds/add" {
+			pushes.Add(1)
+			_, _ = w.Write([]byte(`{"success":true,"obj":{"id":7,"tag":"in-1"}}`))
+			return
+		}
 		if r.Method == http.MethodPost && (strings.Contains(r.URL.Path, "/panel/api/inbounds/update/") ||
 			strings.Contains(r.URL.Path, "/panel/api/inbounds/add")) {
 			pushes.Add(1)
@@ -81,7 +86,7 @@ func TestDeleteClientInvalidatesOnlyInboundsStampedWithThatClient(t *testing.T) 
 			unaffected := &model.Inbound{Tag: "in-2", Protocol: model.VLESS, Settings: `{"clients":[{"email":"keep@example.test"}]}`}
 			r.AdoptInboundAlias(affected, RemoteInboundOption{Tag: "adopted-1", Id: 1})
 			r.AdoptInboundAlias(unaffected, RemoteInboundOption{Tag: "adopted-2", Id: 2})
-			if err := r.DeleteClient(t.Context(), "delete@example.test"); (err != nil) != response.failed {
+			if _, err := r.DeleteClient(t.Context(), "delete@example.test"); (err != nil) != response.failed {
 				t.Fatalf("unexpected delete result: %v", err)
 			}
 			if pushed, err := r.ReconcileInbound(t.Context(), unaffected, true); err != nil || pushed {
@@ -109,6 +114,9 @@ func newCountingNodeServer(t *testing.T, clientsResp string) (*httptest.Server, 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/panel/api/inbounds/catalog":
+			_, _ = w.Write([]byte(`{"success":true,"obj":[]}`))
+			return
 		case strings.Contains(r.URL.Path, "/panel/api/inbounds/add"):
 			counts.adds.Add(1)
 		case strings.Contains(r.URL.Path, "/panel/api/inbounds/update/"):
@@ -126,19 +134,19 @@ func newCountingNodeServer(t *testing.T, clientsResp string) (*httptest.Server, 
 
 func perClientMutationCases(client model.Client) []struct {
 	name string
-	run  func(*Remote, *model.Inbound) error
+	run  func(*Remote, *model.Inbound) (ClientApplyResult, error)
 } {
 	return []struct {
 		name string
-		run  func(*Remote, *model.Inbound) error
+		run  func(*Remote, *model.Inbound) (ClientApplyResult, error)
 	}{
-		{"add", func(r *Remote, ib *model.Inbound) error {
+		{"add", func(r *Remote, ib *model.Inbound) (ClientApplyResult, error) {
 			return r.AddClient(context.Background(), ib, client)
 		}},
-		{"delete", func(r *Remote, ib *model.Inbound) error {
+		{"delete", func(r *Remote, ib *model.Inbound) (ClientApplyResult, error) {
 			return r.DeleteUser(context.Background(), ib, client.Email)
 		}},
-		{"update", func(r *Remote, ib *model.Inbound) error {
+		{"update", func(r *Remote, ib *model.Inbound) (ClientApplyResult, error) {
 			return r.UpdateUser(context.Background(), ib, client.Email, client)
 		}},
 	}
@@ -159,8 +167,8 @@ func TestPerClientMutationsAloneDoNotSeedReconcileFingerprint(t *testing.T) {
 			ib := &model.Inbound{Tag: "in-" + tt.name, Protocol: model.VLESS, Port: 443, Settings: `{"clients":[{"id":"11111111-1111-1111-1111-111111111111","email":"a@x","subId":"s","enable":true}]}`}
 			r.cacheSet(ib.Tag, 7)
 
-			if err := tt.run(r, ib); err != nil {
-				t.Fatalf("%s client mutation: %v", tt.name, err)
+			if result, err := tt.run(r, ib); err != nil || result.DownstreamPending {
+				t.Fatalf("%s client mutation: result=%+v err=%v, want legacy ack with no pending flag", tt.name, result, err)
 			}
 			if got := counts.clientMutations.Load(); got != 1 {
 				t.Fatalf("%s client mutation requests=%d, want 1", tt.name, got)
@@ -201,7 +209,7 @@ func TestAdvancePushedInboundEnablesReconcileSkip(t *testing.T) {
 			r.cacheSet(ib.Tag, 7)
 			r.recordPushedInbound(prevIb)
 
-			if err := tt.run(r, ib); err != nil {
+			if _, err := tt.run(r, ib); err != nil {
 				t.Fatalf("%s client mutation: %v", tt.name, err)
 			}
 			r.AdvancePushedInbound(prevIb, ib)
@@ -229,7 +237,7 @@ func TestAdvancePushedInboundRequiresMatchingPreviousFingerprint(t *testing.T) {
 	r.cacheSet(ib.Tag, 7)
 	r.recordPushedInbound(staleIb)
 
-	if err := r.UpdateUser(context.Background(), ib, "a@x", model.Client{Email: "a@x"}); err != nil {
+	if _, err := r.UpdateUser(context.Background(), ib, "a@x", model.Client{Email: "a@x"}); err != nil {
 		t.Fatalf("client mutation: %v", err)
 	}
 	r.AdvancePushedInbound(prevIb, ib)
@@ -256,7 +264,7 @@ func TestAdoptedSerializationChainKeepsReconcileSkip(t *testing.T) {
 
 	r.recordPushedInbound(pushForm)
 	r.RecordAdoptedInbound(adoptedForm)
-	if err := r.UpdateUser(context.Background(), edited, "a@x", model.Client{Email: "a@x"}); err != nil {
+	if _, err := r.UpdateUser(context.Background(), edited, "a@x", model.Client{Email: "a@x"}); err != nil {
 		t.Fatalf("client mutation: %v", err)
 	}
 	r.AdvancePushedInbound(adoptedForm, edited)
@@ -275,7 +283,7 @@ func TestDeleteUserNotFoundHandling(t *testing.T) {
 		ib := &model.Inbound{Tag: "in-delete-missing", Protocol: model.VLESS, Port: 443, Settings: `{"clients":[]}`}
 		r.cacheSet(ib.Tag, 7)
 
-		if err := r.DeleteUser(context.Background(), ib, "missing@x"); err != nil {
+		if _, err := r.DeleteUser(context.Background(), ib, "missing@x"); err != nil {
 			t.Fatalf("DeleteUser missing client: %v", err)
 		}
 		if pushed, err := r.ReconcileInbound(context.Background(), ib, true); err != nil || !pushed {
@@ -300,7 +308,7 @@ func TestDeleteUserNotFoundHandling(t *testing.T) {
 		ib := &model.Inbound{Tag: "in-delete-404", Protocol: model.VLESS, Port: 443, Settings: `{"clients":[]}`}
 		r.cacheSet(ib.Tag, 7)
 
-		err := r.DeleteUser(context.Background(), ib, "missing@x")
+		_, err := r.DeleteUser(context.Background(), ib, "missing@x")
 		if err == nil || !strings.Contains(err.Error(), "HTTP 404") {
 			t.Fatalf("DeleteUser against old node = %v, want HTTP 404 error", err)
 		}

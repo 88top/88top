@@ -3,17 +3,20 @@ name: Release (backend)
 # 自研后端的发布工作流(M6 第六节)。
 #
 # 上游自 v0.1.463 起闭源,只有编译后的 panel/dist。本仓库不再重新封装上游产物,而是自己构建:
-#   1. prepare  从 backend/packaging/versions.env 取上游号,拼出版本号 v0.1.<上游号>-main.<run_number>,
-#               并确认这个 tag 还没被用过(发布不可覆盖,重复跑请用 --version 指定新号)。
+#   1. prepare  版本号与官方错开:官方 v0.1.x,自研 v1.1.x,首个版本 v1.1.501,
+#               之后按远端已有的 v1.1.<N> 自动 +1。同时确认这个 tag 还没被用过
+#               (发布不可覆盖,重复跑请用 version 输入指定新号)。
 #   2. panel    在 panel/ 里 pnpm install --frozen-lockfile + pnpm build,产出 panel/dist(与架构无关,只做一次)。
 #   3. package  按 amd64 / arm64 各跑一次 backend/packaging/build-package.sh:
 #               后端、openbox-core、sing-box(补丁源码自己编)、Mihomo(同上)、panel/dist、
 #               同步来的 openwrt / debian、后端服务脚本 -> manifest.json + tar.gz + SHA256SUMS。
-#   4. release  把两个架构的包、合并后的 SHA256SUMS、install.sh / uninstall.sh 附到**草稿**发布上。
-#               草稿对 update 的 check 不可见,所以没手动点发布前用户不会被推送升级。
+#   4. release  把两个架构的包、合并后的 SHA256SUMS、install.sh / uninstall.sh 附到发布上。
+#               默认**直接发布**(draft=false),这样 update 的 check 立刻能看到新版本;
+#               想先自己确认再点发布,就在 Run workflow 时把 draft 勾上。
 #
-# 规则库(M6 第十二节第 4 条):versions.env 里 INCLUDE_GEODATA=0,所以默认不随包。维护者核过许可后
-# 把 INCLUDE_GEODATA 改成 1,并在这里给 build-package.sh 加 --geodata <目录>(要先有摆规则库的步骤)。
+# 规则库:versions.env 里 INCLUDE_GEODATA=1,随包带上。构建时用 --geodata-build
+# 让 build-package.sh 调 build-geodata.sh:下载规则库源码(按 sha256 校验)、
+# 解压,再用刚编好的 sing-box 把 GEODATA_SERIES 里的分类 rule-set compile 成 .srs 放进包。
 #
 # 可选的仓库变量(Settings → Secrets and variables → Actions → Variables):
 #   OPENBOX_UPDATE_MIRROR  只写进 release notes 的镜像前缀示例,构建不用
@@ -22,12 +25,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号(留空 = v0.1.<versions.env 里的上游号>-main.<本次 run number>)'
+        description: '版本号(留空 = v1.1.<上一个版本号 +1>,首个版本是 v1.1.501)'
         required: false
       draft:
-        description: '建草稿发布(推荐;确认无误后在 GitHub 页面手动点发布)'
+        description: '建草稿发布(直接发就用默认的 false;想先自己确认再点发布就勾上)'
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -54,7 +57,18 @@ jobs:
           . backend/packaging/versions.env
           version='${{ inputs.version }}'
           if [ -z "$version" ]; then
-            version="v0.1.${OPENBOX_UPSTREAM}-main.${{ github.run_number }}"
+            # 版本号与官方错开:官方是 v0.1.x,自研从 v1.1.501 起(编号接着官方的 500 往后排),
+            # 免得两个 tag 长得像,更新检查时也分得清是哪一个。
+            # 自动递增:查远端已有的 v1.1.<N> 取最大号 +1。用 ls-remote 而不是本地 tag,
+            # 因为 checkout 默认浅克隆、不带 tag。
+            latest=$(git ls-remote --tags origin 'refs/tags/v1.1.*' 2>/dev/null \
+              | sed -n 's#.*refs/tags/v1\.1\.\([0-9][0-9]*\)\(\^{}\)\{0,1\}$#\1#p' \
+              | sort -n | tail -n 1)
+            if [ -n "$latest" ]; then
+              version="v1.1.$((latest + 1))"
+            else
+              version="v1.1.501"
+            fi
           fi
           case "$version" in
             v[0-9]*) ;;
@@ -65,7 +79,7 @@ jobs:
             echo "tag $version 已经存在。重跑请用 Run workflow 的 version 输入指定一个新号。" >&2
             exit 1
           fi
-          echo "版本号:$version(上游 v0.1.$OPENBOX_UPSTREAM)"
+          echo "版本号:$version(上游对齐 v0.1.$OPENBOX_UPSTREAM)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "upstream=$OPENBOX_UPSTREAM" >> "$GITHUB_OUTPUT"
 
@@ -123,11 +137,14 @@ jobs:
 
       # 内核要现编:两个都是打过 open-box 补丁的源码(地址与 sha256 钉在 versions.env),
       # 不能用 SagerNet / MetaCubeX 的官方二进制(见 docs/M6.md 第六节 c)。
+      # --geodata-build:下载规则库源码(校验 sha256)并用刚编好的 sing-box 编成 .srs 随包。
+      # versions.env 的 INCLUDE_GEODATA=1 时,这一步缺了会在 build-package.sh 里直接失败。
       - name: Build package
         run: |
           set -eu
           sh backend/packaging/build-package.sh '${{ matrix.arch }}' pkg \
-            --version '${{ needs.prepare.outputs.version }}'
+            --version '${{ needs.prepare.outputs.version }}' \
+            --geodata-build
 
       - name: Show what got built
         run: |
@@ -140,21 +157,37 @@ jobs:
           # 面板三个状态全「—」)。所以逐个校验,缺了在打包阶段就失败。
           # 新增随包文件时,只要 install.sh 会用到,就往这张表里加一行。
           tar -tzf pkg/*.tar.gz > /tmp/files.txt
-          for f in bin/openbox-backend bin/openbox-core bin/sing-box bin/mihomo \
-                   bin/openbox-backend-run panel/dist/index.html manifest.json \
-                   service/openwrt/openbox-backend service/systemd/openbox-backend.service \
+          # 包结构是扁平的(顶层直接是 bin/ panel/ …,与官方发布包一致);
+          # 老版本曾整包套一层 openbox-<版本>-linux-<架构>/,这里两种都认。
+          has_file() {
+            grep -qxF "$1" /tmp/files.txt && return 0
+            grep -qxF "openbox-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}/$1" /tmp/files.txt
+          }
+          for f in bin/openbox-panel bin/openbox-core bin/sing-box bin/mihomo \
+                   panel/dist/index.html manifest.json meta.json uninstall.sh \
                    openwrt/initd/openbox openwrt/initd/openbox-panel \
                    openwrt/bin/open-box \
                    openwrt/luci/root/usr/share/luci/menu.d/luci-app-openbox.json \
                    openwrt/luci/root/usr/share/rpcd/acl.d/luci-app-openbox.json \
                    debian/systemd/openbox.service debian/systemd/openbox-panel.service \
-                   debian/bin/openbox-ctl debian/bin/openbox-panel-ctl; do
-            grep -qx "openbox-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}/$f" /tmp/files.txt \
-              || { echo "包里缺 $f" >&2; exit 1; }
+                   debian/bin/openbox-ctl debian/bin/openbox-panel-ctl \
+                   debian/bin/openbox-panel-run; do
+            has_file "$f" || { echo "包里缺 $f" >&2; exit 1; }
           done
           # LuCI 视图文件按目录拷,文件名会变(status.js → main.js),所以只校验目录下至少有一个 .js
-          grep -q 'openwrt/luci/htdocs/luci-static/resources/view/openbox/.*\.js$' /tmp/files.txt \
+          grep -qE '(^|/)openwrt/luci/htdocs/luci-static/resources/view/openbox/.*\.js$' /tmp/files.txt \
             || { echo "包里缺 LuCI 视图文件(openwrt/luci/.../view/openbox/*.js)" >&2; exit 1; }
+          # 规则库:INCLUDE_GEODATA=1 时,GEODATA_SERIES 里每个分类都必须真的在包里。
+          # 这条以前没有,所以「开关说带了、其实没带」一直没被发现,装机后 geodata/ 空的。
+          # shellcheck source=/dev/null
+          . backend/packaging/versions.env
+          if [ "$INCLUDE_GEODATA" = 1 ]; then
+            for tag in $GEODATA_SERIES; do
+              has_file "geodata/$tag.srs" \
+                || { echo "包里缺规则库 geodata/$tag.srs(INCLUDE_GEODATA=1)" >&2; exit 1; }
+            done
+            echo "规则库已随包:$GEODATA_SERIES"
+          fi
           echo "文件数:$(wc -l < /tmp/files.txt)"
 
       - uses: actions/upload-artifact@v4
@@ -167,7 +200,9 @@ jobs:
           retention-days: 7
 
   release:
-    name: Draft release
+    # 这个名字原来叫 "Draft release",但实际是不是草稿由 draft 输入决定(默认 false)。
+    # 名字会显示在运行图上,容易让人以为「没勾 draft 还是发了草稿」。
+    name: Publish release
     needs: [prepare, package]
     runs-on: ubuntu-latest
     permissions:
@@ -195,13 +230,21 @@ jobs:
           test "$(wc -l < SHA256SUMS)" -eq 2
           sha256sum -c SHA256SUMS
 
-      - name: Add install / uninstall scripts
+      - name: Add install / uninstall / update scripts
         run: |
           set -eu
-          # 路由器上装包用的脚本就在仓库里,原样附上,并给各自的 sha256 便于用户先核对再执行
-          for s in install uninstall; do
-            test -s "backend/packaging/$s.sh"
-            cp "backend/packaging/$s.sh" "$s.sh"
+          # 路由器上装包用的脚本就在仓库里,原样附上,并给各自的 sha256 便于用户先核对再执行。
+          #
+          # update.sh 是必须的:LuCI 的「检查更新」和 open-box check 用
+          #   <release>/update.sh.sha256 是否存在
+          # 来判断这个 release 是不是「给路由器用的完整包」(见 openwrt/bin/open-box
+          # 的 _ob_router_release_ok)。缺了它,检查更新永远查不到新版本 —— 表现就是
+          # 「检查更新」按钮一直没反应 / 一直说已是最新。
+          cp "backend/packaging/install.sh" install.sh
+          cp "backend/packaging/uninstall.sh" uninstall.sh
+          cp "scripts/update.sh" update.sh
+          for s in install uninstall update; do
+            test -s "$s.sh"
             sha256sum "$s.sh" > "$s.sh.sha256"
           done
           ls -l ./*.tar.gz ./*.sh ./*.sha256 SHA256SUMS
@@ -215,7 +258,20 @@ jobs:
           # manifest.json 的字段见 backend/internal/release/manifest.go:
           # 组件都在 components 下(只有 backend / core / singbox / panel / geodata),files 是数组。
           # 没有 mihomo 组件,所以 Mihomo 版本从 versions.env 取(与打进去的是同一个值)。
-          fields=$(tar -xzOf "openbox-${version}-linux-amd64.tar.gz" "openbox-${version}-linux-amd64/manifest.json" | python3 -c '
+          #
+          # 包里是扁平结构(manifest.json 在根),但历史上也曾整包套一层
+          # openbox-<版本>-linux-<架构>/ —— 两种都试,免得又因为结构变化挂在这里。
+          #
+          # 注意不能写 `tar -tzf ... | grep -qxF ...`:grep 命中后立刻退出,tar 还在写,
+          # 会吃 SIGPIPE,管道退出码变成 141(被当成"没找到"),于是错误地去取旧路径然后失败。
+          # 先把清单落到文件,再查文件。
+          tar -tzf "openbox-${version}-linux-amd64.tar.gz" > /tmp/mf_list.txt
+          if grep -qxF "manifest.json" /tmp/mf_list.txt; then
+            _mf_path="manifest.json"
+          else
+            _mf_path="openbox-${version}-linux-amd64/manifest.json"
+          fi
+          fields=$(tar -xzOf "openbox-${version}-linux-amd64.tar.gz" "$_mf_path" | python3 -c '
           import json, sys
           m = json.load(sys.stdin)
           c = m.get("components", {})
@@ -247,9 +303,9 @@ jobs:
             echo "- sing-box:\`${singbox:-未标注}\`(补丁源码 \`${SINGBOX_SOURCE_ASSET}\` 自己编)"
             echo "- Mihomo:\`${MIHOMO_BUILD_VERSION}\`(补丁源码 \`${MIHOMO_SOURCE_ASSET}\` 自己编)"
             if [ -n "$geo" ]; then
-              echo "- 规则库:\`${geo}\`${geodate:+(数据日期 ${geodate})}"
+              echo "- 规则库:\`${geo}\`${geodate:+(数据日期 ${geodate})}——含 ${GEODATA_SERIES} 已编译进包的 \`.srs\`,装机即生效"
             else
-              echo "- 规则库:本包**未包含**(来源与许可待核对,见 docs/M6.md 第十二节第 4 条);装好后在面板里按需下载"
+              echo "- 规则库:本包**未包含**;默认分流里的 geosite-cn / geoip-cn 会退化成空规则集,相关分流不生效。需要时把 .srs 放进 \`/opt/open-box/geodata/\` 再重切内核。"
             fi
             echo "- 包内文件数:\`${count}\`"
             echo ""
@@ -274,7 +330,7 @@ jobs:
             echo "sh uninstall.sh"
             echo '```'
             echo ""
-            echo "安装布局在 \`/opt/open-box\`;后端服务名 \`openbox-backend\`,内核服务名 \`openbox\`。"
+            echo "安装布局在 \`/opt/open-box\`;面板服务名 \`openbox-panel\`,内核服务名 \`openbox\`。"
           } > release-notes.md
           cat release-notes.md
 

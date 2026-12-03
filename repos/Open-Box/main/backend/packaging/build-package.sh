@@ -2,11 +2,15 @@
 # 摆好一个架构的安装目录并打成发布包(M6 第三节 / 第六节 e)。
 #
 # 用法: sh backend/packaging/build-package.sh <amd64|arm64> <outdir> [选项]
-#   --version <版本号>    发布版本号,默认 v0.1.<上游号>-main.local(正式发布必须显式给)
+#   --version <版本号>    发布版本号,默认 v1.1.0-local(正式发布由工作流显式给,形如 v1.1.501)
 #   --panel-dist <目录>   面板构建产物,默认 <仓库>/panel/dist(要事先 pnpm build)
-#   --geodata <目录>      随包规则库(里面是 <分类名>.srs);不给就不随包
+#   --geodata <目录>      随包规则库(里面是 <分类名>.srs);给了就用它,不再自己编
+#   --geodata-build       自动下载规则库源码并编译成 .srs 再随包(INCLUDE_GEODATA=1 时用这个)
 #   --skip-kernels        不编内核(本地冒烟用:包里没有 bin/sing-box / bin/mihomo)
 #   --keep-staging        保留暂存目录,便于检查摆得对不对
+#
+# 规则库:versions.env 的 INCLUDE_GEODATA=1 时,既没编也没传会直接失败——以前是静默跳过,
+# 于是「开关打开了包还是不带规则库」(真机踩过:装完 geodata/ 空的,国内直连等分流不生效)。
 #
 # 产出:<outdir>/openbox-<版本>-linux-<架构>.tar.gz 与 SHA256SUMS。
 #
@@ -31,6 +35,7 @@ shift 2
 VERSION=""
 PANEL_DIST=""
 GEODATA_DIR=""
+GEODATA_BUILD=0
 SKIP_KERNELS=0
 KEEP_STAGING=0
 while [ "$#" -gt 0 ]; do
@@ -38,6 +43,7 @@ while [ "$#" -gt 0 ]; do
     --version) [ "$#" -ge 2 ] || die "--version 后面要跟版本号"; VERSION=$2; shift 2 ;;
     --panel-dist) [ "$#" -ge 2 ] || die "--panel-dist 后面要跟目录"; PANEL_DIST=$2; shift 2 ;;
     --geodata) [ "$#" -ge 2 ] || die "--geodata 后面要跟目录"; GEODATA_DIR=$2; shift 2 ;;
+    --geodata-build) GEODATA_BUILD=1; shift ;;
     --skip-kernels) SKIP_KERNELS=1; shift ;;
     --keep-staging) KEEP_STAGING=1; shift ;;
     *) die "不认识的参数:$1" ;;
@@ -49,7 +55,7 @@ REPO=$(CDPATH= cd -- "$HERE/../.." && pwd)
 # shellcheck source=/dev/null
 . "$HERE/versions.env"
 
-VERSION="${VERSION:-v0.1.$OPENBOX_UPSTREAM-main.local}"
+VERSION="${VERSION:-v1.1.0-local}"
 PANEL_DIST="${PANEL_DIST:-$REPO/panel/dist}"
 
 command -v go >/dev/null 2>&1 || die "找不到 go"
@@ -69,7 +75,7 @@ BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 info "编后端($ARCH,$VERSION)"
 ( cd "$REPO/backend" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
     go build -trimpath -ldflags "-s -w -X main.version=$VERSION -X main.builtAt=$BUILT_AT" \
-      -o "$STAGE/bin/openbox-backend" ./cmd/openbox-backend ) || die "后端编译失败"
+      -o "$STAGE/bin/openbox-panel" ./cmd/openbox-backend ) || die "后端编译失败"
 
 info "编 openbox-core"
 sh "$HERE/build-core.sh" "$ARCH" "$STAGE/bin" >&2 || die "openbox-core 编译失败"
@@ -91,19 +97,57 @@ for d in openwrt debian; do
   cp -R "$REPO/$d" "$STAGE/$d" || die "复制 $d 失败"
 done
 
-info "放后端服务脚本"
-mkdir -p "$STAGE/service/openwrt" "$STAGE/service/systemd"
-cp "$HERE/service/openbox-backend-run" "$STAGE/bin/openbox-backend-run" || die "复制启动脚本失败"
-cp "$HERE/service/openwrt/openbox-backend" "$STAGE/service/openwrt/openbox-backend" || die "复制 procd 脚本失败"
-cp "$HERE/service/systemd/openbox-backend.service" "$STAGE/service/systemd/openbox-backend.service" || die "复制 systemd 单元失败"
+# 卸载与在线更新脚本:LuCI 兜底页的「卸载」按钮调 /opt/open-box/uninstall.sh,
+# 更新走 /opt/open-box/update.sh —— 两个都得随包铺下去,否则装完这两个入口都是死的。
+for f in uninstall.sh update.sh; do
+  [ -f "$REPO/scripts/$f" ] || die "仓库里没有 scripts/$f"
+  cp "$REPO/scripts/$f" "$STAGE/$f" || die "复制 $f 失败"
+done
+
+# meta.json:LuCI 页面按它显示版本号,安装脚本也读它。官方的包里有这个文件,
+# 字段照官方写(arch 用官方的 x64 / arm64 口径,不是 amd64)。
+# 之前漏了这一步,包能造出来但 CI 的「包内必备文件」校验会拦下;真装上则是
+# LuCI 显示「未安装」、卸载入口找不到脚本。
+ARCH_META="$ARCH"
+[ "$ARCH" = "amd64" ] && ARCH_META="x64"
+cat > "$STAGE/meta.json" <<METAEOF
+{
+  "version": "$VERSION",
+  "singboxVersion": "${SINGBOX_BUILD_VERSION:-}",
+  "mihomoVersion": "${MIHOMO_BUILD_VERSION:-}",
+  "panelRuntime": "go-static",
+  "arch": "$ARCH_META",
+  "builtAt": "$BUILT_AT",
+  "geoVersion": "${GEODATA_REF:-}"
+}
+METAEOF
+
+# 面板的服务脚本不再单独放:直接用随包同步来的上游原件
+# (openwrt/initd/openbox-panel、debian/systemd/openbox-panel.service、debian/bin/openbox-panel-run)。
+# 前提是二进制叫 bin/openbox-panel(与上游同名),后端的 serve 子命令认上游那套环境变量。
+
+# 规则库:INCLUDE_GEODATA=1 时必须真的带上,不能再「没给就静默跳过」。
+# 这里以前是 if/else,不传 --geodata 就只打一行 info 继续打包——于是 INCLUDE_GEODATA
+# 改成 1 也照样发出不含规则库的包,装机后 geodata/ 是空的(真机踩过)。
+if [ "$GEODATA_BUILD" = 1 ] && [ -z "$GEODATA_DIR" ]; then
+  [ "$SKIP_KERNELS" = 1 ] && die "--geodata-build 需要 sing-box 来编译规则集,不能与 --skip-kernels 同用"
+  # 编到暂存目录外面:不参与 manifest 的文件清单,只作为 --geodata 的输入
+  GEODATA_DIR="$OUT/.staging-$ARCH/geodata-srs"
+  info "编随包规则库($GEODATA_SERIES)"
+  sh "$HERE/build-geodata.sh" "$ARCH" "$GEODATA_DIR" "$STAGE/bin" >&2 || die "编规则库失败"
+fi
 
 if [ -n "$GEODATA_DIR" ]; then
   [ -d "$GEODATA_DIR" ] || die "找不到规则库目录 $GEODATA_DIR"
   info "放规则库"
   mkdir -p "$STAGE/geodata"
   cp "$GEODATA_DIR"/*.srs "$STAGE/geodata/" 2>/dev/null || die "规则库目录里没有 .srs"
+elif [ "$INCLUDE_GEODATA" = 1 ]; then
+  # 版本表说要带,构建又没给:这是配置错误,发出去就是「装完缺功能」,当场停下
+  die "versions.env 里 INCLUDE_GEODATA=1,但这次打包没编也没传规则库。
+     加 --geodata-build(推荐,自动下载并编译),或用 --geodata <目录> 指定已编好的 .srs 目录。"
 else
-  info "不随包规则库(M6 第十二节第 4 条:来源与许可待维护者核对)"
+  info "不随包规则库(INCLUDE_GEODATA=0)"
 fi
 
 # 清掉 macOS 的垃圾文件:同步来的目录里偶尔带 .DS_Store,不能进包。
@@ -127,8 +171,6 @@ MODES="$OUT/.staging-$ARCH/modes.txt"
       *) echo "0755 $f" ;;
     esac
   done
-  echo "0755 service/openwrt/openbox-backend"
-  echo "0644 service/systemd/openbox-backend.service"
 } > "$MODES"
 
 info "写清单并打包"

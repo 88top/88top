@@ -4,10 +4,12 @@ import (
 	"container/list"
 	"context"
 	"sync"
+	"time"
 
 	"gorm.io/gorm"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
+	"github.com/mhsanaei/3x-ui/v3/internal/logger"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/runtime"
 )
 
@@ -19,6 +21,8 @@ var (
 type nodeConfigQueue struct {
 	groups     list.List
 	reconciles int
+	live       int
+	changed    chan struct{}
 }
 
 // Inbounds in the same group can push concurrently. A node-wide operation
@@ -106,6 +110,10 @@ func (t *nodeConfigTurn) release() {
 		return
 	}
 	q, group := t.queue, t.group
+	if q.changed != nil {
+		close(q.changed)
+		q.changed = nil
+	}
 	lane := group.inbounds[t.inboundID]
 	wasReady := q.groups.Front() == group.position && lane.Front() == t.position
 	lane.Remove(t.position)
@@ -133,6 +141,31 @@ func (t *nodeConfigTurn) release() {
 	}
 }
 
+func (q *nodeConfigQueue) changes() <-chan struct{} {
+	nodeConfigDispatchMu.Lock()
+	defer nodeConfigDispatchMu.Unlock()
+	if q.changed == nil {
+		q.changed = make(chan struct{})
+	}
+	return q.changed
+}
+
+func (q *nodeConfigQueue) acquireLive() bool {
+	nodeConfigDispatchMu.Lock()
+	defer nodeConfigDispatchMu.Unlock()
+	if q.live >= inboundFanoutConcurrency {
+		return false
+	}
+	q.live++
+	return true
+}
+
+func (q *nodeConfigQueue) releaseLive() {
+	nodeConfigDispatchMu.Lock()
+	defer nodeConfigDispatchMu.Unlock()
+	q.live--
+}
+
 type inboundClientMutation struct {
 	lock *inboundMutationLock
 	turn *nodeConfigTurn
@@ -157,31 +190,69 @@ func (m *inboundClientMutation) close() {
 }
 
 func (m *inboundClientMutation) commit(inbound *model.Inbound, work nodeConfigWork, write func(*gorm.DB) error) error {
+	return m.commitThen(inbound, work, write, nil)
+}
+
+func (m *inboundClientMutation) commitThen(inbound *model.Inbound, work nodeConfigWork, write func(*gorm.DB) error, afterCommit func()) error {
 	if inbound.NodeID == nil {
-		return runSerializedTx(write)
+		return runSerializedTxThen(write, afterCommit)
 	}
 	nodeID := *inbound.NodeID
-	return runSerializedTxThen(func(tx *gorm.DB) error {
+	queuedAt := time.Now()
+	var startedAt time.Time
+	err := runSerializedTxThen(func(tx *gorm.DB) error {
+		startedAt = time.Now()
 		if err := write(tx); err != nil {
 			return err
 		}
 		return (&NodeService{}).MarkNodeDirtyTx(tx, nodeID)
 	}, func() {
 		m.turn = reserveNodeConfigTurn(nodeID, inbound.Id, work)
+		if afterCommit != nil {
+			afterCommit()
+		}
 	})
+	if !startedAt.IsZero() {
+		logger.Debugf("client node save: node_id=%d writer_wait_ms=%d tx_ms=%d success=%t", nodeID,
+			startedAt.Sub(queuedAt).Milliseconds(), time.Since(startedAt).Milliseconds(), err == nil)
+	}
+	return err
 }
 
-func (m *inboundClientMutation) push(rt runtime.Runtime, inbound *model.Inbound, apply func(context.Context) bool) {
+type nodeClientBatch struct {
+	result runtime.ClientApplyResult
+	err    error
+}
+
+func (b *nodeClientBatch) acknowledge(result runtime.ClientApplyResult, err error) bool {
+	b.result.DownstreamPending = b.result.DownstreamPending || result.DownstreamPending
+	b.err = err
+	return err == nil
+}
+
+func (m *inboundClientMutation) push(s *ClientService, rt runtime.Runtime, inbound *model.Inbound, apply func(context.Context, *nodeClientBatch) bool) {
 	m.unlock()
 	if m.turn == nil {
+		s.recordClientNodeDeferred(inbound.NodeID)
 		return
 	}
+	nodeID := m.turn.nodeID
+	queued := time.Now()
 	waitCtx, stopWaiting := nodePushContext()
 	ready := m.turn.wait(waitCtx)
+	waitErr := waitCtx.Err()
 	stopWaiting()
 	if !ready {
+		s.recordClientNodePush(nodeID, true, runtime.ClientApplyResult{}, waitErr)
+		logger.Debugf("client node apply: node_id=%d queue_wait_ms=%d deferred=timeout", nodeID, time.Since(queued).Milliseconds())
 		return
 	}
+	// Conflicting turns wait without consuming a live slot.
+	if !m.turn.queue.acquireLive() {
+		s.recordClientNodePush(nodeID, true, runtime.ClientApplyResult{}, errClientNodePushBusy)
+		return
+	}
+	defer m.turn.queue.releaseLive()
 	ctx, cancel := nodePushContext()
 	defer cancel()
 	complete := false
@@ -190,5 +261,13 @@ func (m *inboundClientMutation) push(rt runtime.Runtime, inbound *model.Inbound,
 			remote.ForgetPushedInbound(inbound.Tag)
 		}
 	}()
-	complete = apply(ctx)
+	started := time.Now()
+	var batch nodeClientBatch
+	complete = apply(ctx, &batch)
+	s.recordClientNodePush(nodeID, complete || batch.err != nil || batch.result.DownstreamPending, batch.result, batch.err)
+	if batch.err != nil {
+		logger.Warning("Error applying clients on", rt.Name(), ":", batch.err)
+	}
+	logger.Debugf("client node apply: node_id=%d queue_wait_ms=%d rpc_ms=%d complete=%t downstream_pending=%t",
+		nodeID, started.Sub(queued).Milliseconds(), time.Since(started).Milliseconds(), complete, batch.result.DownstreamPending)
 }

@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "2e0c751a807b2b1446513845e3219d76eb53ad44"
+      "remote_sha": "5be8ab84968fa89cc4d6447750550b7aaa0d39b5"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -140,7 +140,7 @@
       "remote_sha": "d93bffbbb5f0ec96ccf884a10cff4bf665492013"
     },
     "master": {
-      "remote_sha": "164bd255c0715d50f665155ba1e0ed9dd381e9cf"
+      "remote_sha": "2d461dc4cf6ef1458e810484a3dbceb06752f643"
     }
   },
   "timeflysoon/Nrfr": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "8135497b4bc5750e3d0868e1c8aa1498c6e8359e"
+      "remote_sha": "b41ed89eaca5864c7596a1c83d468658e703f6de"
     }
   },
   "timeflysoon/dae": {
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "0350a9c03d87380d2adcb612f11ac6e76da1c296"
+      "remote_sha": "44dae3ade3e15ab117cad23f5cf4cb0c47ac75dc"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -304,13 +304,13 @@
       "remote_sha": "4178770badecb1b349fbcd62c737e0d7a2079729"
     },
     "meta": {
-      "remote_sha": "d937cf3145c4e086d941df59fe718ae4b583e2a8"
+      "remote_sha": "5cd0bff8713cd111d97cda586078da09d150924f"
     },
     "release": {
-      "remote_sha": "fb46f648a41f9e06c7b565a178607f53af6153b6"
+      "remote_sha": "b1c616a56980f95ff38f7a87f632a20e2811c1ca"
     },
     "sing": {
-      "remote_sha": "8c776d93e79d53537d5a31b5fd075b580657bf21"
+      "remote_sha": "d37014342223f40c896edf6e3ed68604925fa16d"
     }
   },
   "timeflysoon/quickstart": {
@@ -376,10 +376,10 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "d937cf3145c4e086d941df59fe718ae4b583e2a8"
+      "remote_sha": "5cd0bff8713cd111d97cda586078da09d150924f"
     },
     "release": {
-      "remote_sha": "fb46f648a41f9e06c7b565a178607f53af6153b6"
+      "remote_sha": "b1c616a56980f95ff38f7a87f632a20e2811c1ca"
     }
   },
   "timeflysoon/turboacc": {
@@ -400,7 +400,7 @@
   },
   "timeflysoon/v2rayNG": {
     "master": {
-      "remote_sha": "723b6c6ad7ece30dd0f40a5d616ee49a9e8be6de"
+      "remote_sha": "6814bc128d476721e14c8a260fddf5741ea8d5b8"
     },
     "v1_10_32": {
       "remote_sha": "bd6b67cbfc71caa7ed94d2c64e8ac7756af61276"
@@ -408,7 +408,7 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "ba35e289188c258926f51052ba6904d361e85604"
+      "remote_sha": "ac2c63ca545f475d73cc9f866b971dcff26c6f2d"
     }
   },
   "timeflysoon/weasel": {
@@ -467,7 +467,7 @@
       "remote_sha": "1e8ac29f40f302bb209e37c009a213844717b7d4"
     },
     "main": {
-      "remote_sha": "49cb7b18189fdf7890e48c2ad74581554b5909fc"
+      "remote_sha": "e1268f17bd7376631f4fa3d77c56ea71280dd447"
     },
     "backup": {
       "remote_sha": "83156abbbd46f6572d1a93d7798341993d576c9c"

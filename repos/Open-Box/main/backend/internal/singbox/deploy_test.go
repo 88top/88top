@@ -61,7 +61,10 @@ func (f *fakeSvc) Do(ctx context.Context, name, action string) (system.ActionRes
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.running = action != "stop"
+	// enable / disable 只登记开机自启,不改变运行状态(真机上也不会拉起或停掉进程)
+	if action != "enable" && action != "disable" {
+		f.running = action != "stop"
+	}
 	return system.ActionResult{OK: true}, nil
 }
 
@@ -187,7 +190,7 @@ func TestDeployProceedsWhenKernelIsSingBox(t *testing.T) {
 	writeCfg(t, d, "old")
 
 	res := d.Deploy(context.Background())
-	if !res.OK || svc.callList() != "restart" || marker(readCfg(t, d)) != "new" {
+	if !res.OK || svc.callList() != "restart,enable" || marker(readCfg(t, d)) != "new" {
 		t.Fatalf("%+v %s", res, svc.callList())
 	}
 }
@@ -201,7 +204,7 @@ func TestDeployFirstTime(t *testing.T) {
 	if !res.OK || res.Stage != StageRunning || res.BadTags == nil {
 		t.Fatalf("%+v", res)
 	}
-	if marker(readCfg(t, d)) != "new" || svc.callList() != "start" {
+	if marker(readCfg(t, d)) != "new" || svc.callList() != "start,enable" {
 		t.Fatalf("配置 / 调用不对: %s %s", readCfg(t, d), svc.callList())
 	}
 	if fi, _ := os.Stat(d.configPath()); fi.Mode().Perm() != 0o600 {
@@ -217,7 +220,7 @@ func TestDeployReplacesAndKeepsBackup(t *testing.T) {
 	d := newDP(t, map[string]any{"marker": "new"}, svc)
 	old := writeCfg(t, d, "old")
 	res := d.Deploy(context.Background())
-	if !res.OK || svc.callList() != "restart" || marker(readCfg(t, d)) != "new" {
+	if !res.OK || svc.callList() != "restart,enable" || marker(readCfg(t, d)) != "new" {
 		t.Fatalf("%+v %s", res, svc.callList())
 	}
 	prev, err := os.ReadFile(d.PrevPath())
@@ -548,6 +551,12 @@ func (p *procSvc) Status(ctx context.Context, name string) (system.ServiceInfo, 
 func (p *procSvc) Do(ctx context.Context, name, action string) (system.ActionResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// enable / disable 只动开机自启登记,不碰进程。真机上 /etc/init.d/<name> enable
+	// 也只建/删 rc.d 链接;这里若也走下面的重启分支,部署成功后的 enable 会把
+	// 刚起来的内核杀掉再拉一次,配合健康检查就会误判。
+	if action == "enable" || action == "disable" {
+		return system.ActionResult{OK: true}, nil
+	}
 	p.kill()
 	if action == "stop" {
 		return system.ActionResult{OK: true}, nil
@@ -661,7 +670,7 @@ func TestDeployConflictDoesNotBlockRestartOfRunning(t *testing.T) {
 	d := newDP(t, map[string]any{"marker": "new"}, svc)
 	called := false
 	d.Conflicts = func(context.Context) ([]string, error) { called = true; return []string{"OpenClash"}, nil }
-	if res := d.Deploy(context.Background()); !res.OK || svc.callList() != "restart" {
+	if res := d.Deploy(context.Background()); !res.OK || svc.callList() != "restart,enable" {
 		t.Fatalf("内核已在运行时不拦: %+v %s", res, svc.callList())
 	}
 	if called {
@@ -677,7 +686,7 @@ func TestDeployConflictCheckFailureOrNoneDoesNotBlock(t *testing.T) {
 		svc := &fakeSvc{}
 		d := newDP(t, map[string]any{"marker": "new"}, svc)
 		d.Conflicts = fn
-		if res := d.Deploy(context.Background()); !res.OK || svc.callList() != "start" {
+		if res := d.Deploy(context.Background()); !res.OK || svc.callList() != "start,enable" {
 			t.Errorf("%s 不该拦: %+v %s", name, res, svc.callList())
 		}
 	}
