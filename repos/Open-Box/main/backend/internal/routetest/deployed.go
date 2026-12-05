@@ -1,9 +1,12 @@
 package routetest
 
 import (
+	"context"
 	"errors"
+	"os"
 	"path/filepath"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/mihomo"
 	"github.com/timeflysoon/Open-Box/backend/internal/system"
 )
 
@@ -40,4 +43,66 @@ func currentKernel(configDir string, kernel func() (string, error)) (string, err
 		return kernel()
 	}
 	return system.ReadRouterKernel(filepath.Join(configDir, "router-kernel"))
+}
+
+// ErrKernelDNSUnsupported 表示当前内核的 DNS 段还没被推算层支持(mihomo)。规则路由不受影响。
+var ErrKernelDNSUnsupported = errors.New("当前内核是 mihomo,DNS 解析这一步的推算还没做(规则路由不受影响)")
+
+// ReadDeployedConfigFor 与 ReadDeployedConfig 一样按当前内核取配置;区别是 mihomo 下不再拒绝,
+// 而是读 <configDir>/mihomo.yaml,翻译成推算用的形状(见 mihomo.RouteShape):outbounds、route.rules、
+// route.rule_set(provider 的载荷读成 inline 规则集)、route.final。mihomoHome 是 mihomo 的 -d 目录。
+// 只有路由这一层;没有 dns 段(DNS 推算见 ErrKernelDNSUnsupported)。
+func ReadDeployedConfigFor(configDir, mihomoHome string, kernel func() (string, error)) (map[string]any, error) {
+	return ReadDeployedConfigForWithDecoder(context.Background(), configDir, mihomoHome, kernel, nil)
+}
+
+// ReadDeployedConfigForWithDecoder 同 ReadDeployedConfigFor,mrs 规则集用 decode 解码。
+func ReadDeployedConfigForWithDecoder(ctx context.Context, configDir, mihomoHome string, kernel func() (string, error), decode mihomo.RulesetDecoder) (map[string]any, error) {
+	cfg, err := readDeployedMihomo(ctx, configDir, mihomoHome, kernel)
+	if cfg == nil && err == nil {
+		return ReadConfig(filepath.Join(configDir, "config.json"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return mihomo.RouteShapeWithDecoder(ctx, cfg, mihomoHome, decode)
+}
+
+// ReadDeployedConfigForWithGeo 在 WithDecoder 的基础上接规则库:mihomo 的 GEOIP / GEOSITE 规则
+// 引用的 geoip-* / geosite-* 从随包规则库补登记,推算才能给出命中结论(见 mihomo.RouteShapeWithSets)。
+func ReadDeployedConfigForWithGeo(ctx context.Context, configDir, mihomoHome string, kernel func() (string, error), decode mihomo.RulesetDecoder, geo mihomo.GeoSetResolver) (map[string]any, error) {
+	cfg, err := readDeployedMihomo(ctx, configDir, mihomoHome, kernel)
+	if cfg == nil && err == nil {
+		return ReadConfig(filepath.Join(configDir, "config.json"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return mihomo.RouteShapeWithSets(ctx, cfg, mihomoHome, decode, geo)
+}
+
+// ReadDNSConfigFor 按当前内核取推算 DNS 用的配置。sing-box 直接读 config.json;mihomo 读
+// mihomo.yaml 的 DNS 段翻成 sing-box 形状(含 rule_set 登记),DNS 判定不再因为内核不同而未知。
+func ReadDNSConfigFor(ctx context.Context, configDir, mihomoHome string, kernel func() (string, error), decode mihomo.RulesetDecoder) (map[string]any, error) {
+	cfg, err := readDeployedMihomo(ctx, configDir, mihomoHome, kernel)
+	if cfg == nil && err == nil {
+		return ReadConfig(filepath.Join(configDir, "config.json"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return mihomo.DNSShape(ctx, cfg, mihomoHome, decode)
+}
+
+// readDeployedMihomo 当前内核是 mihomo 时返回解析后的配置;其它内核返回 (nil, nil),让调用方读 config.json。
+func readDeployedMihomo(_ context.Context, configDir, mihomoHome string, kernel func() (string, error)) (map[string]any, error) {
+	k, err := currentKernel(configDir, kernel)
+	if err != nil || k != system.KernelMihomo {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(configDir, "mihomo.yaml"))
+	if err != nil {
+		return nil, errors.New("读不到 mihomo 配置(还没有部署过?)")
+	}
+	return mihomo.ParseYAML(raw)
 }

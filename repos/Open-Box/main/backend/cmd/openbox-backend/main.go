@@ -14,6 +14,8 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -83,6 +85,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/factoryreset"
 	"github.com/timeflysoon/Open-Box/backend/internal/failover"
 	"github.com/timeflysoon/Open-Box/backend/internal/geodata"
+	"github.com/timeflysoon/Open-Box/backend/internal/kernelctl"
 	"github.com/timeflysoon/Open-Box/backend/internal/kerneldns"
 	"github.com/timeflysoon/Open-Box/backend/internal/kernelgen"
 	"github.com/timeflysoon/Open-Box/backend/internal/kernelswitch"
@@ -173,6 +176,22 @@ func run(args []string) int {
 		fmt.Println("openbox-panel", version)
 		return 0
 	}
+	// password 子命令:与上游面板同一个契约。两个调用方:
+	//   openwrt/bin/open-box 的 read_password → `bin/openbox-panel password <db>`
+	//   LuCI 页面「查看密码」→ fs.exec 调上面的命令行
+	// 退出码也是契约的一部分:0 = stdout 就是密码原文;3 = 还没设置过;其它 = 读不了。
+	// 上游那套是 Node 的 access-password-cli.mjs,自研版没有 Node,必须自己实现,
+	// 否则 LuCI 永远显示「读不到密码(面板数据库不在,或 Node 运行时不可用)」。
+	if len(args) >= 1 && args[0] == "password" {
+		return runPassword(args[1:])
+	}
+	// sweep-iprules:清掉上一次内核被强杀时留下的悬空策略路由(`fwmark … goto 9010 [unresolved]`)。
+	// 调用方是 openwrt/initd/openbox 的 start_service / stop_service:核心用 procd 管,后端进程
+	// 不参与内核的启停,所以清理点放在脚本里,两边各扫一次。逻辑在 Go 里(有测试),脚本只管调用。
+	// 退出码:0 = 扫过了(删没删都算);其它 = 连规则表都读不到。脚本不看退出码,最多记一条日志。
+	if len(args) >= 1 && args[0] == "sweep-iprules" {
+		return runSweepIPRules()
+	}
 	cfg, err := system.LoadConfig(args, os.Getenv, os.Stderr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "参数错误:", err)
@@ -208,6 +227,13 @@ func run(args []string) int {
 	}
 	// 上次升级留下的日志:提交中崩溃就回滚,刚被重启就自检(M6 第七节)
 	go recoverUpdate(ctx, cfg, ln, log)
+	// procd 里可能还留着以前调试 / 隔离验证注册的旧服务(init 脚本删了,procd 还按旧参数无限 respawn):
+	// 面板每次启动顺手注销一次,免得日志被刷满、白烧 CPU。只动 procd 注册,不删任何文件,见 internal/system/procd.go。
+	go reapProcdLeftovers(ctx, cfg, log)
+	// 内核被强杀时可能留下悬空的策略路由(goto 的目标优先级已经不存在)。OpenWrt 的 init 脚本在
+	// 启动前 / 停止后各清一次;systemd、容器这些没有那段脚本的部署靠这里补上。内核正在用的规则不会被
+	// 认成悬空,所以内核在跑也安全。失败只记一条日志,不影响服务启动。
+	go sweepStaleIPRules(ctx, log)
 	if err := srv.Serve(ctx, ln); err != nil {
 		log.Error("服务异常退出", "err", err)
 		stop()
@@ -217,6 +243,55 @@ func run(args []string) int {
 	waitBackground() // ctx 已结束:等后台任务写完盘再退出
 	log.Info("已退出")
 	return 0
+}
+
+// reapProcdLeftovers 注销 procd 里「跑着 <安装根>/bin 下的程序、服务名却不是我们的」残留服务。
+//
+// 真机 2026-12-04:做隔离验证时留过一个 obxkd,配置目录删了它还在 procd 里 respawn,sing-box 起来秒退,
+// 每 5 秒一行 FATAL 刷日志。正式安装不会产生这种东西(init 脚本先检查配置在不在,没配置不注册实例;
+// respawn 也有 120 秒 5 次的熔断),所以只在真发现残留时才动,而且:
+//   - 只注销 procd 里的注册,不删文件、不碰进程(procd 会自己收掉实例);
+//   - init 脚本还在的服务一律不碰(用户可能有意再挂一个实例),只记一条日志。
+func reapProcdLeftovers(ctx context.Context, cfg system.Config, log *slog.Logger) {
+	if cfg.InstallRoot == "" || system.DetectInitHere() != system.InitOpenWrt || os.Geteuid() != 0 {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	hasScript := func(name string) bool {
+		_, err := os.Stat(filepath.Join("/etc/init.d", name))
+		return err == nil
+	}
+	deleted, kept, err := system.ReapProcdLeftovers(rctx, system.ExecRunnerCap(1<<20), hasScript,
+		path.Join(cfg.InstallRoot, "bin"), cfg.CoreService, cfg.PanelService)
+	if err != nil {
+		log.Warn("清理 procd 残留服务失败", "err", err)
+		return
+	}
+	if len(deleted) > 0 {
+		log.Info("已注销 procd 里跑着我们程序、服务名却不是我们的残留服务", "services", deleted)
+	}
+	if len(kept) > 0 {
+		log.Warn("procd 里还有跑着我们程序的其他服务(init 脚本还在,没有动)", "services", kept)
+	}
+}
+
+// sweepStaleIPRules 启动时清一次悬空的策略路由(内核被强杀留下的 `goto N [unresolved]`)。
+// 只在 Linux 上跑;读不到规则表(没有 ip 命令、权限不够)只记一条 debug 级日志 —— 这不是启动的前提。
+func sweepStaleIPRules(ctx context.Context, log *slog.Logger) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	defer cancel()
+	deleted, err := system.SweepStaleIPRules(sctx, system.ExecRunnerCap(64<<10))
+	if err != nil {
+		log.Debug("清理悬空策略路由失败", "err", err)
+		return
+	}
+	if len(deleted) > 0 {
+		log.Info("已删除悬空的策略路由规则(上次内核被强杀留下的)", "pref", deleted)
+	}
 }
 
 // restartCommand 是写进看门狗脚本的重启命令:看门狗回滚后用它把旧版本拉起来。
@@ -288,6 +363,69 @@ func (r dnsReverter) BeforeKernelStop(ctx context.Context) error {
 // scripts/update.sh 升级完面板后,若升级前内核在跑,会调一次它,让内核按新版本
 // 重新生成配置并起来(update.sh:2899)。上游面板有这个子命令,main 改名成
 // openbox-panel 之后也必须提供,否则升级内核不会被自动拉起。
+// runPassword 实现 `openbox-panel password <db>`,给 LuCI 的「查看密码」用。
+//
+// 与上游 access-password-cli.mjs 同一个契约:
+//   - 退出码 0:stdout 是密码原文(一行)
+//   - 退出码 3:还没设置过密码(LuCI 提示「首次打开面板时设置」)
+//   - 其它:读不了(库不在、权限不对、表不存在等),stderr 给一句原因
+//
+// 参数允许是库文件本身,也允许是数据目录(会拼上 openbox.sqlite);没给就看
+// ZASHBOARD_DB_PATH(init 脚本给面板设的就是它)。
+func runPassword(args []string) int {
+	db := ""
+	if len(args) > 0 {
+		db = args[0]
+	}
+	if db == "" {
+		db = os.Getenv("ZASHBOARD_DB_PATH")
+	}
+	if db == "" {
+		fmt.Fprintln(os.Stderr, "用法: openbox-panel password <openbox.sqlite>")
+		return 1
+	}
+	if st, err := os.Stat(db); err == nil && st.IsDir() {
+		db = filepath.Join(db, store.DBFileName)
+	}
+	if _, err := os.Stat(db); err != nil {
+		// 库还没建:没设置过,而不是「读不了」
+		if os.IsNotExist(err) {
+			return 3
+		}
+		fmt.Fprintln(os.Stderr, "读取面板密码失败:", err)
+		return 1
+	}
+	pw, ok, err := auth.PasswordFromDB(db)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取面板密码失败:", err)
+		return 1
+	}
+	if !ok {
+		return 3
+	}
+	fmt.Println(pw)
+	return 0
+}
+
+// runSweepIPRules 实现 `openbox-panel sweep-iprules`。
+func runSweepIPRules() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	deleted, err := system.SweepStaleIPRules(ctx, system.ExecRunnerCap(64<<10))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "清理悬空策略路由失败:", err)
+		return 1
+	}
+	if len(deleted) > 0 {
+		parts := make([]string, 0, len(deleted))
+		for _, p := range deleted {
+			parts = append(parts, strconv.Itoa(p))
+		}
+		fmt.Fprintln(os.Stderr, "已删除悬空的策略路由规则,优先级:", strings.Join(parts, ","))
+	}
+	return 0
+}
+
 // runDeploy 实现 `openbox-panel deploy [sing-box|mihomo]`。
 //
 // 调用方与输出契约见 run() 里那个分支的注释。要点:
@@ -508,6 +646,10 @@ func (h *deployHolder) Run(ctx context.Context) singbox.DeployResult {
 // newApp 组装存储、各接口分组和中间件。返回的 background 在进程启动后调用(传入随退出信号结束的 ctx),
 // 启动后台任务(每日流量的采样、启动时清 DNS 接管的遗留)并返回等它们收尾的函数。
 func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx context.Context) (wait func()), error) {
+	// 当前内核与按内核选控制接口的读取器:连接快照 / 代理列表 / 清 DNS 缓存 / 内核日志都经它,
+	// 不再写死读 sing-box 的 config.json(mihomo 下那份是过期的)
+	kernelOf := func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) }
+	kctl := kernelctl.Ctl{ConfigDir: cfg.ConfigDir, Kernel: kernelOf}
 	// 库放在 data/(openbox.sqlite),与上游同一位置:官方面板把这台机器的订阅、
 	// 节点、档案都存在这里,main 从 data/state/*.json 读不到它们(真机:面板一片空白)。
 	st, err := store.Open(cfg.DataDir)
@@ -562,7 +704,18 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		genCore = core.New(cfg.Core)
 	}
 	gen := singbox.NewGenerator(genCore, st, profileSvc, groupsSvc, subsSvc,
-		singbox.System{Resolvers: func() []string { return system.ReadResolvers("/etc/resolv.conf") }, LocalSubnets: system.LocalSubnets},
+		singbox.System{
+			Resolvers:    func() []string { return system.ReadResolvers("/etc/resolv.conf") },
+			LocalSubnets: system.LocalSubnets,
+			LANIfaces:    func() ([]string, error) { return system.LANDeviceNames(), nil },
+			// 内核的直连应答开关(init 脚本 OPENBOX_DIRECT_ANSWER_FLAG):存在时内核会往 direct_answered4/6 写地址,
+			// 入口 nft 才需要给这些地址写规则。
+			DirectAnswerFlag: func() bool {
+				_, err := os.Stat(filepath.Join(cfg.DataDir, "flip", "direct-answer.on"))
+				return err == nil
+			},
+			EntryNft: mihomo.BuildEntryNftFromProfile,
+		},
 		singbox.Options{
 			RulesetDir: filepath.Join(cfg.DataDir, "rules"),
 			CacheFile:  filepath.Join(cfg.DataDir, "cache.db"),
@@ -586,9 +739,12 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		}
 	}()
 
-	// 服务控制:只通过系统自带的服务管理器(OpenWrt init.d / systemd)操作 sing-box
+	// 服务控制:只通过系统自带的服务管理器(OpenWrt init.d / systemd)操作内核
 	initKind := system.DetectInitHere()
-	svcCtl := &system.Services{Kind: initKind, Run: system.ExecRunner, ProcUptime: system.ReadProcUptime}
+	// OpenWrt 下没有 systemd 的 ActiveEnterTimestampMonotonic:按当前内核进程在 /proc 里的 starttime
+	// 算运行时长,侧边栏「运行时长」才有值。CoreComm 读当前内核名(sing-box / mihomo)当进程名。
+	svcCtl := &system.Services{Kind: initKind, Run: system.ExecRunner, ProcUptime: system.ReadProcUptime,
+		CoreComm: func() string { k, _ := kernelOf(); return k }}
 	// 内核看门狗(v0.1.495):面板侧独立观察内核是否反复退出。适配成 corewatch.Controller,
 	// 复用服务管理器读到的运行状态与运行时长(读不到时长就当作「不知道」,不计入稳定运行)。
 	coreWatch := corewatch.New(coreWatchController{svc: svcCtl, name: cfg.CoreService}, corewatch.Options{Log: log})
@@ -605,6 +761,17 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Taker: takeover,
 		Mode:  dnssync.ModeFromProfile(profileSvc.Get),
 		Log:   log,
+	}
+	if initKind == system.InitOpenWrt {
+		// OpenWrt 的内核服务脚本按这几个文件接管 / 还原 dnsmasq 的 uci 上游,见 system/initdstate.go
+		dnsSync.Prepare = (&system.InitdDNSState{ConfigDir: cfg.ConfigDir, DataDir: cfg.DataDir,
+			StopKernel: func(ctx context.Context) error {
+				res, err := svcCtl.Do(ctx, cfg.CoreService, "stop")
+				if err == nil && !res.OK {
+					err = fmt.Errorf("停内核失败(退出码 %d): %s", res.Code, res.Stderr)
+				}
+				return err
+			}}).Prepare
 	}
 	// 启动 / 重启要走真正的部署(生成配置并应用),deploySvc 在下面才建好,先用 holder 占位
 	coreDeploy := &deployHolder{}
@@ -723,7 +890,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		// 清 DNS 缓存:内核(读正式配置里的控制接口)、dnsmasq(给进程发 SIGHUP)、systemd-resolved
 		Flush: dnscache.Layers{
 			Kernel: func(ctx context.Context) error {
-				return singbox.KernelFlushDNS(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+				return kctl.FlushDNS(ctx)
 			},
 			Dnsmasq:  func(context.Context) bool { return system.FlushDnsmasq("/proc", system.SignalHUP) },
 			Resolved: func(ctx context.Context) bool { return system.FlushResolved(ctx, system.ExecRunner) },
@@ -735,7 +902,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	nodeHistory := &latencyhistory.Service{
 		Store: st,
 		Kernel: func(ctx context.Context) ([]singbox.KernelProxy, error) {
-			return singbox.KernelProxies(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			return kctl.Proxies(ctx)
 		},
 	}
 	bandwidthSvc := &bandwidth.Service{
@@ -812,7 +979,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			return out, nil
 		},
 		Conns: func(ctx context.Context) (singbox.KernelSnapshot, error) {
-			return singbox.KernelConnections(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			return kctl.Connections(ctx)
 		},
 		// 测速周期:下载样本超过两个周期就不参与当前评分
 		Period: func(ctx context.Context) time.Duration {
@@ -879,7 +1046,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Sharing: &nodesharing.Service{IsPublic: regiondetect.Public}})
 
 	// 规则集链接服务共用一份(含 60 秒内存缓存):规则集预览和「域名穿透」都会拉同一批链接
-	lists := rulelist.NewService(nil)
+	// mihomo 的 .mrs 推算也复用同一份解码器(规则路由 / DNS 判定共用)。
+	ruleSetDecoder := rulelist.ExecDecoder(cfg.SingBox, cfg.Mihomo, probeDir)
+	mrsDecoder := mihomo.RulesetDecoder(func(ctx context.Context, format string, body []byte) ([]byte, error) {
+		if format != "mrs" {
+			return nil, fmt.Errorf("不支持的规则集格式 %q", format)
+		}
+		return ruleSetDecoder(ctx, rulelist.BinaryMRS, body)
+	})
+	lists := rulelist.NewService(nil).WithDecoder(ruleSetDecoder)
 	// 随包规则库(只读):按分类名查条目时交给 sing-box 解码;临时文件放在上面建好的 tmp 里
 	geoLib := geodata.New(cfg.GeoDir, cfg.SingBox, probeDir)
 	// 规则集链接「立即更新」:只对一个链接重拉重编 .srs(目录与配置生成用的规则集目录一致),不重启、不部署
@@ -1025,7 +1200,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Build:   singbox.ListedBuilder{Gen: gen, Lists: singbox.ListFiles{Rules: lists, SingBox: cfg.SingBox, Dir: rulesDir}},
 		Files:   singbox.Files{SingBox: cfg.SingBox, GeoDir: cfg.GeoDir},
 		SingBox: cfg.SingBox, ConfigDir: cfg.ConfigDir,
-		Service: svcCtl, ServiceName: cfg.CoreService,
+		EntryFile: cfg.EntryBypassFile(),
+		Service:   svcCtl, ServiceName: cfg.CoreService,
 		Track: applied,
 		// 部署成功后把故障转移计划存到配置目录,状态接口按已部署的那份说话
 		SavePlan: func(v any) error {
@@ -1078,7 +1254,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			EntryBypass: cfg.MihomoEntryBypassFile(), RouterKernel: cfg.RouterKernelFile(),
 			DNSMasq: cfg.MihomoDnsmasqFile(),
 		},
-		Meta:     mihomo.ArtifactMeta{DNSMasq: dnsModeForMihomo(context.Background()) == "dnsmasq"},
+		DNSMode:  dnsModeForMihomo,
 		Mihomo:   cfg.Mihomo,
 		Home:     cfg.MihomoHome(),
 		Platform: platformName(initKind),
@@ -1172,7 +1348,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Manager: failoverMgr,
 		Plan:    func() (failover.Plan, error) { return failover.LoadPlan(failoverPlanPath) },
 		Kernel: func(ctx context.Context) ([]singbox.KernelProxy, error) {
-			return singbox.KernelProxies(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			return kctl.Proxies(ctx)
 		},
 	})
 
@@ -1204,8 +1380,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	vterm := &system.VTermNet{Run: system.ExecRunner, StateFile: "terminal-net", Store: st}
 
 	sysresapi.Register(srv.Mux(), sysresapi.Deps{Service: &sysres.Service{
+		// 内核进程名跟着当前内核走:mihomo 下统计 mihomo 进程,不再只算后端自己
+		Kernel: func() string {
+			if k, err := kernelOf(); err == nil && k == system.KernelMihomo {
+				return "mihomo"
+			}
+			return "sing-box"
+		},
 		Sources: func(ctx context.Context) ([]string, error) {
-			snap, err := singbox.KernelConnections(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			snap, err := kctl.Connections(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -1253,7 +1436,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	sitelatencyapi.Register(srv.Mux(), sitelatencyapi.Deps{Service: &sitelatency.Service{
 		Hist: &latencyhistory.Service{Store: st, File: "site-latency-history"},
 		Snapshot: func(ctx context.Context) (singbox.KernelSnapshot, error) {
-			return singbox.KernelConnections(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			return kctl.Connections(ctx)
 		},
 	}})
 
@@ -1269,18 +1452,23 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			return dnsrewrite.RulesFromProfile(p), nil
 		},
 		ConfigFile: filepath.Join(cfg.ConfigDir, "config.json"), SingBox: cfg.SingBox, TmpDir: probeDir,
+		// mihomo 下 config.json 是过期的 sing-box 配置:读当前 mihomo.yaml 的 DNS 段并翻成推算形状,
+		// 不再拿旧文件、也不再把两种内核的 DNS 判定都写成「不支持」。
+		Config: func() (map[string]any, error) {
+			return routetest.ReadDNSConfigFor(context.Background(), cfg.ConfigDir, cfg.MihomoHome(), kernelOf, mrsDecoder)
+		},
 		Proxies: func(ctx context.Context) ([]singbox.KernelProxy, error) {
-			return singbox.KernelProxies(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			return kctl.Proxies(ctx)
 		},
 		// 启用中的站点集与兜底站点(判断 dns.stale 用);core 不可用时为 nil,就不判断
 		Policies: routePolicies,
 	}
 	routeSvc := &routetest.Service{
 		Snapshot: func(ctx context.Context) (singbox.KernelSnapshot, error) {
-			return singbox.KernelConnections(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			return kctl.Connections(ctx)
 		},
 		FlushDNS: func(ctx context.Context) error {
-			return singbox.KernelFlushDNS(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			return kctl.FlushDNS(ctx)
 		},
 		// 域名目标先经内核的 DNS 入站真问一次(档案开了 IPv6 才再问 AAAA)
 		IPv6: func(ctx context.Context) bool {
@@ -1303,8 +1491,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		},
 		// 请求带 sourceIp 时,按那台终端预测 DNS 判定(邻居表里有 MAC 就一起用来判断 source_mac_address)
 		NeighborMAC: func(ctx context.Context, ip string) string { return neighbors(ctx)[ip] },
-		// DNS 判定:读已部署的 config.json,按它的 DNS 规则预测这个域名问哪台服务器;规则集文件读不到、
-		// 二进制规则集需要 sing-box 解码,判断不了的如实记成前提;代理侧的实际线路读内核的代理列表补上
+		// DNS 判定:读当前内核已部署的配置(sing-box 的 config.json / mihomo 的 mihomo.yaml DNS 段),
+		// 按它的 DNS 规则预测域名问哪台服务器;规则集读不到、二进制规则集解不开的如实记成前提
 		DNS: dnsPredictor,
 	}
 	routetestapi.Register(srv.Mux(), routetestapi.Deps{Service: routeSvc})
@@ -1313,11 +1501,14 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 清理接在下面的 Guard——启动清上次遗留、退出拆掉,另有空闲 5 分钟自动拆(terminaltest.Deps.IdleAfter)。
 	// 记账文件 terminal-net.json 是撤销用的,恢复出厂设置不删(见 factoryWipes)
 	// 当前内核:推算类接口(terminal-test 的 firstLayer、penetration)按它选已部署的配置文件
-	kernelOf := func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) }
 	terminalProbe := system.RealTerminalProbe()
 	dnsFwd := &dnsforward.Service{
-		Mode:       dnssync.ModeFromProfile(profileSvc.Get),
-		Applied:    func(ctx context.Context) bool { return takeover.Status(ctx).Applied },
+		Mode: dnssync.ModeFromProfile(profileSvc.Get),
+		Applied: func(ctx context.Context) bool {
+			// dnsmasq 还有别的全局上游时,不能说「全部查询交给内核」
+			st := takeover.Status(ctx)
+			return st.Applied && len(st.Competing) == 0
+		},
 		KernelAddr: takeover.KernelAddress(),
 	}
 	terminaltestapi.Register(srv.Mux(), terminaltestapi.Deps{Capability: terminalProbe.Capability, Terminal: vterm, Prober: &nsprobe.Exec{}, Conntrack: &conntrack.Reader{}, DNSForward: dnsFwd.Describe,
@@ -1329,14 +1520,14 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			return ""
 		},
 		FirstLayer: terminaltestapi.NewFirstLayer(func() (map[string]any, error) {
-			return routetest.ReadDeployedConfig(cfg.ConfigDir, kernelOf)
+			return routetest.ReadDeployedConfigForWithGeo(context.Background(), cfg.ConfigDir, cfg.MihomoHome(), kernelOf, mrsDecoder, routetest.GeoSetResolver(geoLib))
 		}, dnsFwd.Mode, dnsFwd.Describe),
 		Kernel: func(ctx context.Context) (singbox.KernelSnapshot, error) {
-			return singbox.KernelConnections(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			return kctl.Connections(ctx)
 		},
 		Route: &routeget.Getter{},
 		KernelLog: func(ctx context.Context) (terminaltestapi.LogTap, error) {
-			tap, err := singbox.OpenKernelLogs(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			tap, err := kctl.OpenLogs(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -1353,7 +1544,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			}
 			c := kerneldns.ConfigFrom(m)
 			// 内核此刻的代理列表:把 kernelDns.chain 补成「站点集 → 节点组 → 节点」;读不到就只给 detour
-			if proxies, err := singbox.KernelProxies(ctx, filepath.Join(cfg.ConfigDir, "config.json")); err == nil {
+			if proxies, err := kctl.Proxies(ctx); err == nil {
 				c.Proxies = proxies
 			}
 			return c, nil
@@ -1375,13 +1566,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Log: log})
 
 	// 域名穿透:按已部署配置里的路由规则推算一个域名 / IP 会命中哪条规则、走哪条线路(DNS 判定和真实路由测试共用一个预测器)
+	penetrationConfig := func() (map[string]any, error) {
+		return routetest.ReadDeployedConfigForWithGeo(context.Background(), cfg.ConfigDir, cfg.MihomoHome(), kernelOf, mrsDecoder, routetest.GeoSetResolver(geoLib))
+	}
+	penetrationFirstLayer := penetration.NewFirstLayer(penetrationConfig, profileSvc.Get, dnsFwd.Mode, dnsFwd.Describe)
 	penetrationSets := &dnsdecide.FileSets{SingBox: cfg.SingBox, TmpDir: probeDir}
 	penetrationapi.Register(srv.Mux(), penetrationapi.Deps{Service: &penetration.Service{
-		Config: func() (map[string]any, error) {
-			return routetest.ReadDeployedConfig(cfg.ConfigDir, kernelOf)
-		},
-		Sets: func(c map[string]any) routedecide.Sets { return penetrationSets.Bind(dnsdecide.SetDefsFromConfig(c)) },
-		DNS:  dnsPredictor,
+		Config: penetrationConfig,
+		Sets:   func(c map[string]any) routedecide.Sets { return penetrationSets.Bind(dnsdecide.SetDefsFromConfig(c)) },
+		DNS:    dnsPredictor,
 		// 命中前置自定义分流时要它的名字:取档案的路由交给核心规范化(和 policies/entries 同一条路径);核心不可用就不给 owner
 		CustomName: func(ctx context.Context) string {
 			if peCore == nil {
@@ -1401,7 +1594,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		// 域名目标先经内核的 DNS 入站解析:给 resolved 字段用,真实地址当作终端会连的目的 IP 去比 IP 规则
 		Resolver: routeSvc,
 		Proxies: func(ctx context.Context) ([]singbox.KernelProxy, error) {
-			return singbox.KernelProxies(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
+			return kctl.Proxies(ctx)
 		},
 		// 配置改了、内核还没重启:界面上「规则路由」和「真实路由」对不上是正常的
 		Stale: func(ctx context.Context) bool {
@@ -1411,6 +1604,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			}
 			p, err := applied.Pending(ctx)
 			return err == nil && p.Pending
+		},
+		// 入口这一层:两个内核都从已部署配置 + 档案推算,不再显示「没有部署记录」。
+		FirstLayer: penetrationFirstLayer,
+		PreMatch: func(ctx context.Context, t routedecide.Target, d *routedecide.Decision, resolved *penetration.Resolved) *penetration.PreMatch {
+			return penetration.PreMatchFor(t, d, penetrationFirstLayer(ctx), resolved)
 		},
 	}})
 
@@ -1449,7 +1647,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		collector := &traffic.Collector{
 			Store: ts,
 			Source: func(ctx context.Context) (singbox.KernelSnapshot, error) {
-				snap, err := singbox.KernelConnections(ctx, cfg.KernelConfigFile())
+				snap, err := kctl.Connections(ctx)
 				if err == nil {
 					lastErr = ""
 				}
@@ -1526,7 +1724,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	factoryWipes = append(factoryWipes,
 		factoryreset.Step{Name: "故障转移检测", Run: func(context.Context) error { failoverMgr.SetPlan(nil); return nil }},
 		factoryreset.RemoveFiles("故障转移计划", failoverPlanPath),
-		factoryreset.RemoveFiles("生成的内核配置", filepath.Join(cfg.ConfigDir, "config.json"), deployer.PrevPath()),
+		factoryreset.RemoveFiles("生成的内核配置", filepath.Join(cfg.ConfigDir, "config.json"), deployer.PrevPath(), deployer.RejectedPath()),
 		factoryreset.ClearDirs("规则集、过滤名单和内容过滤文本", rulesDir, filepath.Join(cfg.DataDir, "dns-filter"), filepath.Join(cfg.DataDir, "content-filter")),
 		factoryreset.RemoveFiles("内核缓存", filepath.Join(cfg.DataDir, "cache.db")),
 		// 订阅、节点、节点组、档案、面板设置、背景图、各种状态……全部 .json;访问密码留到最后,DNS 接管和虚拟终端的记录是撤销用的、不删

@@ -12,8 +12,7 @@ import (
 )
 
 const (
-	settingsName = "web-settings"
-	imageName    = "background-image"
+	imageName = "background-image"
 
 	managedPrefix = "config/"
 	// 前端早期把登录状态也存进过 localStorage,现在会主动剔除;后端同样丢弃,不落盘。
@@ -45,21 +44,14 @@ func Register(mux *http.ServeMux, d Deps) {
 	}))
 }
 
-type settingsFile struct {
-	Entries map[string]string `json:"entries"`
-}
-
 func (h *handlers) getSettings(w http.ResponseWriter, _ *http.Request) {
 	httpx.NoStore(w)
-	f := settingsFile{}
-	if _, err := h.st.Load(settingsName, &f); err != nil {
+	entries, err := loadSettings(h.st)
+	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "读取设置失败: "+err.Error())
 		return
 	}
-	if f.Entries == nil {
-		f.Entries = map[string]string{}
-	}
-	httpx.JSON(w, http.StatusOK, f)
+	httpx.JSON(w, http.StatusOK, settingsFile{Entries: entries})
 }
 
 // putSettings 用请求里的快照整体替换已保存的设置(前端每次发送完整快照)。
@@ -83,7 +75,7 @@ func (h *handlers) putSettings(w http.ResponseWriter, r *http.Request) {
 			clean[k] = s
 		}
 	}
-	if err := h.st.Save(settingsName, settingsFile{Entries: clean}); err != nil {
+	if err := saveSettings(h.st, clean); err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "保存设置失败: "+err.Error())
 		return
 	}

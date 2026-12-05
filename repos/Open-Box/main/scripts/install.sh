@@ -199,7 +199,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-用法: sh install.sh [--direct | --mirror [前缀]] [--port 端口]
+用法: sh install.sh [--direct | --mirror [前缀]] [--version 版本] [--port 端口]
        sh install.sh --file <包> [--version 版本] [--force] [--port 端口]
 
   (默认)            全自动模式:优先 GitHub 直连,不通或过慢自动轮询内置镜像
@@ -207,12 +207,14 @@ usage() {
   --mirror          内置镜像优先(依次尝试 ghfast.top / gh-proxy.com / gh.llkk.cc),失败回退直连
   --mirror <前缀>   严格仅使用指定镜像前缀,例如:
                      --mirror ghproxy.example.com
+  --version <版本>  在线安装指定版本(vX.Y.Z),不装最新版;与环境变量 OPENBOX_INSTALL_VERSION 等价
   --port <端口>     指定面板端口(默认 3036)
   -h, --help        显示本帮助
 
 离线安装(自研版增加,上游没有):
   --file <包>       用本地安装包,完全不联网;其余步骤与在线安装完全一致
-  --version <版本>  配合 --file 使用;不给就从包文件名推断
+  --version <版本>  配合 --file 时标明本地包的版本;不给就从包文件名推断
+                     (包旁边放着发布页的 SHA256SUMS 就会用它校验)
   --force           覆盖已存在的完整安装(保留 data/)。在线安装不允许覆盖,
                     这是给本地重装留的出口
 EOF
@@ -397,8 +399,8 @@ detect_platform() {
 map_arch() {
   RAW_ARCH=$(uname -m 2>/dev/null || true)
   case "$RAW_ARCH" in
-    x86_64) ARCH="x64" ;;
-    aarch64) ARCH="arm64" ;;
+    x86_64) ARCH="x64"; PKG_ARCH="amd64" ;;
+    aarch64) ARCH="arm64"; PKG_ARCH="arm64" ;;
     *) die "不支持的 CPU 架构:${RAW_ARCH:-未知}。Open-Box 目前仅支持 x86_64 与 aarch64(arm64)路由器。" ;;
   esac
 }
@@ -1193,15 +1195,17 @@ resolve_router_release_tag() {
 LATEST_URL="https://github.com/$REPO/releases/latest"
 resolve_latest_tag_now() {
   # 指定装哪个版本(发布前验收时装还没公开的那个,见 scripts/release-verify/):不探,直接用
-  if [ -n "${OPENBOX_INSTALL_VERSION:-}" ]; then
-    case "$OPENBOX_INSTALL_VERSION" in
+  # --version 与环境变量等价(在线安装时装指定版本);环境变量优先
+  _want_ver="${OPENBOX_INSTALL_VERSION:-${LOCAL_VERSION:-}}"
+  if [ -n "$_want_ver" ]; then
+    case "$_want_ver" in
       v[0-9]*) ;;
-      *) die "OPENBOX_INSTALL_VERSION 要写成 vX.Y.Z:$OPENBOX_INSTALL_VERSION" ;;
+      *) die "版本号要写成 vX.Y.Z:$_want_ver" ;;
     esac
-    case "$OPENBOX_INSTALL_VERSION" in
-      *[!A-Za-z0-9._-]*) die "OPENBOX_INSTALL_VERSION 含非法字符:$OPENBOX_INSTALL_VERSION" ;;
+    case "$_want_ver" in
+      *[!A-Za-z0-9._-]*) die "版本号含非法字符:$_want_ver" ;;
     esac
-    LATEST_TAG="$OPENBOX_INSTALL_VERSION"
+    LATEST_TAG="$_want_ver"
     return 0
   fi
   _rlt_rc=0
@@ -1223,13 +1227,15 @@ set_asset_urls() {
     # 资产名与 build-package.sh 的产物一致:openbox-<版本>-linux-<架构>.tar.gz(无连字符)。
     # 这里原来写的是 open-box-,与实际产物差一个连字符 —— 自研版从没正式发过,
     # 所以一直没暴露;一发就会 404。
-    ASSET="openbox-${LATEST_TAG}-linux-${ARCH}.tar.gz"
+    ASSET="openbox-${LATEST_TAG}-linux-${PKG_ARCH}.tar.gz"
     ASSET_URL="https://github.com/$REPO/releases/download/${LATEST_TAG}/$ASSET"
   else
-    ASSET="openbox-linux-${ARCH}.tar.gz"
-    ASSET_URL="https://github.com/$REPO/releases/latest/download/$ASSET"
+    # 自研发布的资产名里一定带版本号,没有不带版本号的稳定名;探不出最新版本号时
+    # 退回去也只会 404,不如直接说清楚怎么办。
+    die "无法确定最新版本号(探测 GitHub Latest 失败)。请换个网络/镜像重试,或用 OPENBOX_INSTALL_VERSION=vX.Y.Z 指定版本。"
   fi
-  SHA_URL="$ASSET_URL.sha256"
+  # 发布只附一份合并的 SHA256SUMS(两个架构各一行),不再有逐包的 .sha256
+  SHA_URL="https://github.com/$REPO/releases/download/${LATEST_TAG}/SHA256SUMS"
 }
 LATEST_TAG=""
 TRUSTED_DIRECT_BROKEN=0
@@ -1239,6 +1245,27 @@ valid_sha_file() {
     NR == 1 { ok = (NF >= 1 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/) }
     NR > 1 && NF { ok = 0 }
     END { exit !ok }' "$1" 2>/dev/null
+}
+
+# SHA256SUMS:每行「<64 位十六进制>  <文件名>」。ASSET 已定时必须含它自己那一行。
+valid_sums_file() {
+  awk -v a="${ASSET:-}" '
+    NF >= 2 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ {
+      n = $2; sub(/^\*/, "", n)
+      if (a == "" || n == a) ok = 1
+    }
+    END { exit !ok }' "$1" 2>/dev/null
+}
+
+# 从 SHA256SUMS 里取出 $2 这个文件的那一行,写成「哈希  文件名」的单行 .sha256,
+# 后面的 sha256sum -c 就可以沿用逐包校验的老路径。
+sums_pick_asset() {
+  awk -v a="$2" '
+    NF >= 2 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ {
+      n = $2; sub(/^\*/, "", n)
+      if (n == a) { print tolower($1) "  " n; found = 1; exit }
+    }
+    END { exit !found }' "$1" > "$3" 2>/dev/null || { rm -f "$3"; return 1; }
 }
 
 valid_json_file() {
@@ -1266,6 +1293,7 @@ valid_trusted_file() {
   [ -s "$_vtf_file" ] || return 1
   case "$_vtf_kind" in
     sha) valid_sha_file "$_vtf_file" ;;
+    sums) valid_sums_file "$_vtf_file" ;;
     json) valid_json_file "$_vtf_file" ;;
     *) ! openbox_looks_like_html "$_vtf_file" ;;
   esac
@@ -1310,6 +1338,7 @@ fetch_to_file_trusted() {
   if [ -z "$_ftt_kind" ]; then
     case "$_ftt_url" in
       *.sha256) _ftt_kind="sha" ;;
+      */SHA256SUMS) _ftt_kind="sums" ;;
       *.json) _ftt_kind="json" ;;
     esac
   fi
@@ -1389,32 +1418,19 @@ probe_mirror_prefix() {
     CHANNEL="mirror"
     MIRROR_PREFIX="$candidate"
   fi
-  _pm_sha_url="$SHA_URL"
-  case "$_pm_sha_url" in
-    */releases/latest/download/*)
-      _pm_tag=$(resolve_router_release_tag "$(build_url "https://github.com/$REPO/releases/latest")") || {
-        CHANNEL="$_pm_old_ch"; MIRROR_PREFIX="$_pm_old_mp"; return 1;
-      }
-      _pm_sha_url="https://github.com/$REPO/releases/download/$_pm_tag/$ASSET.sha256"
-      ;;
-  esac
-  probe_url=$(build_url "$_pm_sha_url")
+  probe_url=$(build_url "$SHA_URL")
   if ! fetch_to_file_probe "$probe_url" "$probe_file" 2>/dev/null; then
     rm -f "$probe_file"
     CHANNEL="$_pm_old_ch"; MIRROR_PREFIX="$_pm_old_mp"
     return 1
   fi
-  hash=$(awk 'NR==1{print $1}' "$probe_file" 2>/dev/null)
-  name=$(awk 'NR==1{print $2}' "$probe_file" 2>/dev/null)
-  rm -f "$probe_file"
   CHANNEL="$_pm_old_ch"; MIRROR_PREFIX="$_pm_old_mp"
-  name=${name#\*}
-  if [ "$name" != "$ASSET" ] || [ "${#hash}" != 64 ]; then
+  # SHA256SUMS 里必须有 $ASSET 自己那一行,且哈希是 64 位十六进制
+  if ! valid_sums_file "$probe_file"; then
+    rm -f "$probe_file"
     return 1
   fi
-  case "$hash" in
-    *[!0-9a-fA-F]*) return 1 ;;
-  esac
+  rm -f "$probe_file"
   return 0
 }
 
@@ -1556,16 +1572,23 @@ if [ -n "$LOCAL_FILE" ]; then
   info "用本地安装包:$LOCAL_FILE"
   # 规范资产名:openbox-<版本>-linux-<架构>.tar.gz。没给 --version 就从文件名里推。
   if [ -z "$LOCAL_VERSION" ]; then
-    LOCAL_VERSION=$(basename -- "$LOCAL_FILE" | sed -n 's/^openbox-\(v[0-9][0-9A-Za-z._-]*\)-linux-[A-Za-z0-9_]*\.tar\.gz$//p')
+    LOCAL_VERSION=$(basename -- "$LOCAL_FILE" | sed -n 's/^openbox-\(v[0-9][0-9A-Za-z._-]*\)-linux-[A-Za-z0-9_]*\.tar\.gz$/\1/p')
   fi
   [ -n "$LOCAL_VERSION" ] || die "无法从文件名推断版本号,请用 --version 指定"
-  ASSET="openbox-$LOCAL_VERSION-linux-$ARCH.tar.gz"
+  ASSET="openbox-$LOCAL_VERSION-linux-$PKG_ARCH.tar.gz"
   LATEST_TAG="$LOCAL_VERSION"
   cp -f "$LOCAL_FILE" "$TMP_DL/$ASSET" || die "复制安装包到临时目录失败"
   info "版本:$LOCAL_VERSION,架构:$ARCH"
+  _lf_dir=$(dirname -- "$LOCAL_FILE")
+  _lf_name=$(basename -- "$LOCAL_FILE")
   if [ -f "$LOCAL_FILE.sha256" ]; then
     cp -f "$LOCAL_FILE.sha256" "$TMP_DL/$ASSET.sha256" || die "复制校验文件失败"
     info "用随包的 .sha256 校验压缩包"
+  elif [ -f "$_lf_dir/SHA256SUMS" ] && sums_pick_asset "$_lf_dir/SHA256SUMS" "$_lf_name" "$TMP_DL/$ASSET.sha256.raw"; then
+    # 发布页下载下来的 SHA256SUMS 与安装包放在同一目录:取出这个包的那一行
+    awk '{ print $1 "  '"$ASSET"'" }' "$TMP_DL/$ASSET.sha256.raw" > "$TMP_DL/$ASSET.sha256"
+    rm -f "$TMP_DL/$ASSET.sha256.raw"
+    info "用同目录的 SHA256SUMS 校验压缩包"
   else
     info "没有 $LOCAL_FILE.sha256,跳过压缩包整体校验(解包后仍逐文件核对 manifest)"
     USE_LOCAL_NO_SHA=1
@@ -1583,11 +1606,13 @@ set_asset_urls
 _dl_round=0
 while :; do
   _dl_round=$((_dl_round + 1))
-  fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256.pre" sha || die "下载校验文件失败:$SHA_URL"
+  fetch_to_file_trusted "$SHA_URL" "$TMP_DL/SHA256SUMS.pre" sums || die "下载校验文件失败(或其中没有 $ASSET):$SHA_URL"
+  sums_pick_asset "$TMP_DL/SHA256SUMS.pre" "$ASSET" "$TMP_DL/$ASSET.sha256.pre" || die "SHA256SUMS 里找不到 $ASSET"
   _expected_sha=$(awk 'NR==1{print $1}' "$TMP_DL/$ASSET.sha256.pre" 2>/dev/null | tr 'A-F' 'a-f')
   info "下载发布包:$ASSET"
   download_asset "$ASSET_URL" "$TMP_DL/$ASSET" "$_expected_sha" || die "下载安装包失败(已尝试所有可用来源):$ASSET_URL"
-  fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256" sha || die "下载校验文件失败:$SHA_URL"
+  fetch_to_file_trusted "$SHA_URL" "$TMP_DL/SHA256SUMS" sums || die "下载校验文件失败(或其中没有 $ASSET):$SHA_URL"
+  sums_pick_asset "$TMP_DL/SHA256SUMS" "$ASSET" "$TMP_DL/$ASSET.sha256" || die "SHA256SUMS 里找不到 $ASSET"
   cmp -s "$TMP_DL/$ASSET.sha256.pre" "$TMP_DL/$ASSET.sha256" && break
   [ "$_dl_round" -ge 3 ] && die "连续三次在下载过程中赶上新版本发布,已放弃安装,系统未做任何改动。稍后重试即可。"
   info "下载期间发布了更新的版本,重新下载最新的安装包..."
@@ -1819,10 +1844,9 @@ fi
 
 mkdir -p "$INSTALL_ROOT/data" || die "无法创建 $INSTALL_ROOT/data。"
 
-# 规则库自检:默认分流引用了 geosite-cn / geoip-cn,而发布包默认**不含**规则库
-# (packaging/versions.env 的 INCLUDE_GEODATA=0)。缺了不会让安装失败——后端会用空规则集
-# 占位,内核照样能起来、面板会提示哪些分类不生效——但用户很难自己想到是这里缺东西,
-# 所以装的时候就说清楚:缺哪些、放哪里、然后怎么让它生效。
+# 规则库自检:发布包随带 MetaCubeX 全量 Geo 规则集(geodata/,与上游一致)。这里只确认默认分流
+# 必用的 geosite-cn / geoip-cn 在不在;缺了不会让安装失败,但切换到 sing-box 内核时后端会因为
+# 「规则集还没准备好」拦下来,所以装的时候就说清楚:缺什么、放哪里、然后怎么让它生效。
 if [ -d "$INSTALL_ROOT/geodata" ]; then
   _ob_geo_missing=""
   for _ob_tag in geosite-cn geoip-cn; do
@@ -1830,15 +1854,14 @@ if [ -d "$INSTALL_ROOT/geodata" ]; then
   done
   if [ -n "$_ob_geo_missing" ]; then
     warn "规则库里缺这些分类:$_ob_geo_missing"
-    warn "  它们不影响安装与启动:缺失的分类会退化成空规则集(该分类不命中),其余分流照常。"
-    warn "  要用上它们,把对应的 .srs 放进 $INSTALL_ROOT/geodata/,再在面板里重切一次内核:"
-    warn "    geosite-cn.srs  geoip-cn.srs"
+    warn "  它们不影响安装与启动,但切换到 sing-box 内核会被拦下(规则集没准备好)。"
+    warn "  把对应的 .srs 放进 $INSTALL_ROOT/geodata/,再在面板里重切一次内核。"
   fi
   unset _ob_geo_missing _ob_tag
 else
-  warn "没有 $INSTALL_ROOT/geodata 目录(发布包默认不含规则库)。"
-  warn "  安装与启动不受影响,但「国内直连」等依赖 geosite-cn / geoip-cn 的分流不会生效。"
-  warn "  需要时把 geosite-cn.srs / geoip-cn.srs 放进 $INSTALL_ROOT/geodata/,再重切一次内核。"
+  warn "没有 $INSTALL_ROOT/geodata 目录(本安装包未随带规则库)。"
+  warn "  安装与启动不受影响,但切换到 sing-box 内核会被拦下(规则集没准备好)。"
+  warn "  需要时把 MetaCubeX 的 geosite-*.srs / geoip-*.srs 放进 $INSTALL_ROOT/geodata/,再重切一次内核。"
 fi
 
 # 面板端口落盘:init 脚本启动面板时读它(没有这个文件的老机器继续用 2026)

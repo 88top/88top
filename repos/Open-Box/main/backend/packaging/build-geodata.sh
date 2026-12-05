@@ -11,7 +11,7 @@
 #   <arch>          只用于日志;编译规则集与架构无关,但要用能在这台机器上跑的那份内核
 #   <输出目录>      产出 <分类>.srs 的目录
 #   [内核所在目录]  里面应有一个可执行的 sing-box(通常是 build-package.sh 的 $STAGE/bin)
-#   分类            不给就用 versions.env 的 GEODATA_SERIES
+#   分类            不给就编源码包里的**全部**分类(geosite/*.json、geoip/*.json,与上游一致)
 #
 # 依赖: sing-box(已由 build-kernels.sh 编好)、curl / wget、tar + xz。
 set -eu
@@ -32,8 +32,7 @@ shift 2
 BIN_DIR=""
 if [ "${1:-}" != "" ] && [ -d "${1:-}" ]; then BIN_DIR=$1; shift; fi
 
-SERIES=${*:-$GEODATA_SERIES}
-[ -n "$SERIES" ] || die "没有要编的分类(versions.env 的 GEODATA_SERIES 是空的)"
+SERIES=${*:-}
 
 # 缓存:与 build-kernels.sh 同一目录约定,重复构建不重下。
 # 必须在使用之前定义——下面找内核源码要用它。
@@ -165,6 +164,20 @@ fi
 
 mkdir -p "$OUT_DIR"
 
+# 没指定分类就编源码包里的全部:geosite/<名>.json → geosite-<名>.srs,geoip 同理。
+# 不再手挑清单:清单一漏,对应分流就缺规则集(真机现象:GeoSite / GeoIP 各只有 1 份)。
+if [ -z "$SERIES" ]; then
+  for kind in geosite geoip; do
+    [ -d "$SRC/$kind" ] || die "源码包里没有 $kind 目录"
+    for f in "$SRC/$kind"/*.json; do
+      [ -f "$f" ] || continue
+      n=$(basename "$f" .json)
+      SERIES="$SERIES $kind-$n"
+    done
+  done
+fi
+[ -n "$SERIES" ] || die "源码包里没有任何分类"
+
 # ---- 逐个分类编译 ----
 # 分类名形如 geosite-cn / geoip-cn;<类型>/<名字>.json 是源码包里的路径。
 for tag in $SERIES; do
@@ -190,4 +203,7 @@ for tag in $SERIES; do
   info "  -> $dst($(wc -c <"$dst") 字节)"
 done
 
-info "完成:$OUT_DIR"
+# 规则集由 GPL-3.0 的源码编成,协议文本随规则库一起放
+[ -f "$SRC/LICENSE" ] && cp "$SRC/LICENSE" "$OUT_DIR/LICENSE"
+
+info "完成:$OUT_DIR(geosite $(ls "$OUT_DIR"/geosite-*.srs 2>/dev/null | wc -l) 份 / geoip $(ls "$OUT_DIR"/geoip-*.srs 2>/dev/null | wc -l) 份)"

@@ -66,11 +66,14 @@ type Health func(ctx context.Context, cfg map[string]any) error
 
 // Deployer 做一次完整的部署。零值字段用默认值:HealthTimeout 20 秒,StableFor 3 秒,Poll 500 毫秒,Health = DefaultHealth。
 type Deployer struct {
-	Build       Builder
-	Files       Files
-	SingBox     string // sing-box 可执行文件
-	ConfigDir   string // 放正式配置和临时校验文件的目录
-	ConfigFile  string // 正式配置路径,空 = ConfigDir/config.json
+	Build      Builder
+	Files      Files
+	SingBox    string // sing-box 可执行文件
+	ConfigDir  string // 放正式配置和临时校验文件的目录
+	ConfigFile string // 正式配置路径,空 = ConfigDir/config.json
+	// EntryFile 是入口旁路的 nft 路径(空 = 不写)。服务脚本在启动内核前读它,
+	// 所以必须在重启之前落盘;部署失败回滚时恢复旧内容。
+	EntryFile   string
 	Service     ServiceControl
 	ServiceName string
 	Health      Health
@@ -119,6 +122,13 @@ func (d *Deployer) configPath() string {
 func (d *Deployer) PrevPath() string {
 	p := d.configPath()
 	return strings.TrimSuffix(p, filepath.Ext(p)) + ".prev" + filepath.Ext(p)
+}
+
+// RejectedPath 是「sing-box 校验没通过的那份配置」的留存路径(config.rejected.json,和正式配置同目录)。
+// Check 校验完就删临时文件,没有它就看不到内核到底拒绝了什么;只在校验失败时写,下次校验通过或恢复出厂时清掉。
+func (d *Deployer) RejectedPath() string {
+	p := d.configPath()
+	return strings.TrimSuffix(p, filepath.Ext(p)) + ".rejected" + filepath.Ext(p)
 }
 
 func fail(stage, msg string, bad []string) DeployResult {
@@ -183,6 +193,18 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		return fail(StageError, "读不到当前的配置文件,为安全起见没有改动:"+err.Error(), nil)
 	}
 	hadPrev := err == nil
+	// 入口 nft 也要先留一份,回滚时一起换回去(文件和配置不同源会留下半套规则)
+	var prevEntry []byte
+	hadEntry := false
+	if d.EntryFile != "" {
+		b, rerr := os.ReadFile(d.EntryFile)
+		switch {
+		case rerr == nil:
+			prevEntry, hadEntry = b, true
+		case !errors.Is(rerr, os.ErrNotExist):
+			return fail(StageError, "读不到当前的入口规则,为安全起见没有改动:"+rerr.Error(), nil)
+		}
+	}
 
 	// 2. 生成、落盘规则集、校验。到这里为止都没碰正式配置
 	// 输入指纹必须在生成之前取:取完之后用户又改了东西,记录就比实际部署的旧,最多多报一次「待重启」,不会漏报
@@ -216,12 +238,19 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		var ce *CheckError
 		switch {
 		case errors.As(err, &ce):
-			return fail(StageValidate, ce.Error(), nil)
+			// 留一份被拒绝的配置(0600)供排查;写不成不影响失败结果,只是少一条线索
+			note := ""
+			if werr := store.WriteFileAtomic(d.RejectedPath(), data, 0o600); werr == nil {
+				note = "(被拒绝的配置已存到 " + d.RejectedPath() + ")"
+			}
+			return fail(StageValidate, ce.Error()+note, nil)
 		case errors.Is(err, ErrNoSingBox):
 			return fail(StageValidate, err.Error(), nil)
 		}
 		return fail(StageValidate, "校验配置失败:"+err.Error(), nil)
 	}
+	// 这份配置校验通过了:上一次留下的被拒绝配置已经过时,删掉(里面有节点信息,不留着)
+	_ = os.Remove(d.RejectedPath())
 
 	// 3. 应用。从这里起不再理会请求取消
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.applyBudget())
@@ -240,6 +269,18 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	if err := store.WriteFileAtomic(d.configPath(), data, 0o600); err != nil {
 		return fail(StageError, "写入新配置失败,未应用:"+err.Error(), nil)
 	}
+	// 入口旁路与配置一起生效:服务脚本在内核启动前读这个文件,晚写就只能等下一次重启。
+	if d.EntryFile != "" {
+		if err := writeEntryFile(d.EntryFile, built.Entry); err != nil {
+			// 配置已替换,但内核还没重启(动作在下一行),把旧配置放回去即可,不必重启
+			if hadPrev {
+				_ = store.WriteFileAtomic(d.configPath(), prev, 0o600)
+			} else {
+				_ = os.Remove(d.configPath())
+			}
+			return fail(StageError, "写入入口规则失败,未重启内核:"+err.Error(), nil)
+		}
+	}
 
 	action := "start"
 	if before.Running {
@@ -247,10 +288,10 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	}
 	res, err := d.Service.Do(actx, d.ServiceName, action)
 	if err != nil || !res.OK {
-		return d.rollback(actx, StageStart, "内核"+actionName(action)+"失败:"+describe(res, err), before.Running, hadPrev, prev)
+		return d.rollback(actx, StageStart, "内核"+actionName(action)+"失败:"+describe(res, err), before.Running, hadPrev, prev, prevEntry, hadEntry)
 	}
 	if err := d.waitHealthy(actx, built.Config); err != nil {
-		return d.rollback(actx, StageVerify, "内核已"+actionName(action)+",但健康检查没通过:"+err.Error(), before.Running, hadPrev, prev)
+		return d.rollback(actx, StageVerify, "内核已"+actionName(action)+",但健康检查没通过:"+err.Error(), before.Running, hadPrev, prev, prevEntry, hadEntry)
 	}
 	// 部署成功 = 这台机器确实要用这个内核,打开它的开机自启。
 	// 上游就是这么做的(装完/部署后重启路由器内核自己回来),否则用户每次重启后
@@ -394,7 +435,19 @@ func sleep(ctx context.Context, d time.Duration) bool {
 //   - 没有旧配置(第一次部署):删掉新配置,保持停止(部署前就没在跑)。
 //
 // 返回的结果带着失败原因和回滚结果;回滚本身失败要明说,因为这时系统状态不确定,需要人看一眼。
-func (d *Deployer) rollback(ctx context.Context, stage, reason string, wasRunning, hadPrev bool, prev []byte) DeployResult {
+// writeEntryFile 写入入口旁路;内容为空表示这份配置不需要入口规则,把旧文件删掉,
+// 否则服务脚本下一次启动还会把上一份规则装上去。
+func writeEntryFile(path, content string) error {
+	if strings.TrimSpace(content) == "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return store.WriteFileAtomic(path, []byte(strings.TrimRight(content, "\n")+"\n"), 0o644)
+}
+
+func (d *Deployer) rollback(ctx context.Context, stage, reason string, wasRunning, hadPrev bool, prev []byte, prevEntry []byte, hadEntry bool) DeployResult {
 	var problems []string
 	if hadPrev {
 		if err := store.WriteFileAtomic(d.configPath(), prev, 0o600); err != nil {
@@ -402,6 +455,15 @@ func (d *Deployer) rollback(ctx context.Context, stage, reason string, wasRunnin
 		}
 	} else if err := os.Remove(d.configPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		problems = append(problems, "删除新配置失败:"+err.Error())
+	}
+	if d.EntryFile != "" {
+		if hadEntry {
+			if err := store.WriteFileAtomic(d.EntryFile, prevEntry, 0o644); err != nil {
+				problems = append(problems, "写回旧入口规则失败:"+err.Error())
+			}
+		} else if err := os.Remove(d.EntryFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			problems = append(problems, "删除新入口规则失败:"+err.Error())
+		}
 	}
 	if len(problems) > 0 {
 		// 配置都没换回去,再重启只会重复刚才的失败;不动服务,把现状说清楚
@@ -482,6 +544,9 @@ func controllerOf(cfg map[string]any) (addr, secret string) {
 	secret, _ = api["secret"].(string)
 	return dialAddr(strings.TrimSpace(ec)), secret
 }
+
+// DialAddr 把监听地址换成本机能连的地址(空主机 / 0.0.0.0 / :: 换成回环);不是 host:port 返回空。
+func DialAddr(listen string) string { return dialAddr(listen) }
 
 // dialAddr 把监听地址换成本机能连的地址:空主机 / 0.0.0.0 / :: 都换成回环。
 func dialAddr(listen string) string {

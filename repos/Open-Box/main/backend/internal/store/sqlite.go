@@ -216,11 +216,62 @@ func sqlLoad(dir, name string, v any) (bool, error) {
 	if strings.TrimSpace(raw) == "" {
 		return false, nil
 	}
+	if name == "background-image" {
+		raw = normalizeBackground(raw)
+	}
 	// 内容坏了要报错,不要「猜一个」默认值去覆盖用户数据
 	if err := json.Unmarshal([]byte(raw), v); err != nil {
 		return true, fmt.Errorf("store: %s 的内容不是合法 JSON: %w", name, err)
 	}
 	return true, nil
+}
+
+// normalizeBackground 把官方库里 __background_image__ 的值统一成 {"image": "<data URL>"}。
+//
+// 官方存的是裸的 data URL(上游随包的 background-image.txt 就是 data:image/...),
+// 不是 JSON;main 自己写的是 {"image": ...}。按 JSON 去解官方的值会报
+// 「invalid character 'd'」,背景图接口因此 500。这里两种都认:
+// 对象原样返回,JSON 字符串和裸文本包成对象。
+func normalizeBackground(raw string) string {
+	t := strings.TrimSpace(raw)
+	if strings.HasPrefix(t, "{") {
+		return raw
+	}
+	img := t
+	if strings.HasPrefix(t, `"`) {
+		var str string
+		if json.Unmarshal([]byte(t), &str) == nil {
+			img = str
+		}
+	}
+	b, _ := json.Marshal(map[string]string{"image": img})
+	return string(b)
+}
+
+// sqlRawList 列出 key 以 prefix 开头的全部行,原样返回 value(不做 JSON 解析、不去前缀)。
+// 给「官方用别的 key 存、main 还没迁」的数据做只读兜底用。
+func sqlRawList(dir, prefix string) (map[string]string, error) {
+	out := map[string]string{}
+	err := withDB(dir, func(db *sql.DB) error {
+		rows, e := db.QueryContext(context.Background(),
+			`SELECT key, value FROM app_storage WHERE substr(key, 1, length(?)) = ?`, prefix, prefix)
+		if e != nil {
+			return e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k, v string
+			if e := rows.Scan(&k, &v); e != nil {
+				return e
+			}
+			out[k] = v
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: 列 %s 开头的 key 失败: %w", prefix, err)
+	}
+	return out, nil
 }
 
 // sqlSave 整体替换一行。
@@ -330,6 +381,64 @@ func sqlDeleteKey(dir, key string) error {
 	})
 }
 
+// sqlGetRawKey 按完整 key 读一行原始 value(不解析 JSON、不加前缀)。没有这行返回 ("", false, nil)。
+func sqlGetRawKey(dir, key string) (string, bool, error) {
+	var raw string
+	err := withDB(dir, func(db *sql.DB) error {
+		return db.QueryRow(`SELECT value FROM app_storage WHERE key = ?`, key).Scan(&raw)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store: 读 %s 失败: %w", key, err)
+	}
+	return raw, true, nil
+}
+
+// sqlPutRawKey 写一行完整 key 的原始 value(不做 JSON 编码)。
+// 官方的面板设置就是裸字符串(config/theme-mode 存 light,不是 "light"),密码也一样。
+func sqlPutRawKey(dir, key, value string) error {
+	return withDB(dir, func(db *sql.DB) error {
+		_, err := db.Exec(`INSERT INTO app_storage(key, value, updated_at) VALUES(?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`, key, value)
+		return err
+	})
+}
+
+// ReadSettingFromFile 只读一条原样 key 的行,直接按库文件路径打开。
+//
+// 给命令行工具(`openbox-panel password <db>`)用:不建目录、不建表、不改任何东西。
+// 库文件不存在按「没有这行」处理(首次安装时还没建库)。
+func ReadSettingFromFile(dbPath, key string) (string, bool, error) {
+	st, err := os.Stat(dbPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("store: 读 %s 失败: %w", dbPath, err)
+	}
+	if st.IsDir() {
+		return "", false, fmt.Errorf("store: %s 是目录,不是库文件", dbPath)
+	}
+	dsn := "file:" + dbPath + "?_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return "", false, fmt.Errorf("store: 打开 %s 失败: %w", dbPath, err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var raw string
+	err = db.QueryRow(`SELECT value FROM app_storage WHERE key = ?`, key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store: 读 %s 失败: %w", key, err)
+	}
+	return raw, true, nil
+}
+
 // sqlSaveIfAbsent 只在 key 不存在时写入,已有内容一律不动(官方数据优先)。
 // 返回是否真的写进去了。
 //
@@ -357,4 +466,100 @@ func sqlSaveIfAbsent(dir, name string, v any) (bool, error) {
 		return false, fmt.Errorf("store: 写 %s 失败: %w", name, err)
 	}
 	return n > 0, nil
+}
+
+// sqlRawUpdatedAt 列出 key 以 prefix 开头的行的 updated_at,原样返回文本。
+func sqlRawUpdatedAt(dir, prefix string) (map[string]string, error) {
+	out := map[string]string{}
+	err := withDB(dir, func(db *sql.DB) error {
+		rows, err := db.Query(
+			`SELECT key, updated_at FROM app_storage WHERE substr(key, 1, length(?)) = ?`, prefix, prefix)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k, at string
+			if err := rows.Scan(&k, &at); err != nil {
+				return err
+			}
+			out[k] = at
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: 读取 %s 开头行的时间失败: %w", prefix, err)
+	}
+	return out, nil
+}
+
+// sqlReplaceRawPrefix 在一个事务里让 key 以 prefix 开头的行恰好等于 rows(key、value 都原样,不加 openbox/ 前缀):
+// rows 里没有的行删掉(keep 返回 true 的除外),有的写入,值没变的不动。
+//
+// 官方面板设置是一键一行(config/xxx),前端每次发完整快照,官方的做法就是「整体替换」。
+func sqlReplaceRawPrefix(dir, prefix string, rows map[string]string, keep func(string) bool) error {
+	for k := range rows {
+		if !strings.HasPrefix(k, prefix) {
+			return fmt.Errorf("store: key %q 不以 %q 开头", k, prefix)
+		}
+	}
+	err := withDB(dir, func(db *sql.DB) error {
+		ctx := context.Background()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		cur, err := tx.QueryContext(ctx,
+			`SELECT key FROM app_storage WHERE substr(key, 1, length(?)) = ?`, prefix, prefix)
+		if err != nil {
+			return err
+		}
+		var stale []string
+		for cur.Next() {
+			var k string
+			if e := cur.Scan(&k); e != nil {
+				_ = cur.Close()
+				return e
+			}
+			if _, ok := rows[k]; !ok && (keep == nil || !keep(k)) {
+				stale = append(stale, k)
+			}
+		}
+		if e := cur.Err(); e != nil {
+			_ = cur.Close()
+			return e
+		}
+		// 单连接:游标不关就没法在同一个事务里继续执行语句
+		if e := cur.Close(); e != nil {
+			return e
+		}
+		for _, k := range stale {
+			if _, e := tx.ExecContext(ctx, `DELETE FROM app_storage WHERE key = ?`, k); e != nil {
+				return e
+			}
+		}
+		for k, v := range rows {
+			if _, e := tx.ExecContext(ctx,
+				`INSERT INTO app_storage(key, value, updated_at) VALUES(?, ?, CURRENT_TIMESTAMP)
+				 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+				 WHERE app_storage.value <> excluded.value`, k, v); e != nil {
+				return e
+			}
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return fmt.Errorf("store: 替换 %s 开头的行失败: %w", prefix, err)
+	}
+	return nil
+}
+
+// sqlDeleteSettingRows 删掉官方面板设置行(config/ 开头),名字带 password 的不动(那是登录相关)。
+func sqlDeleteSettingRows(dir string) error {
+	return withDB(dir, func(db *sql.DB) error {
+		_, err := db.Exec(`DELETE FROM app_storage
+			WHERE substr(key, 1, 7) = 'config/' AND instr(lower(key), 'password') = 0`)
+		return err
+	})
 }

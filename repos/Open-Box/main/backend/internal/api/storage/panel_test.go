@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"database/sql"
+	"path/filepath"
 	"testing"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/store"
@@ -22,9 +24,9 @@ func TestPanelReadsSettingsWithoutPasswordsAndImage(t *testing.T) {
 	if img, err := p.BackgroundImage(ctx); err != nil || img != "" {
 		t.Fatalf("%q %v", img, err)
 	}
-	if err := st.Save(settingsName, settingsFile{Entries: map[string]string{
+	if err := st.ReplaceRawPrefix(managedPrefix, map[string]string{
 		"config/theme": "dark", "config/Access-Password-Hint": "x", "config/lang": "zh",
-	}}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Save(imageName, imageFile{Image: "data:image/png;base64,AAAA"}); err != nil {
@@ -68,18 +70,19 @@ func TestReplaceSettingsKeepsStoredPasswordKeysAndReplacesTheRest(t *testing.T) 
 	st, _ := store.Open(t.TempDir())
 	p := Panel{Store: st}
 	ctx := context.Background()
-	if err := st.Save(settingsName, settingsFile{Entries: map[string]string{
+	if err := st.ReplaceRawPrefix(managedPrefix, map[string]string{
 		"config/theme": "dark", "config/old": "gone", "config/access-password-hint": "keep-me",
-	}}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.ReplaceSettings(ctx, map[string]string{"config/theme": "light", "config/new": "1"}); err != nil {
 		t.Fatal(err)
 	}
-	f := settingsFile{}
-	if _, err := st.Load(settingsName, &f); err != nil {
+	rows, err := st.RawList(managedPrefix)
+	if err != nil {
 		t.Fatal(err)
 	}
+	f := settingsFile{Entries: rows}
 	want := map[string]string{"config/theme": "light", "config/new": "1", "config/access-password-hint": "keep-me"}
 	if len(f.Entries) != len(want) {
 		t.Fatalf("得到 %v", f.Entries)
@@ -97,8 +100,8 @@ func TestReplaceSettingsKeepsStoredPasswordKeysAndReplacesTheRest(t *testing.T) 
 	if err := p.ReplaceSettings(ctx, map[string]string{}); err != nil {
 		t.Fatal(err)
 	}
-	f = settingsFile{}
-	_, _ = st.Load(settingsName, &f)
+	rows, _ = st.RawList(managedPrefix)
+	f = settingsFile{Entries: rows}
 	if len(f.Entries) != 1 || f.Entries["config/access-password-hint"] != "keep-me" {
 		t.Fatalf("%v", f.Entries)
 	}
@@ -124,5 +127,86 @@ func TestSetBackgroundImageValidates(t *testing.T) {
 	}
 	if img, _ := p.BackgroundImage(ctx); img != "data:image/png;base64,AAAA" {
 		t.Fatalf("%q", img)
+	}
+}
+
+// 官方一键一行(config/xxx,不带 openbox/ 前缀):读得到;面板保存后写回的也是这些行,不再有 openbox/web-settings。
+func TestSettingsAreOneRowPerKeyLikeOfficial(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.ReplaceRawPrefix(managedPrefix, map[string]string{"config/auto-theme": "true", "config/blur-intensity": "40"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadSettings(st)
+	if err != nil || len(got) != 2 || got["config/blur-intensity"] != "40" {
+		t.Fatalf("读不到官方的设置行: %v %v", got, err)
+	}
+	if err := saveSettings(st, map[string]string{"config/auto-theme": "false"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := st.RawList(managedPrefix)
+	if len(rows) != 1 || rows["config/auto-theme"] != "false" {
+		t.Fatalf("官方行没被整体替换: %v", rows)
+	}
+	if found, _ := st.Load(legacySettingsName, &settingsFile{}); found {
+		t.Fatal("库里不该有 openbox/web-settings")
+	}
+}
+
+// main 早期的聚合行 openbox/web-settings:读的时候并进 config/* 行并删掉,同名键按 updated_at 取较新的。
+func TestLegacyAggregateSettingsMigrate(t *testing.T) {
+	const old, newer = "2026-01-01 00:00:00", "2026-06-01 00:00:00"
+	cases := []struct {
+		name            string
+		rowAt, legacyAt string
+		want            string
+	}{
+		{"聚合行较新(在自研版改过)", old, newer, "dark"},
+		{"config 行较新(之后切回官方版改过)", newer, old, "light"},
+		{"时间相同用聚合行", old, old, "dark"},
+		{"config 行时间读不懂用聚合行", "?", old, "dark"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, _ := store.Open(dir)
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Save(legacySettingsName, settingsFile{Entries: map[string]string{"config/theme": "dark", "config/lang": "zh"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.ReplaceRawPrefix(managedPrefix, map[string]string{"config/theme": "light", "config/only-official": "1"}, nil); err != nil {
+				t.Fatal(err)
+			}
+			setUpdatedAt(t, dir, "config/theme", c.rowAt)
+			setUpdatedAt(t, dir, legacySettingsKey, c.legacyAt)
+			got, err := loadSettings(st)
+			if err != nil || len(got) != 3 || got["config/theme"] != c.want || got["config/lang"] != "zh" || got["config/only-official"] != "1" {
+				t.Fatalf("迁移结果不对,theme 应为 %s: %v %v", c.want, got, err)
+			}
+			if found, _ := st.Load(legacySettingsName, &settingsFile{}); found {
+				t.Fatal("聚合行迁完应删掉")
+			}
+			rows, _ := st.RawList(managedPrefix)
+			if len(rows) != 3 || rows["config/theme"] != c.want {
+				t.Fatalf("库里的 config/* 行不对: %v", rows)
+			}
+		})
+	}
+}
+
+// setUpdatedAt 直接改库里某一行的 updated_at,用来摆出「哪边较新」。
+func setUpdatedAt(t *testing.T, dir, key, at string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, store.DBFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	res, err := db.Exec(`UPDATE app_storage SET updated_at = ? WHERE key = ?`, at, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("没有改到 %s 这一行", key)
 	}
 }

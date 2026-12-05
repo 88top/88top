@@ -5,7 +5,7 @@
 #   --version <版本号>    发布版本号,默认 v1.1.0-local(正式发布由工作流显式给,形如 v1.1.501)
 #   --panel-dist <目录>   面板构建产物,默认 <仓库>/panel/dist(要事先 pnpm build)
 #   --geodata <目录>      随包规则库(里面是 <分类名>.srs);给了就用它,不再自己编
-#   --geodata-build       自动下载规则库源码并编译成 .srs 再随包(INCLUDE_GEODATA=1 时用这个)
+#   --geodata-build       自动下载规则库开源源码,把其中全部分类编译成 .srs 再随包(INCLUDE_GEODATA=1 时用这个)
 #   --skip-kernels        不编内核(本地冒烟用:包里没有 bin/sing-box / bin/mihomo)
 #   --keep-staging        保留暂存目录,便于检查摆得对不对
 #
@@ -133,7 +133,7 @@ if [ "$GEODATA_BUILD" = 1 ] && [ -z "$GEODATA_DIR" ]; then
   [ "$SKIP_KERNELS" = 1 ] && die "--geodata-build 需要 sing-box 来编译规则集,不能与 --skip-kernels 同用"
   # 编到暂存目录外面:不参与 manifest 的文件清单,只作为 --geodata 的输入
   GEODATA_DIR="$OUT/.staging-$ARCH/geodata-srs"
-  info "编随包规则库($GEODATA_SERIES)"
+  info "编随包规则库(源码包里的全部分类)"
   sh "$HERE/build-geodata.sh" "$ARCH" "$GEODATA_DIR" "$STAGE/bin" >&2 || die "编规则库失败"
 fi
 
@@ -142,6 +142,7 @@ if [ -n "$GEODATA_DIR" ]; then
   info "放规则库"
   mkdir -p "$STAGE/geodata"
   cp "$GEODATA_DIR"/*.srs "$STAGE/geodata/" 2>/dev/null || die "规则库目录里没有 .srs"
+  [ -f "$GEODATA_DIR/LICENSE" ] && cp "$GEODATA_DIR/LICENSE" "$STAGE/geodata/LICENSE"
 elif [ "$INCLUDE_GEODATA" = 1 ]; then
   # 版本表说要带,构建又没给:这是配置错误,发出去就是「装完缺功能」,当场停下
   die "versions.env 里 INCLUDE_GEODATA=1,但这次打包没编也没传规则库。
