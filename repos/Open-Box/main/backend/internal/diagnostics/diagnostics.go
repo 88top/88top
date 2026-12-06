@@ -42,7 +42,12 @@ type Service struct {
 	ReadFile func(path string) ([]byte, error)
 	// Run 运行命令读日志(输出要够长,见 LogCap);nil = system.ExecRunnerCap(LogCap)。
 	Run system.Runner
-	Now func() time.Time
+	// ConfigMeta 读部署元数据(<配置目录>/config.meta.json,上游 api/diagnostics.mjs 的 kernel.configMeta):
+	// 这次部署时 DNS 转发是怎么定的、DNS 模式是什么,排查「局域网解析不对」时一眼能看见。nil = 不带这一节。
+	ConfigMeta func() (map[string]any, error)
+	// DNSHolders 列出占着 53 端口的其它进程(上游 detectDnsHolders):只记录,不拦截。nil = 这一节不出现。
+	DNSHolders func(ctx context.Context) []system.DNSHolder
+	Now        func() time.Time
 }
 
 func (s *Service) now() time.Time {
@@ -85,7 +90,21 @@ func (s *Service) Collect(ctx context.Context) map[string]any {
 	if s.KernelVersion != nil {
 		kernel["version"] = s.KernelVersion(ctx)
 	}
+	if s.ConfigMeta != nil {
+		if m, err := s.ConfigMeta(); err == nil && m != nil {
+			kernel["configMeta"] = m
+		}
+	}
 	out["kernel"] = kernel
+	// 谁占着 53 端口:只如实记录(AdGuard Home、固件的「覆盖所有客户端 DNS」这类东西抢了 53,
+	// 终端的查询就不经内核,现象是「域名分流不生效」)。放进诊断包,排查时一眼能看见。
+	if s.DNSHolders != nil {
+		holders := s.DNSHolders(ctx)
+		if holders == nil {
+			holders = []system.DNSHolder{}
+		}
+		out["dnsPort53"] = holders
+	}
 	return out
 }
 
