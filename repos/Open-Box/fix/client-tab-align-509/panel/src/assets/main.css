@@ -1,0 +1,1644 @@
+@import 'tailwindcss';
+
+@config '../../tailwind.config.ts';
+@plugin 'daisyui' {
+  themes: all;
+  exclude: rootscrollgutter;
+}
+
+@theme {
+  --font-MiSans-NotoEmoji: 'MiSans-VF', 'NotoEmoji', system-ui;
+  --font-SarasaUI-NotoEmoji: 'SarasaUiSC-Regular', 'NotoEmoji', system-ui;
+  --font-PingFang-NotoEmoji: 'PingFangSC-Regular', 'NotoEmoji', system-ui;
+  --font-FiraSans-NotoEmoji: 'Fira Sans', 'NotoEmoji', system-ui;
+  --font-SystemUI-NotoEmoji: 'NotoEmoji', system-ui;
+
+  --font-MiSans-Twemoji: 'MiSans-VF', 'Twemoji', system-ui;
+  --font-SarasaUI-Twemoji: 'SarasaUiSC-Regular', 'Twemoji', system-ui;
+  --font-PingFang-Twemoji: 'PingFangSC-Regular', 'Twemoji', system-ui;
+  --font-FiraSans-Twemoji: 'Fira Sans', 'Twemoji', system-ui;
+  --font-SystemUI-Twemoji: 'Twemoji', system-ui;
+}
+
+@layer utilities {
+  @font-face {
+    font-family: 'NotoEmoji';
+    src: url('./NotoColorEmoji-flagsonly.ttf') format('truetype');
+  }
+}
+
+@layer utilities {
+  @font-face {
+    font-family: 'Twemoji';
+    src: url('./TwemojiMozilla-flags.woff2') format('woff2');
+  }
+}
+
+html.apple-mobile-ui {
+  font-size: 17px;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+@utility card {
+  @apply bg-base-100 rounded-lg shadow-none;
+  .card-body {
+    padding: var(--app-card-space, 12px);
+  }
+}
+
+@utility collapse {
+  @apply bg-base-100 rounded-lg shadow-none;
+}
+
+.collapse.transparent-collapse {
+  @apply bg-transparent! shadow-none! backdrop-blur-none!;
+}
+
+/* 页面级滚动容器一律常驻滚动条。没有它的话,内容多到出现滚动条的那一页会比不出现
+   的那一页窄十二像素,页签之间来回切整块内容就横向跳一下(订阅/节点组两个页签之间
+   最明显)。
+   用 overflow-y: scroll 而不是 scrollbar-gutter:「代理」页(ProxiesPage)一直就是
+   这么写的,那一页的观感正是要对齐的目标——轨道背景是透明的,不滚动时看不见东西,
+   内容也一直贴到滚动条边上,不会像 gutter 那样在内容和滚动条之间多留一条。
+   选择器挑的是「页面骨架」那一层:所有视图的滚动容器都是
+   `min-h-0 flex-1 overflow-x-hidden overflow-y-auto`(见 src/views/*.vue),以后
+   新加的页面照这个骨架写就自动有了。卡片里 max-h-* 的小列表不带 flex-1,不受影响。
+   只挑页面那一层:HomePage 外面还套着一个 .scrollable-parent(同样是 overflow-y-auto),
+   桌面端它根本不滚。之前把它也算进来,结果两层各占一条滚动条的宽度——外层那条是空的、
+   看不见,却把里层的滚动条往左顶了十几像素,右边就露出一条白边。就是那条白边。 */
+#app-content .flex-1.overflow-y-auto {
+  overflow-y: scroll;
+}
+
+#app-content .card,
+#app-content .collapse,
+#app-content .rounded-lg {
+  border-radius: var(--app-radius-panel, 1.25rem) !important;
+}
+
+#app-content .btn,
+#app-content .input,
+#app-content .select,
+#app-content .toggle,
+#app-content .join-item,
+#app-content .rounded-md,
+#app-content .rounded-sm,
+#app-content .rounded-field {
+  border-radius: var(--app-radius-field, 0.5rem) !important;
+}
+
+/* 开关改成「圆角滑块」(上游 v0.1.315 起整站统一):关着是浅灰底,开着是主题色底,白色滑块左右滑动。
+   daisyUI 默认的开关是「深色底 + 同色滑块」,这里整个盖掉;圆角仍由上面那条 --app-radius-field 管。
+   缓动曲线变量没定义时退回常规曲线,不会让整条 transition 失效 */
+#app-content .toggle {
+  --sw-h: 1.375rem;
+  --sw-w: calc(var(--sw-h) * 1.82);
+  --sw-thumb-h: calc(var(--sw-h) - 4px);
+  --sw-thumb-w: calc(var(--sw-thumb-h) * 1.35);
+  --sw-thumb-x: 0px;
+  width: var(--sw-w);
+  height: var(--sw-h);
+  background-color: var(--color-base-content);
+  background-color: color-mix(in oklab, var(--color-base-content) 14%, var(--color-base-100));
+  background-image: none;
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--app-card-border);
+  color: var(--color-primary);
+  flex-shrink: 0;
+  padding: 0;
+  display: inline-block;
+  position: relative;
+  transition: background-color 0.2s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+#app-content .toggle:before {
+  content: '';
+  width: var(--sw-thumb-w);
+  height: var(--sw-thumb-h);
+  aspect-ratio: auto;
+  border-radius: max(calc(var(--app-radius-field, 0.5rem) - 2px), 0px);
+  translate: var(--sw-thumb-x) 0;
+  transition:
+    translate 0.25s var(--ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    width 0.25s var(--ease-drawer, cubic-bezier(0.32, 0.72, 0, 1));
+  top: 2px;
+  background-color: #fff;
+  background-image: none;
+  position: absolute;
+  inset-inline-start: 2px;
+  box-shadow:
+    0 2px 4px rgb(0 0 0 / 0.16),
+    0 0 0 0.5px rgb(0 0 0 / 0.06);
+}
+
+#app-content .toggle:checked,
+#app-content .toggle[aria-checked='true'] {
+  background-color: var(--color-primary);
+  --sw-thumb-x: calc(var(--sw-w) - var(--sw-thumb-w) - 4px);
+}
+
+#app-content .toggle:checked:before,
+#app-content .toggle[aria-checked='true']:before {
+  background-color: #fff;
+}
+
+/* 深色主题(forest)下开着的开关用上游的深绿,不用主题色 */
+[data-theme='forest'] #app-content .toggle:is(:checked, [aria-checked='true']) {
+  background-color: var(--app-green-control);
+}
+
+#app-content .toggle:not(:disabled):active {
+  --sw-thumb-w: calc(var(--sw-thumb-h) * 1.35 + 3px);
+}
+
+#app-content .toggle:disabled {
+  opacity: 0.4;
+}
+
+#app-content .toggle:disabled:before {
+  background-color: #fff;
+  border: none;
+}
+
+#app-content .toggle:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+#app-content .btn.btn-circle {
+  border-radius: var(--app-radius-field, 0.5rem) !important;
+}
+
+#app-content .btn-error:not(:disabled),
+#app-content .destructive-action:not(:disabled) {
+  cursor: pointer;
+}
+
+#app-content .btn-error:not(:disabled):hover,
+#app-content .btn-error:not(:disabled):active,
+#app-content .btn-error:not(:disabled):focus-visible,
+#app-content .destructive-action:not(:disabled):hover,
+#app-content .destructive-action:not(:disabled):active,
+#app-content .destructive-action:not(:disabled):focus-visible {
+  color: #fff !important;
+  background-color: var(--color-error) !important;
+}
+
+#app-content .pending-restart-dialog-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 0.75rem;
+  width: 100%;
+}
+
+#app-content .pending-restart-dialog-hint {
+  color: var(--color-error);
+  font-size: 0.75rem;
+  line-height: 1rem;
+  text-align: left;
+}
+
+#app-content .pending-restart-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+#app-content .sidebar .menu li > * {
+  border-radius: var(--app-radius-nav, 0.875rem) !important;
+}
+
+/* 侧边栏底部的启动 / 停止 / 重启:圆角和上面的菜单项一个变量,折叠时一列看着才是一套 */
+#app-content .kernel-action-btn {
+  border-radius: var(--app-radius-nav, 0.875rem) !important;
+}
+
+#app-content .tabs-box {
+  border-radius: var(--app-radius-field, 0.5rem) !important;
+}
+
+#app-content .tabs-box .tab {
+  border-radius: var(
+    --tab-corner-radius,
+    max(calc(var(--app-radius-field, 0.5rem) - 0.25rem), 0px)
+  ) !important;
+}
+
+#app-content .ctrls-bar .input,
+#app-content .ctrls-bar .select,
+#app-content .ctrls-bar .join-item,
+#app-content .ctrls-bar .tabs-box,
+#app-content .ctrls-bar .btn:not(.btn-circle),
+#app-content .proxy-penetration-toggle,
+#app-content .proxy-penetration-mode {
+  border-radius: var(--app-radius-field, 0.5rem) !important;
+}
+
+#app-content .proxy-node-card,
+#app-content .connection-table-shell,
+#app-content .domain-penetration-table-card {
+  border-radius: var(--app-radius-panel, 1.25rem) !important;
+}
+
+#app-content .connection-table-shell,
+#app-content .connection-table-scroll,
+#app-content .domain-penetration-table-card,
+#app-content .domain-penetration-table-shell {
+  border-radius: inherit;
+}
+
+#app-content .connection-table-scroll {
+  /* 上游 v0.1.500:滚动容器本身是 inline-size 容器,日志表列宽里的 cqw 才按它的宽度算;
+     不设的话 cqw 退回按视口算,目标列偏宽,表头「消息」整体右移 */
+  container-type: inline-size;
+  scrollbar-gutter: stable;
+  border-top-left-radius: 0 !important;
+  border-top-right-radius: 0 !important;
+}
+
+#app-content .domain-penetration-table-shell {
+  scrollbar-gutter: stable;
+  border-top-left-radius: inherit !important;
+  border-top-right-radius: 0 !important;
+}
+
+#app-content .connection-table-shell thead tr:first-child th:first-child {
+  border-top-left-radius: var(--app-radius-panel, 1.25rem) !important;
+}
+
+#app-content .connection-table-shell thead tr:first-child th:last-child {
+  border-top-right-radius: var(--app-radius-panel, 1.25rem) !important;
+}
+
+#app-content .connection-table-shell tbody tr:last-child td:first-child {
+  border-bottom-left-radius: var(--app-radius-panel, 1.25rem) !important;
+}
+
+#app-content .connection-table-shell tbody tr:last-child td:last-child {
+  border-bottom-right-radius: var(--app-radius-panel, 1.25rem) !important;
+}
+
+#app-content .proxy-penetration-mode-btn {
+  border-radius: max(calc(var(--app-radius-nav, 0.875rem) - 0.25rem), 0px) !important;
+}
+
+/* 拖拽排序进行中(SortableJS 在按住的那一项上加 sortable-chosen,松手才去掉)整页禁止
+   选中文字:列表都用的是 force-fallback(鼠标事件模拟拖拽,不走浏览器原生 DnD),拖动时
+   指针扫过的文字会像普通拖选一样被选中,一路高亮。 */
+body:has(.sortable-chosen),
+body:has(.sortable-chosen) * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* 状态小标签(components/common/StatusBadge.vue):开 = 浅绿底绿字,关 = 浅红底红字。
+   !important 是为了压过上面 custom-background 里把所有 .badge 刷成 base-200 的规则。 */
+.status-badge.status-on {
+  background-color: color-mix(in srgb, var(--color-success) 18%, transparent) !important;
+  color: var(--color-success) !important;
+}
+.status-badge.status-off {
+  background-color: color-mix(in srgb, var(--color-error) 15%, transparent) !important;
+  color: var(--color-error) !important;
+}
+
+/* 悬浮下拉层:不跟着「背景透明度」变透明,永远实底 */
+.app-popover {
+  background-color: var(--color-base-100) !important;
+  background-image: none !important;
+  backdrop-filter: none !important;
+}
+
+#app-content .join > .join-item {
+  border-radius: 0 !important;
+}
+
+#app-content .join > .join-item .input,
+#app-content .join > .join-item .select,
+#app-content .join > .join-item .btn {
+  border-radius: 0 !important;
+}
+
+#app-content .join > .join-item:first-child {
+  border-top-left-radius: var(--app-radius-field, 0.5rem) !important;
+  border-bottom-left-radius: var(--app-radius-field, 0.5rem) !important;
+}
+
+#app-content .join > .join-item:first-child .input,
+#app-content .join > .join-item:first-child .select,
+#app-content .join > .join-item:first-child .btn {
+  border-top-left-radius: var(--app-radius-field, 0.5rem) !important;
+  border-bottom-left-radius: var(--app-radius-field, 0.5rem) !important;
+}
+
+#app-content .join > .join-item:last-child {
+  border-top-right-radius: var(--app-radius-field, 0.5rem) !important;
+  border-bottom-right-radius: var(--app-radius-field, 0.5rem) !important;
+}
+
+#app-content .join > .join-item:last-child .input,
+#app-content .join > .join-item:last-child .select,
+#app-content .join > .join-item:last-child .btn {
+  border-top-right-radius: var(--app-radius-field, 0.5rem) !important;
+  border-bottom-right-radius: var(--app-radius-field, 0.5rem) !important;
+}
+
+#app-content .rounded-xl,
+#app-content .rounded-2xl,
+#app-content .rounded-3xl {
+  border-radius: var(--app-radius-panel, 1.5rem) !important;
+}
+
+#app-content .settings-menu,
+#app-content .ctrls-bar {
+  border-radius: 0 !important;
+  --app-toolbar-control-height: 2rem;
+}
+
+#app-content .card,
+#app-content .collapse,
+#app-content .btn,
+#app-content .input,
+#app-content .select,
+#app-content .table,
+#app-content .dock:not(.mobile-bottom-nav),
+#app-content .modal-box,
+#app-content .shadow-sm,
+#app-content .shadow-md,
+#app-content .shadow-lg,
+#app-content .shadow-xl,
+#app-content .shadow-2xl {
+  box-shadow: none !important;
+}
+
+/* 按钮字重与边框对齐上游 v0.1.487:字重 400(daisyUI 默认 600 偏粗),非 link 按钮带 1px 卡片描边;
+   方形 / 圆形 / 紧凑图标 ghost 按钮和侧栏折叠按钮不描边,静止时无底色。 */
+#app-content .btn {
+  font-weight: 400;
+}
+
+/* 徽标与按钮共用同一条描边(上游就是一条规则同时管 `.badge` 和 `.btn`)。 */
+#app-content .badge,
+#app-content .btn:not(.btn-link) {
+  border: 1px solid var(--app-card-border);
+}
+
+#app-content .btn.btn-ghost:is(.btn-square, .btn-circle, .app-compact-action),
+#app-content .btn.btn-ghost.sidebar-toggle-btn {
+  box-shadow: none;
+  border-color: #0000;
+}
+
+#app-content
+  .btn.btn-ghost:is(.btn-square, .btn-circle, .app-compact-action):not(:hover, :active, :focus-visible),
+#app-content
+  .btn.btn-ghost:is(.btn-square, .btn-circle, .app-compact-action):is(:disabled, [aria-disabled='true']),
+#app-content .btn.btn-ghost.sidebar-toggle-btn:not(:hover, :active, :focus-visible) {
+  background-color: #0000;
+}
+
+/* `.app-compact-action` 是上游给「文字 + 小图标」这种紧凑按钮(如订阅 DNS、链式代理的 DNS 展开)的类,
+   管两件事:图标前的 4px 间距、图标固定 16px 不跟着行高变。上方几条规则已经在引用它,但 main 一直没有定义,
+   于是各调用点只能手写 `gap-1` + `h-3.5 w-3.5`,图标比上游小 2px、按钮窄 2px。 */
+#app-content .app-compact-action {
+  gap: 0.25rem;
+}
+
+#app-content .app-compact-action > svg {
+  flex-shrink: 0;
+  width: 1rem;
+  height: 1rem;
+}
+
+@utility badge {
+  @apply bg-base-200/80;
+}
+
+@utility select {
+  @apply w-auto;
+}
+
+@utility btn {
+  @apply border-none;
+}
+
+@utility tabs {
+  .tab {
+    @apply px-2;
+  }
+  .tab.tab-active {
+    @apply bg-primary text-primary-content;
+  }
+}
+
+@utility tab {
+  @apply max-md:min-w-24;
+}
+
+@utility table {
+  & tr,
+  & th,
+  & td {
+    @apply border-0;
+  }
+  @apply border-separate border-spacing-0;
+}
+
+/* 表格行与行之间的分割线(上游 v0.1.500 同一条全局规则):tbody 里除最后一行外,每个单元格带 1px 底边。
+   上面 @utility table 把 tr/th/td 的边框清零,这里再单独补回底边;颜色取 --app-table-divider。 */
+.table {
+  --app-table-divider: var(--app-divider-color, color-mix(in srgb, var(--color-base-content) 14%, transparent));
+}
+.table > tbody > tr:not(:last-child, .connection-table-spacer) > :is(th, td) {
+  border-bottom: 1px solid var(--app-table-divider);
+}
+
+@utility modal {
+  @apply max-md:bg-transparent! max-md:backdrop-blur-sm max-md:transition-[backdrop-filter];
+}
+
+.select.select-sm,
+.input.input-sm,
+.btn.btn-sm,
+.tabs.tabs-xs .tab {
+  @apply text-sm;
+}
+
+@media screen and (max-width: 768px) {
+  #app-content .icon-settings-toolbar {
+    align-items: stretch;
+    gap: var(--app-card-space, 12px);
+  }
+
+  #app-content .icon-settings-trigger {
+    justify-content: space-between;
+  }
+
+  #app-content .icon-settings-tabs {
+    margin-left: auto;
+    width: fit-content;
+    max-width: 100%;
+  }
+
+  #app-content .icon-settings-tabs .tab {
+    min-width: 0 !important;
+    padding-inline: 0.5rem !important;
+    white-space: nowrap;
+  }
+
+  #app-content .proxy-domain-tabs-row {
+    overflow-x: auto;
+    scrollbar-width: none;
+    width: 100%;
+  }
+
+  #app-content .proxy-domain-tabs-row::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@for $i from 0 to 100 {
+  .custom-background.custom-background-$(i) {
+    .bg-base-100,
+    .bg-primary,
+    .card,
+    .collapse,
+    .input,
+    .select,
+    .toggle,
+    .settings-menu,
+    .ctrls-bar,
+    .tabs {
+      @apply bg-base-100/$(i);
+    }
+
+    .badge {
+      @apply bg-base-200/$(i) border-base-200/$(i);
+    }
+
+    option,
+    optgroup {
+      @apply backdrop-blur-sm;
+    }
+
+    .bg-base-200,
+    .dock {
+      @apply bg-base-200/$(i);
+    }
+
+    .modal-box {
+      @if $i > 70 {
+        @apply bg-base-100/$(i);
+      } @else  {
+        @apply bg-base-100/70;
+      }
+    }
+
+    .bg-primary:not(.tab.tab-active) {
+      @if $i > 60 {
+        @apply bg-primary/$(i);
+      } @else  {
+        @apply bg-primary/60;
+      }
+    }
+
+    .bg-primary .latency-tag {
+      @if $i > 90 {
+        @apply bg-base-100/$(i);
+      } @else  {
+        @apply bg-base-100/90;
+      }
+    }
+
+    .home-page.bg-base-200\/50 {
+      background-color: transparent;
+    }
+  }
+}
+
+@for $i from 0 to 40 {
+  .blur-intensity-$(i) {
+    .home-page,
+    .card,
+    .collapse,
+    .sidebar,
+    .nav-bar,
+    .ctrls-bar,
+    .settings-menu,
+    .modal-box,
+    .need-blur,
+    .table:not(.connection-table-shell .table) thead {
+      /* prettier-ignore */
+      backdrop-filter: blur($(i)px);
+    }
+
+    .pinned-td {
+      @apply bg-transparent! backdrop-blur-xl;
+    }
+
+    /* 连接表 / 日志表(包在 connection-table-shell 里)不加这层模糊(与上游 v0.1.500 一致):
+       日志表没有 sticky 单元格,加了整张表的文字都会被糊成马赛克 */
+    .table:not(.connection-table-shell .table) tbody::before {
+      position: absolute;
+      content: '';
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      /* prettier-ignore */
+      backdrop-filter: blur($(i)px);
+    }
+  }
+}
+
+/* 简单数据表(概览 · 每日流量明细这类):不要连接表那套毛玻璃。上面 blur-intensity 给
+   .table tbody::before 加的绝对定位模糊层会盖在文字上,没有 sticky 单元格把内容抬起来的
+   表格整张会被糊掉;偶数行的半透明底色也一并去掉,行与行只靠分割线区分。 */
+#app-content .app-plain-table .table tbody::before {
+  content: none !important;
+}
+#app-content .app-plain-table .table thead {
+  backdrop-filter: none !important;
+}
+#app-content .app-plain-table .table tbody tr:nth-child(even) {
+  background: transparent !important;
+}
+
+.tippy-box {
+  @apply bg-neutral text-neutral-content z-[9999] whitespace-pre-line shadow-none;
+  /* 圆角跟全局圆角设置走,用和卡片同一档(--app-radius-box,全局圆角 × 0.85),不用 tippy 自带
+     的 4px。tippy 自己的样式表不分层、加载顺序也不一定在前,所以和上面那些圆角规则一样加 !important */
+  border-radius: var(--app-radius-field, 0.5rem) !important;
+}
+.tippy-box[data-placement^='top'] > .tippy-arrow:before {
+  @apply border-t-neutral;
+}
+.tippy-box[data-placement^='right'] > .tippy-arrow:before {
+  @apply border-r-neutral;
+}
+.tippy-box[data-placement^='bottom'] > .tippy-arrow:before {
+  @apply border-b-neutral;
+}
+.tippy-box[data-placement^='left'] > .tippy-arrow:before {
+  @apply border-l-neutral;
+}
+
+.tippy-box[data-theme^='base'] {
+  @apply bg-base-100 border-base-200 text-base-content z-9999 border shadow-none;
+}
+.tippy-box[data-theme^='base'][data-placement^='top'] > .tippy-arrow:before {
+  @apply border-t-base-100;
+}
+.tippy-box[data-theme^='base'][data-placement^='right'] > .tippy-arrow:before {
+  @apply border-r-base-100;
+}
+.tippy-box[data-theme^='base'][data-placement^='bottom'] > .tippy-arrow:before {
+  @apply border-b-base-100;
+}
+.tippy-box[data-theme^='base'][data-placement^='left'] > .tippy-arrow:before {
+  @apply border-l-base-100;
+}
+
+.tippy-box[data-theme~='node-latency'] {
+  border-radius: var(--app-radius-panel, var(--radius-box)) !important;
+}
+.tippy-box[data-theme~='node-latency'] > .tippy-content {
+  padding: var(--app-card-space, 12px);
+}
+.detection-bar {
+  border-radius: var(--app-radius-bar, var(--radius-field));
+}
+
+.tippy-box[data-theme^='transparent'] {
+  @apply rounded-lg;
+  .tippy-content {
+    @apply p-0;
+  }
+}
+.tippy-box[data-theme^='transparent'][data-placement^='top'] {
+  @apply -mb-2;
+}
+.tippy-box[data-theme^='transparent'][data-placement^='right'] {
+  @apply -ml-2;
+}
+.tippy-box[data-theme^='transparent'][data-placement^='bottom'] {
+  @apply -mt-2;
+}
+.tippy-box[data-theme^='transparent'][data-placement^='left'] {
+  @apply -mr-2;
+}
+
+.slide-right-enter-active,
+.slide-right-leave-active,
+.slide-left-enter-active,
+.slide-left-leave-active {
+  transition: all 0.2s ease-in-out;
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.slide-left-enter-from {
+  transform: translateX(100%);
+}
+.slide-right-enter-from {
+  transform: translateX(-100%);
+}
+
+.slide-left-leave-from,
+.slide-right-leave-from,
+.slide-left-leave-to,
+.slide-right-leave-to {
+  display: none;
+}
+
+.slide-left-enter-to,
+.slide-right-enter-to {
+  transform: translateX(0);
+}
+
+div {
+  scrollbar-width: auto;
+  scrollbar-color: color-mix(in srgb, var(--color-base-content) 35%, transparent) transparent;
+}
+
+div::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+div::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 滑块铺满整条轨道:原来给了 2px 透明边 + background-clip: content-box,滑块只有
+   8px 宽、两边各空 2px,看上去就是"滚动条没贴到边框上"。去掉这层内缩,右边紧贴
+   边框——上游 zashboard 用的是 scrollbar-thin,同样没有这种内缩。 */
+div::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--color-base-content) 35%, transparent);
+  border-radius: 9999px;
+  min-height: 40px;
+}
+
+div::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--color-base-content) 55%, transparent);
+}
+
+/* textarea 的滚动条要与 div 保持一致(穿梭框、「添加分组」弹窗用的都是 div)。
+   浏览器对 textarea 用默认滚动条,比 div 那条 12px 的更细、滑块也更短,
+   同一个页面里就会出现两种粗细,看着像坏了。这里把同一套值复制给 textarea,
+   让两处的滚动条粗细、滑块配色完全一致。 */
+textarea {
+  scrollbar-width: auto;
+  scrollbar-color: color-mix(in srgb, var(--color-base-content) 35%, transparent) transparent;
+}
+
+textarea::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+textarea::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+textarea::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--color-base-content) 35%, transparent);
+  border-radius: 9999px;
+  /* 滑块长度由内容比决定:这个框 180 行时可视区 176px、内容 3616px,
+     比例 4.9% → 滑块只有 9px,看着就是「拉点很短」。
+     给个下限,和其他弹窗的滚动条看起来一致。 */
+  min-height: 40px;
+}
+
+textarea::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--color-base-content) 55%, transparent);
+}
+
+.text-main {
+  @apply text-primary;
+}
+
+[data-theme='dark'] .text-main {
+  color: oklch(72% 0.233 277.117);
+}
+
+[data-theme='lofi'] .text-main,
+[data-theme='pastel'] .text-main,
+[data-theme='wireframe'] .text-main,
+[data-theme='business'] .text-main,
+[data-theme='black'] .text-main {
+  @apply text-info;
+}
+
+@keyframes bounceIn {
+  0% {
+    opacity: 0.5;
+    transform: scale(0.85);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes bounceInForPC {
+  0% {
+    opacity: 0.5;
+    transform: scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.bounce-in {
+  animation: bounceIn 0.4s ease-out;
+}
+
+@media screen and (min-width: 1024px) {
+  .bounce-in {
+    animation: bounceInForPC 0.4s ease-out;
+  }
+}
+
+@keyframes progressBar {
+  from {
+    width: 100%;
+  }
+  to {
+    width: 0%;
+  }
+}
+
+/* 右上角提示的进出场动画,取自上游 dist(.toast>.alert / ob-toast-in)。
+   这里原来完全没有 toast 的样式,靠 daisyUI 的默认值,于是入场是生硬的
+   "突然出现";上游是轻微下移 + 缩放进场,关闭时淡出上移。
+
+   注意动画写在 .toast > .alert 上而不是 .alert 上:页面里还有几处内联的
+   alert(内核冲突说明、节点端口提示),那些是常驻的,不该有入场动画。 */
+@keyframes ob-toast-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.98);
+  }
+}
+
+.toast > .alert {
+  animation: ob-toast-in 0.22s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  transition:
+    opacity 0.15s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 0.15s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.toast > .alert.toast-leaving {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
+}
+
+.ctrls-bar {
+  @media screen and (max-width: 768px) {
+    background: linear-gradient(
+      to bottom,
+      var(--color-base-100),
+      color-mix(in srgb, var(--color-base-100) 10%, transparent)
+    );
+  }
+  @apply md:bg-base-100/20 fixed top-0 right-0 left-0 z-30 shadow-none backdrop-blur-lg md:sticky;
+}
+
+.dock {
+  @apply absolute right-2 left-2 z-30 rounded-3xl;
+}
+
+.settings-title {
+  @apply flex items-center gap-2 text-base font-semibold;
+}
+.settings-grid {
+  @apply grid max-w-7xl grid-cols-1 gap-x-4 gap-y-2 lg:grid-cols-2 lg:gap-x-8 xl:gap-x-12 2xl:gap-x-16;
+}
+.sidebar-collapsed .settings-grid {
+  @apply md:grid-cols-2;
+}
+
+.icon-settings-tabs {
+  margin-left: auto;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.icon-settings-tabs .tab {
+  min-width: 7rem !important;
+  padding-inline: 0.75rem !important;
+  white-space: nowrap;
+}
+
+.icon-settings-title {
+  padding-top: 0.2rem !important;
+  padding-bottom: 0 !important;
+}
+
+.settings-menu-item {
+  border-radius: 0;
+  color: color-mix(in srgb, var(--color-base-content) 88%, transparent);
+  font-weight: 500;
+}
+
+.settings-menu-item-active {
+  color: var(--color-neutral) !important;
+  font-weight: 700;
+}
+
+.settings-menu-item:hover {
+  color: var(--color-neutral);
+  font-weight: 700;
+}
+
+.settings-menu-list {
+  align-items: center;
+  scrollbar-width: none;
+}
+
+.settings-menu-list::-webkit-scrollbar {
+  display: none;
+}
+
+.settings-menu-slot {
+  min-width: fit-content;
+}
+
+.settings-menu-btn {
+  height: var(--app-toolbar-control-height);
+  min-height: var(--app-toolbar-control-height);
+  padding-block: 0.375rem;
+  padding-inline: 0.75rem;
+  justify-content: center;
+  gap: calc(var(--spacing) * 2);
+  border-radius: var(--app-radius-nav, 0.875rem) !important;
+  font-weight: 500;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.settings-menu-action {
+  height: var(--app-toolbar-control-height);
+  min-height: var(--app-toolbar-control-height);
+  width: var(--app-toolbar-control-height);
+  border-radius: var(--app-radius-nav, 0.875rem) !important;
+  background-color: color-mix(in srgb, var(--color-base-200) 78%, transparent);
+}
+
+.settings-menu-action:hover {
+  background-color: color-mix(in srgb, var(--color-base-300) 82%, transparent);
+}
+
+.app-card-padding,
+#app-content .card-body,
+#app-content .card:is(.p-2, .p-3, .p-4),
+.app-card-inset {
+  padding: var(--app-card-space, 12px) !important;
+}
+
+#app-content .card-body,
+.app-card-gap {
+  gap: var(--app-card-space, 12px) !important;
+}
+
+.app-card-margin {
+  margin: var(--app-card-space, 12px);
+}
+
+.app-page-content {
+  padding-inline: var(--app-card-space, 12px);
+}
+@media (min-width: 768px) {
+  .app-page-content {
+    padding-block: var(--app-card-space, 12px);
+  }
+}
+
+.app-collapse-inset {
+  padding: 0 var(--app-card-space, 12px) var(--app-card-space, 12px);
+}
+
+.app-card-content-margin {
+  margin: 0 var(--app-card-space, 12px) var(--app-card-space, 12px);
+}
+
+.app-card-header {
+  padding: var(--app-card-space, 12px) var(--app-card-space, 12px) 0;
+}
+
+/* 上游是 column-gap(只横向):纵向间距交给调用点的 gap-y-*,main 原来写成 gap 双轴,
+   调用点再写 gap-y 时会有覆盖关系不一致的隐患。main 现有三个使用点都是 flex-nowrap 单行,改过来无影响。 */
+.app-inline-gap {
+  column-gap: var(--app-space, 0.5rem) !important;
+}
+
+/* 停用的订阅 / 节点组卡片:底色按不透明度变淡、标题变灰、图标去色(上游 v0.1.500) */
+#app-content .card-inactive {
+  background-color: var(--color-base-100);
+}
+@supports (color: color-mix(in lab, red, red)) {
+  #app-content .card-inactive {
+    background-color: color-mix(in oklab, var(--color-base-100) var(--app-inactive-card-opacity, 55%), transparent);
+  }
+}
+#app-content .card-inactive .item-title {
+  color: var(--color-base-content);
+}
+@supports (color: color-mix(in lab, red, red)) {
+  #app-content .card-inactive .item-title {
+    color: color-mix(in srgb, var(--color-base-content) 68%, var(--color-base-100));
+  }
+}
+#app-content .card-inactive .item-icon {
+  filter: grayscale();
+}
+
+.app-inline-offset {
+  margin-left: var(--app-space, 0.5rem) !important;
+}
+
+@media screen and (min-width: 768px) {
+  .app-inline-offset-md {
+    margin-left: var(--app-space, 0.5rem) !important;
+  }
+}
+
+.is-window-resizing,
+.is-window-resizing * {
+  animation: none !important;
+  transition: none !important;
+}
+
+.is-window-resizing .card,
+.is-window-resizing .collapse,
+.is-window-resizing .sidebar,
+.is-window-resizing .nav-bar,
+.is-window-resizing .modal-box,
+.is-window-resizing .need-blur,
+.is-window-resizing .table thead,
+.is-window-resizing .table tbody::before,
+.is-window-resizing .dock,
+.is-window-resizing .ctrls-bar {
+  backdrop-filter: none !important;
+}
+
+.setting-item {
+  @apply border-base-300/80 flex items-center gap-2 border-b pb-1;
+  .setting-item-label {
+    @apply flex-1 text-sm font-medium;
+    svg {
+      @apply inline-block;
+    }
+  }
+}
+
+/* 侧边栏的产品标识:图片本身是给浅色底做的(深藏青墨迹 + 绿橙点缀)。深色主题(forest)
+   下整体反相再转 180 度色相——这是给深色模式翻图的老办法:深墨迹变浅,绿橙两个点缀色
+   转一圈基本回到原样(实测 #EC6837 → #EA6635)。 */
+/* 暗色主题下把自定义背景图压暗:面板本身已经是深色半透明,亮堂堂的图片垫在下面
+   会把整页衬得刺眼、文字也不好读。用 multiply 和一层半透明黑混合,图片整体暗下去,
+   不动内联的 background-image,亮色主题不受影响。 */
+/* 深色主题的底色对齐上游:上游在 daisyUI 的 forest 之上又覆盖了一层更偏藏青的配色
+   (base-100 #263449 / base-200 #1e293b / base-300 #131c2e),main 之前直接用 daisyUI 原版
+   forest(oklch 20.84% .008 17.911,偏棕灰),实测深色下卡片背景与上游明显不同。
+   这里只覆盖上游确实改过的那几个变量,其余(primary/secondary/accent…)保持 daisyUI 原值。 */
+/* 流量洞察的进站 / 出站色:所有主题默认取 primary / secondary(上游 v0.1.500),
+   森林主题在下面单独覆盖成 success / info。必须在 forest 块之前,同优先级后写的赢 */
+:root,
+[data-theme] {
+  --app-traffic-in: var(--color-primary);
+  --app-traffic-out: var(--color-secondary);
+}
+
+[data-theme='forest'] {
+  --color-base-100: #263449;
+  --color-base-200: #1e293b;
+  --color-base-300: #131c2e;
+  --color-base-content: #e5e7eb;
+  --color-neutral: #4a5d80;
+  --color-neutral-content: #faf5e4;
+  --app-divider-color: #505d70;
+  --app-green-control: #087052;
+  --app-traffic-in: var(--color-success);
+  --app-traffic-out: var(--color-info);
+}
+
+[data-theme='forest'] .custom-background {
+  background-color: rgb(0 0 0 / 0.65);
+  background-blend-mode: multiply;
+}
+
+[data-theme='forest'] .app-logo {
+  filter: invert(1) hue-rotate(180deg);
+}
+
+/* ===== v0.1.326-align-connections: 切换条 / join 组按钮 / 滚动条(规则取自 v0.1.326 实测) ===== */
+/* 切换条:字段档圆角 + neutral 9% 底色 + 无阴影。
+   --tab-corner-radius 定义在切换条自己身上(对齐上游 v0.1.488):页签和 v-segmented 滑动高亮
+   (--seg-r 取这个变量)共用同一个圆角,高亮不会比页签更圆 */
+#app-content .tabs-box,
+#app-content .ctrls-bar .tabs-box {
+  --tab-corner-radius: max(calc(var(--app-radius-field, 0.5rem) - 0.25rem), 0px);
+  border-radius: var(--app-radius-field, 0.5rem) !important;
+  background-color: color-mix(in oklab, var(--color-base-content) 9%, transparent);
+  box-shadow: none;
+}
+/* 切换条外圈 1px 描边(上游 v0.1.488 与卡片同一条 outline 规则;seg-copy 是滑动高亮的副本,不描边) */
+#app-content .tabs-box:not(.seg-copy) {
+  outline: 1px solid var(--app-card-border);
+  outline-offset: -1px;
+}
+/* join 组:子项先归零圆角,首尾项再带回两端圆角(特异性高于 .ctrls-bar .join-item) */
+#app-content .join.join > .join-item.join-item {
+  border-radius: 0 !important;
+}
+#app-content .join.join > .join-item.join-item:first-child {
+  border-top-left-radius: var(--app-radius-field, 0.5rem) !important;
+  border-bottom-left-radius: var(--app-radius-field, 0.5rem) !important;
+}
+#app-content .join.join > .join-item.join-item:last-child {
+  border-top-right-radius: var(--app-radius-field, 0.5rem) !important;
+  border-bottom-right-radius: var(--app-radius-field, 0.5rem) !important;
+}
+/* 紧挨输入框/下拉框的 join 按钮:白底 + 20% 边框 */
+#app-content .join:has(> .input, > .select, > .join-item .input) > .btn.join-item {
+  border: var(--border, 1px) solid color-mix(in oklab, var(--color-base-content) 20%, transparent);
+  background-color: var(--color-base-100);
+}
+
+/* ===== v0.1.326-align-settings-scroll: 设置页主滚动容器常驻滚动条轨道(v0.1.326 实测 overflow-y: scroll) ===== */
+#app-content .settings-menu ~ .flex-1.overflow-y-auto.overflow-y-auto {
+  overflow-y: scroll;
+}
+
+/* ===== modal-scroll-auto: 弹窗里的滚动区域内容超高才出现滚动条,不常驻轨道 ===== */
+.modal .overflow-y-auto,
+.modal-box .overflow-y-auto,
+dialog .overflow-y-auto,
+[role="dialog"] .overflow-y-auto,
+.modal .overflow-y-scroll,
+.modal-box .overflow-y-scroll,
+dialog .overflow-y-scroll,
+[role="dialog"] .overflow-y-scroll {
+  overflow-y: auto !important;
+}
+
+/* 代理页选中的节点卡片:自定义背景下 .bg-primary 会被压成 60% 透明(上面 custom-background 那组),
+   v0.1.337 的选中卡片是实心主题色(滑动高亮块画的,卡片自身透明),这里直接把选中卡片钉成实心主题色,
+   悬停也不再变浅 */
+#app-content .proxy-node-card-active {
+  background-color: var(--color-primary) !important;
+}
+
+/* 延时 / 带宽三档配色(对齐上游 v0.1.399):绿 / 橙黄 / 红;text-orange-500、bg-orange-500 一并指向橙黄色 */
+:root {
+  --app-latency-low: #00a96e;
+  --app-latency-medium: #f0b83f;
+  --app-latency-high: #f4606c;
+  --color-orange-500: var(--app-latency-medium);
+  /* 卡片 / 按钮 / 徽标的描边色。上游在 :root 里给了实色 #cbd2dc,浅色主题(emerald)、森林主题再改用
+     base-content 14%。main 原来只在规则里 var(--app-card-border) 却从没定义过它:整条 border 简写
+     变成「无效的计算值」,浏览器把 border-style 回退成 none、宽度回退成 0,于是所有非 link 按钮都没有
+     描边(比上游窄 2px),徽标用的还是 daisyUI 自己的浅灰描边。 */
+  --app-card-border: #cbd2dc;
+}
+
+[data-theme='emerald'],
+[data-theme='forest'] {
+  --app-card-border: color-mix(in srgb, var(--color-base-content) 14%, transparent);
+}
+
+/* 浅色主题(emerald)的 neutral 换成浅蓝灰,按钮 / 胶囊 / 页签 / 客户端顶栏文字更清楚(对齐上游 v0.1.396) */
+[data-theme='emerald'] {
+  --color-neutral: #bdcadd;
+  --color-neutral-content: #243247;
+}
+
+[data-theme='emerald'] .range {
+  --range-progress: var(--color-neutral);
+  --range-thumb: var(--color-neutral-content);
+}
+
+[data-theme='emerald'] .settings-menu-item-active,
+[data-theme='emerald'] .settings-menu-item:hover {
+  color: var(--color-neutral-content) !important;
+}
+
+[data-theme='emerald'] .btn-neutral.btn-outline:not(:hover, :active, :disabled, .btn-disabled, [disabled]) {
+  --btn-fg: var(--color-base-content);
+}
+
+/* 概览页的实时图小卡:最小高度 = 图 7rem + 三份卡片间距 + 边框;图区占满剩余高度,圆角跟面板,图画布铺满 */
+.app-overview-chart-card {
+  min-block-size: calc(7rem + 3 * var(--app-card-space, 12px) + 2px);
+  min-inline-size: 0;
+}
+.app-overview-chart-plot {
+  border-end-end-radius: var(--app-radius-panel, 1.25rem);
+  border-end-start-radius: var(--app-radius-panel, 1.25rem);
+  flex: 1;
+  min-block-size: 3rem;
+  position: relative;
+  overflow: hidden;
+}
+.app-overview-chart-plot > * {
+  height: 100%;
+  position: absolute;
+  inset: 0;
+}
+
+/* ===== v-segmented 滑动高亮(对齐上游 v0.1.477,见 directives/segmented.ts)===== */
+#app-content .seg:not(.seg-dock) {
+  position: relative;
+}
+#app-content .seg {
+  isolation: isolate;
+  --seg-r: var(--tab-corner-radius, var(--app-radius-panel, 1.25rem));
+  --seg-fg: var(--color-primary-content);
+}
+#app-content .seg-highlight {
+  z-index: 2;
+  color: var(--seg-fg);
+  pointer-events: none;
+  visibility: hidden;
+  top: 0;
+  left: 0;
+  overflow: clip;
+  background: var(--seg-bg, var(--color-primary)) !important;
+  border: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  display: block !important;
+  position: absolute !important;
+}
+#app-content .seg.seg-animate > .seg-highlight {
+  transition: clip-path 0.25s var(--ease-drawer, cubic-bezier(0.32, 0.72, 0, 1));
+}
+#app-content .seg.seg-instant > .seg-highlight {
+  transition: none;
+}
+#app-content .seg-copy {
+  pointer-events: none;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  border: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  position: absolute !important;
+  overflow: visible !important;
+  -webkit-mask-image: none !important;
+  mask-image: none !important;
+}
+#app-content .seg-copy > *,
+#app-content .seg-copy-menu > li > * {
+  white-space: nowrap;
+  box-shadow: none !important;
+  color: var(--seg-fg) !important;
+  background: transparent !important;
+  transition: none !important;
+}
+#app-content .seg-clipped .seg-on {
+  box-shadow: none !important;
+  background: transparent !important;
+}
+#app-content .seg-clipped.seg-tabs > .tab-active,
+#app-content .seg-clipped.seg-menu > li:not(.seg-highlight) > .menu-active {
+  color: inherit !important;
+}
+#app-content .seg-clipped.seg-card > .seg-on .text-primary-content {
+  color: var(--color-base-content);
+}
+#app-content .seg-clipped.seg-card > .seg-on .fill-primary-content {
+  fill: var(--color-base-content);
+}
+#app-content
+  .seg-copy-card
+  :is(.text-base-content, .text-primary-content, [class*='text-base-content/']):not(
+    .latency-tag,
+    .latency-tag *
+  ) {
+  color: var(--seg-fg);
+}
+#app-content .seg-copy-card .fill-base-content,
+#app-content .seg-copy-card .fill-primary-content {
+  fill: var(--seg-fg);
+}
+#app-content .seg-dock::before {
+  content: '';
+  z-index: 0;
+  width: var(--seg-w, 0px);
+  height: var(--seg-h, 0px);
+  border-radius: var(--seg-r, var(--app-radius-panel, 1.25rem));
+  background-color: var(--seg-bg, var(--color-primary));
+  opacity: var(--seg-o, 0);
+  transform: translate(var(--seg-x, 0px), var(--seg-y, 0px));
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+#app-content .seg.seg-animate.seg-dock::before {
+  transition: transform 0.25s var(--ease-drawer, cubic-bezier(0.32, 0.72, 0, 1));
+}
+#app-content .seg.seg-instant.seg-dock::before {
+  transition: none;
+}
+#app-content .seg-tabs > :not(.seg-highlight),
+#app-content .seg-dock > *,
+#app-content .seg-menu > li:not(.seg-highlight) > * {
+  z-index: 1;
+  position: relative;
+}
+#app-content .seg-tabs > .tab,
+#app-content .seg-menu > li > * {
+  transition: none;
+}
+#app-content .seg-menu {
+  --seg-r: var(--app-radius-nav, 0.875rem);
+  --seg-bg: var(--color-neutral);
+  --seg-fg: var(--color-neutral-content);
+}
+#app-content .seg-card {
+  --seg-r: var(--app-radius-card, 1.25rem);
+}
+#app-content .seg-card .proxy-node-card > * {
+  z-index: 1;
+  position: relative;
+}
+@media (prefers-reduced-motion: reduce) {
+  #app-content .seg.seg-animate > .seg-highlight,
+  #app-content .seg.seg-animate.seg-dock::before {
+    transition-duration: 0.15s;
+  }
+}
+
+/* ===== 移动端底部导航(对齐上游 v0.1.477:胶囊形悬浮 dock,选中项由 v-segmented 的 dock 变体滑动高亮)===== */
+#app-content .mobile-bottom-nav {
+  --mobile-nav-height: 64px;
+  --mobile-nav-inset: 6px;
+  --mobile-nav-solid: var(--color-base-100);
+  --mobile-nav-surface: color-mix(in srgb, var(--color-base-100) 76%, transparent);
+  --mobile-nav-border: color-mix(in srgb, var(--color-base-content) 14%, transparent);
+  --mobile-nav-idle: color-mix(in srgb, var(--color-base-content) 72%, transparent);
+  --mobile-nav-shadow:
+    0 8px 24px #00000021,
+    inset 0 1px 0 #ffffff8c;
+  right: calc(20px + env(safe-area-inset-right, 0px));
+  bottom: calc(var(--app-card-space, 12px) + env(safe-area-inset-bottom, 0px));
+  left: calc(20px + env(safe-area-inset-left, 0px));
+  z-index: 30;
+  width: auto;
+  max-width: 34rem;
+  height: var(--mobile-nav-height);
+  padding: calc(var(--mobile-nav-inset) - 1px);
+  border: 1px solid var(--mobile-nav-border);
+  border-radius: calc(var(--mobile-nav-height) / 2);
+  background-color: var(--mobile-nav-surface);
+  box-shadow: var(--mobile-nav-shadow);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  backdrop-filter: blur(18px) saturate(1.35);
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  align-items: center;
+  margin-inline: auto;
+  display: grid;
+  position: absolute;
+}
+body[data-theme='forest'] #app-content .mobile-bottom-nav {
+  --mobile-nav-surface: color-mix(in srgb, var(--color-base-100) 84%, transparent);
+  --mobile-nav-border: #94a3b84d;
+  --mobile-nav-idle: #cbd5e1;
+  --mobile-nav-shadow:
+    0 10px 28px #0000006b,
+    inset 0 1px 0 #ffffff1f;
+}
+[data-theme='emerald'] #app-content .mobile-bottom-nav {
+  border-color: var(--app-card-border);
+}
+#app-content .mobile-bottom-nav.seg-dock {
+  --seg-r: calc(var(--mobile-nav-height) / 2 - var(--mobile-nav-inset));
+  --seg-bg: var(--color-neutral);
+  --seg-fg: var(--color-neutral-content);
+}
+#app-content .mobile-bottom-nav > button {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  height: calc(var(--mobile-nav-height) - 2 * var(--mobile-nav-inset));
+  border-radius: var(--seg-r);
+  color: var(--mobile-nav-idle);
+  transition:
+    transform 0.16s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color 0.15s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 3px;
+  margin: 0;
+  padding: 6px 0;
+  display: flex;
+}
+#app-content .mobile-bottom-nav > .dock-active {
+  color: var(--seg-fg);
+}
+#app-content .mobile-bottom-nav .mobile-bottom-nav-icon {
+  flex-shrink: 0;
+  width: 21px;
+  height: 21px;
+}
+#app-content .mobile-bottom-nav .dock-label {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 15px;
+  overflow: hidden;
+}
+#app-content .mobile-bottom-nav > .dock-active .dock-label {
+  font-weight: 700;
+}
+#app-content .mobile-bottom-nav > button::after {
+  content: none;
+}
+#app-content .mobile-bottom-nav > button:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -3px;
+}
+#app-content .mobile-bottom-nav > button:active:not(:focus-visible) {
+  transform: scale(0.97);
+}
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  #app-content .mobile-bottom-nav {
+    background-color: var(--mobile-nav-solid);
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  #app-content .mobile-bottom-nav {
+    background-color: var(--mobile-nav-solid);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #app-content .mobile-bottom-nav > button,
+  #app-content .mobile-bottom-nav.seg.seg-animate::before {
+    transition: none;
+  }
+  #app-content .mobile-bottom-nav > button:active {
+    transform: none;
+  }
+}
+
+/* 下拉框的箭头:细线条的 V 形(与上游 v0.1.488 一致),位置由 --app-select-chevron-inset 控制,
+   窄屏的排序菜单会把它收紧。多选框和禁用状态沿用各自的颜色 */
+#app-content select.select:not([multiple]) {
+  --app-select-chevron-color: var(--app-text-subtle, currentColor);
+}
+@supports (color: color-mix(in lab, red, red)) {
+  #app-content select.select:not([multiple]) {
+    --app-select-chevron-color: var(
+      --app-text-subtle,
+      color-mix(in oklab, currentColor 40%, transparent)
+    );
+  }
+}
+#app-content select.select:not([multiple]) {
+  --app-select-chevron-half: 0.275rem;
+  background-image:
+    linear-gradient(
+      45deg,
+      transparent 40%,
+      var(--app-select-chevron-color) 45% 55%,
+      transparent 60%
+    ),
+    linear-gradient(
+      -45deg,
+      transparent 40%,
+      var(--app-select-chevron-color) 45% 55%,
+      transparent 60%
+    );
+  background-size: var(--app-select-chevron-half) var(--app-select-chevron-half);
+  background-position:
+    right calc(var(--app-select-chevron-inset, 0.75rem) + var(--app-select-chevron-half)) center,
+    right var(--app-select-chevron-inset, 0.75rem) center;
+}
+#app-content select.select:disabled:not([multiple]) {
+  --app-select-chevron-color: currentColor;
+}
+@supports (color: color-mix(in lab, red, red)) {
+  #app-content select.select:disabled:not([multiple]) {
+    --app-select-chevron-color: color-mix(in oklab, currentColor 40%, transparent);
+  }
+}
+
+/* ===== 系统提示铃铛(上游 v0.1.499/500)=====
+   铃铛按钮、右上角数字徽标用到的 --app-alert-* 色变量和 system-alert-trigger / count 类。
+   main 之前只有对话框里的 icon / badge 类,这些缺失导致铃铛按钮没有底色、徽标没有背景。
+   数值取自上游 v0.1.500 的 dist CSS:浅色主题一套,深色主题(dark / forest 等)另一套。 */
+:root,
+[data-theme] {
+  --app-alert-warning-fg: #a14907;
+  --app-alert-warning-bg: #d9770624;
+  --app-alert-warning-bg-hover: #d9770638;
+  --app-alert-warning-border: #b453094d;
+  --app-alert-warning-badge-bg: #b45309;
+  --app-alert-warning-badge-fg: #fff;
+  --app-alert-error-fg: #b91c1c;
+  --app-alert-error-bg: #dc26261f;
+  --app-alert-error-bg-hover: #dc262633;
+  --app-alert-error-border: #b91c1c47;
+  --app-alert-error-badge-bg: #dc2626;
+  --app-alert-error-badge-fg: #fff;
+}
+:is(
+    [data-theme='dark'],
+    [data-theme='dark-legacy'],
+    [data-theme='synthwave'],
+    [data-theme='halloween'],
+    [data-theme='forest'],
+    [data-theme='aqua'],
+    [data-theme='black'],
+    [data-theme='luxury'],
+    [data-theme='dracula'],
+    [data-theme='business'],
+    [data-theme='night'],
+    [data-theme='coffee'],
+    [data-theme='dim'],
+    [data-theme='sunset'],
+    [data-theme='abyss'],
+    [data-theme='silk']
+  ) {
+  --app-alert-warning-fg: #fbbf24;
+  --app-alert-warning-bg: #fbbf2429;
+  --app-alert-warning-bg-hover: #fbbf243d;
+  --app-alert-warning-border: #fbbf2457;
+  --app-alert-warning-badge-bg: #f59e0b;
+  --app-alert-warning-badge-fg: #1c1917;
+  --app-alert-error-fg: #fca5a5;
+  --app-alert-error-bg: #f8717129;
+  --app-alert-error-bg-hover: #f871713d;
+  --app-alert-error-border: #f871715c;
+  --app-alert-error-badge-bg: #dc2626;
+  --app-alert-error-badge-fg: #fff;
+}
+.system-alert-trigger-error {
+  --system-alert-fg: var(--app-alert-error-fg);
+  --system-alert-bg: var(--app-alert-error-bg);
+  --system-alert-bg-hover: var(--app-alert-error-bg-hover);
+  --system-alert-border: var(--app-alert-error-border);
+}
+.system-alert-trigger-warning {
+  --system-alert-fg: var(--app-alert-warning-fg);
+  --system-alert-bg: var(--app-alert-warning-bg);
+  --system-alert-bg-hover: var(--app-alert-warning-bg-hover);
+  --system-alert-border: var(--app-alert-warning-border);
+}
+.system-alert-trigger:not(:disabled, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  background-color: var(--system-alert-bg);
+  border-color: var(--system-alert-border);
+}
+.system-alert-trigger:is(:focus-visible, :active):not(:disabled, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  background-color: var(--system-alert-bg-hover);
+  border-color: var(--system-alert-border);
+}
+.system-alert-trigger:hover:not(:disabled, :active, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  border-color: var(--system-alert-border);
+  background-color: var(--system-alert-bg-hover) !important;
+}
+.system-alert-count-error {
+  background-color: var(--app-alert-error-badge-bg);
+  color: var(--app-alert-error-badge-fg);
+}
+.system-alert-count-warning {
+  background-color: var(--app-alert-warning-badge-bg);
+  color: var(--app-alert-warning-badge-fg);
+}
+/* 系统提示对话框里的等级图标和等级徽标(上游 v0.1.500):颜色取 --app-alert-* 变量。
+   徽标要 !important:面板开了背景图时 custom-background 会把所有 .badge 刷成半透明 base-200,
+   不加权重浅红 / 浅橙底就被盖掉变成无底色 */
+.system-alert-icon-warning {
+  color: var(--app-alert-warning-fg);
+}
+.system-alert-icon-error {
+  color: var(--app-alert-error-fg);
+}
+#app-content .badge.system-alert-badge-warning,
+.badge.system-alert-badge-warning {
+  color: var(--app-alert-warning-fg) !important;
+  background-color: var(--app-alert-warning-bg) !important;
+  border: 1px solid var(--app-alert-warning-border) !important;
+}
+#app-content .badge.system-alert-badge-error,
+.badge.system-alert-badge-error {
+  color: var(--app-alert-error-fg) !important;
+  background-color: var(--app-alert-error-bg) !important;
+  border: 1px solid var(--app-alert-error-border) !important;
+}
+
+/* ---- 主题色与分隔线(对齐上游 v0.1.500) ---- */
+:root,
+[data-theme] {
+  --color-warning: var(--app-latency-medium);
+}
+[data-theme='emerald'] {
+  --app-light-green-control: oklch(76.662% 0.135 153.45);
+}
+:is([data-theme='emerald'], [data-theme='forest']) {
+  --color-primary: var(--color-success);
+  --color-primary-content: var(--color-success-content);
+  --app-toolbar-border: color-mix(in srgb, var(--color-base-content) 14%, transparent);
+}
+[data-theme='emerald'] {
+  --app-divider-color: var(--app-toolbar-border);
+}
+[data-theme='emerald'] .tabs {
+  --color-primary: var(--app-light-green-control);
+  --color-primary-content: oklch(33.387% 0.04 162.24);
+}
+[data-theme='emerald'] :is(.seg-card, .proxy-node-card-active, .btn-primary:not(.btn-outline, .btn-soft, .btn-ghost, .btn-link)) {
+  --color-primary: var(--app-light-green-control);
+}
+[data-theme='forest'] :is(.tabs, .btn-primary:not(.btn-outline, .btn-soft, .btn-ghost, .btn-link)) {
+  --color-primary: var(--app-green-control);
+}
+:is([data-theme='emerald'], [data-theme='forest'])
+  #app-content
+  :is(.setting-item, hr, :is(.border-t, .border-b)[class*='border-base-'], :is(.divide-y, .divide-x)[class*='divide-base-'] > :not(:last-child)) {
+  border-color: var(--app-divider-color);
+}
+:is([data-theme='emerald'], [data-theme='forest']) #app-content .before\:border-t[class*='before:border-base-']::before,
+:is([data-theme='emerald'], [data-theme='forest']) #app-content .after\:border-b[class*='after:border-base-']::after {
+  border-color: var(--app-divider-color);
+}
+
+/* 告警铃铛带底色和边框:要压过通用的 ghost 圆按钮透明样式 */
+#app-content .btn.btn-ghost.btn-circle.system-alert-trigger:not(:disabled, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  background-color: var(--system-alert-bg);
+  border-color: var(--system-alert-border);
+}
+#app-content .btn.btn-ghost.btn-circle.system-alert-trigger:is(:focus-visible, :active):not(:disabled, [aria-disabled='true']),
+body[data-theme] #app-content .btn.btn-ghost.btn-circle.system-alert-trigger:hover:not(:disabled, :active, [aria-disabled='true']) {
+  color: var(--system-alert-fg);
+  background-color: var(--system-alert-bg-hover) !important;
+  border-color: var(--system-alert-border);
+}

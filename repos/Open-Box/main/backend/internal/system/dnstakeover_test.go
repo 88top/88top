@@ -513,6 +513,59 @@ func TestRestoreUsesBackup(t *testing.T) {
 	}
 }
 
+// 没有备份时只精确摘掉我们写进去的那一条,别的一概不碰——包括 noresolv。
+// 与上游 restoreDnsTakeover 的无备份分支同一语义:幂等撤销,不替用户补上游、不改他的 noresolv。
+func TestRestoreWithoutBackupOnlyStripsOurEntry(t *testing.T) {
+	fx := newFixture(t)
+	fx.fake.Servers = []string{"127.0.0.1#7853"}
+	fx.fake.Noresolv = "1"
+	if err := fx.tk.Revert(context.Background()); err != nil {
+		t.Fatalf("Revert 失败: %v", err)
+	}
+	if len(fx.fake.Servers) != 0 {
+		t.Fatalf("我们那一条该摘掉,现在是 %v", fx.fake.Servers)
+	}
+	if fx.fake.Noresolv != "1" {
+		t.Fatalf("没有备份时不该动 noresolv,现在是 %q", fx.fake.Noresolv)
+	}
+}
+
+// 反过来:用户自己还有别的上游时,noresolv 一个字不碰——那可能是他自己设的,不是我们的残留。
+func TestRestoreWithoutBackupKeepsNoresolvWhenUserUpstreamLeft(t *testing.T) {
+	fx := newFixture(t)
+	fx.fake.Servers = []string{"223.5.5.5", "127.0.0.1#7853"}
+	fx.fake.Noresolv = "1"
+	if err := fx.tk.Revert(context.Background()); err != nil {
+		t.Fatalf("Revert 失败: %v", err)
+	}
+	if fx.fake.Noresolv != "1" {
+		t.Fatalf("还有用户自己的上游时不该动 noresolv,现在是 %q", fx.fake.Noresolv)
+	}
+}
+
+// 有备份 = 整表按备份回放,接管期间别人往 uci 里加的东西一并清掉。
+// 这是上游 restoreDnsTakeover 的取舍:「停用/卸载之后等于安装前」优先于「保住接管期间的新增」。
+// 测试把这个取舍钉住——以后谁再改成并集,这里会红。
+func TestRestoreReplaysBackupOnly(t *testing.T) {
+	fx := newFixture(t)
+	if _, err := fx.tk.ApplyWith(context.Background(), TakeoverInput{Mode: "dnsmasq"}); err != nil {
+		t.Fatalf("接管失败: %v", err)
+	}
+	// 接管之后:外部脚本删掉我们的条目、加了两条公共 DNS,把 resolv.conf 兜底也关了
+	fx.fake.Servers = []string{"223.5.5.5", "119.29.29.29"}
+	fx.fake.Noresolv = "1"
+	fx.fake.ResolvFile = "/dev/null"
+	if err := fx.tk.Revert(context.Background()); err != nil {
+		t.Fatalf("Revert 失败: %v", err)
+	}
+	if got := strings.Join(fx.fake.Servers, " "); got != "" {
+		t.Fatalf("备份里没有上游,整表回放之后就该是空的,现在是 %q", got)
+	}
+	if fx.fake.Noresolv != "" {
+		t.Fatalf("备份里没有 noresolv,回放之后该删掉,现在是 %q", fx.fake.Noresolv)
+	}
+}
+
 // 不是 OpenWrt 就没有 dnsmasq 接管这回事。
 func TestTakeoverUnsupportedOffOpenWrt(t *testing.T) {
 	fx := newFixture(t, "1.1.1.1")

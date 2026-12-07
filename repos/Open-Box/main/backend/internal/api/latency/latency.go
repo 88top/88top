@@ -20,14 +20,16 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
 	"github.com/timeflysoon/Open-Box/backend/internal/latencyhistory"
 	"github.com/timeflysoon/Open-Box/backend/internal/probe"
+	"github.com/timeflysoon/Open-Box/backend/internal/profile"
 	"github.com/timeflysoon/Open-Box/backend/internal/singbox"
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
 )
 
 const (
-	maxBody        = 16 << 20
-	defaultTestURL = "https://www.gstatic.com/generate_204"
+	maxBody = 16 << 20
+	// 与档案默认值同源(上游 engine/test-url.mjs 的 DEFAULT_TEST_URL 是 HTTP,协议原样保留)。
+	defaultTestURL = profile.DefaultTestURL
 	chainProbeTag  = "ob-chain-probe"
 )
 
@@ -120,8 +122,9 @@ func fail(w http.ResponseWriter, err error, what string) {
 		httpx.Error(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, probe.ErrNoSingBox):
 		httpx.Error(w, http.StatusServiceUnavailable, "找不到 sing-box 可执行文件,无法测速")
-	case errors.Is(err, subs.ErrNoLogin):
-		httpx.Error(w, http.StatusNotImplemented, err.Error())
+	// 登录来源的错误(站点报错、凭据失效、loginId 不认)与订阅预览一样回 400
+	case subs.IsLoginError(err):
+		httpx.Error(w, http.StatusBadRequest, err.Error())
 	case errors.As(err, &ce):
 		httpx.Error(w, http.StatusBadRequest, ce.Message)
 	case errors.As(err, &ie):

@@ -1278,7 +1278,9 @@ func (t *DNSTakeover) restoreLocked(ctx context.Context) (bool, error) {
 	hasBackup := fileExists(bp)
 	run := func() error {
 		if hasBackup {
-			// 有备份 = Open-Box 确实接管过 dnsmasq:整段清空后按备份重建,恢复到接管前状态
+			// 有备份 = Open-Box 确实接管过 dnsmasq:整段清空后按备份重建,恢复到接管前状态。
+			// 与上游 restoreDnsTakeover 同一语义:只重放备份,不掺此刻 uci 里的新增条目——
+			// 「卸载/停用后等于安装前」才是这里的取舍,接管期间别人加的上游随整表重建一起消失。
 			_, _ = t.exec(ctx, "uci", "-q", "delete", "dhcp.@dnsmasq[0].server")
 			_, _ = t.exec(ctx, "uci", "-q", "delete", "dhcp.@dnsmasq[0].noresolv")
 			text, _ := readIfExists(bp)

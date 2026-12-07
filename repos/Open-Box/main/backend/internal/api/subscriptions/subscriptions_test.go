@@ -177,7 +177,7 @@ func TestCreateValidation(t *testing.T) {
 		{"autoUpdate 缺 enabled", map[string]any{"name": "x", "url": "https://a.example/sub", "autoUpdate": map[string]any{"days": 1, "hour": 1}}, 400},
 		{"nodeDns 不是 https", map[string]any{"name": "x", "url": "https://a.example/sub", "nodeDns": map[string]any{"url": "http://1.1.1.1/dns"}}, 400},
 		{"nodeDns 域名缺 bootstrap", map[string]any{"name": "x", "url": "https://a.example/sub", "nodeDns": map[string]any{"url": "https://dns.example/q"}}, 400},
-		{"登录来源", map[string]any{"name": "x", "loginId": "abc"}, 501},
+		{"登录来源", map[string]any{"name": "x", "loginId": "abc"}, 400},
 		{"订阅服务器 404", map[string]any{"name": "x", "url": "https://nope.example/"}, 502},
 		{"内容里没有可用节点", map[string]any{"name": "x", "url": "https://empty.example/"}, 400},
 		{"不是 JSON", "not json", 400},
@@ -450,7 +450,7 @@ func TestReorderAndDelete(t *testing.T) {
 
 func TestLoginAndMethods(t *testing.T) {
 	e := newEnv(t)
-	if code, m := e.do("POST", "/api/openbox/subscriptions/login", map[string]any{"url": "https://x", "username": "u", "password": "p"}); code != 501 || m["error"] == nil {
+	if code, m := e.do("POST", "/api/openbox/subscriptions/login", map[string]any{"url": "https://x", "username": "u", "password": "p"}); code != 400 || m["error"] == nil {
 		t.Fatal(code, m)
 	}
 	if code, _ := e.do("GET", "/api/openbox/subscriptions/preview", nil); code != 405 {
@@ -688,9 +688,9 @@ func TestNodeShareBadInput(t *testing.T) {
 			t.Errorf("%s: %d %v", name, code, m)
 		}
 	}
-	// 登录来源与预览一致:501
-	if code, _ := e.do("POST", path, map[string]any{"loginId": "x", "originalTag": "A"}); code != 501 {
-		t.Errorf("登录来源应 501,得到 %d", code)
+	// 登录来源与预览一致:400(上游 /login、/preview 的 catch 都是 400)
+	if code, _ := e.do("POST", path, map[string]any{"loginId": "x", "originalTag": "A"}); code != 400 {
+		t.Errorf("登录来源应 400,得到 %d", code)
 	}
 	if code, _ := e.do("GET", path, nil); code != 405 {
 		t.Errorf("GET 应 405,得到 %d", code)
@@ -709,5 +709,68 @@ func TestNodeShareUnencodableIs400(t *testing.T) {
 	code, m := e.do("POST", "/api/openbox/subscriptions/node-share", map[string]any{"url": "https://a", "originalTag": "NoID", "renameOptions": map[string]any{"enabled": false}})
 	if code != 400 || m["error"] == nil || !strings.Contains(m["error"].(string), "uuid") {
 		t.Fatalf("%d %v", code, m)
+	}
+}
+
+// 预览把订阅原文 dns 段里的解析器带回来(上游 detectedNodeDns),保存时按 nodeDnsAuto 記「自动还是手填」。
+func TestPreviewDetectedNodeDNSAndAutoFlag(t *testing.T) {
+	e := newEnv(t)
+	clash := `dns:
+  proxy-server-nameserver:
+    - https://doh.pub/dns-query
+  default-nameserver:
+    - 223.5.5.5
+proxies:
+  - name: a
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: x
+`
+	e.pages["https://sub.example.com/x"] = clash
+
+	code, m := e.do("POST", "/api/openbox/subscriptions/preview", map[string]any{"url": "https://sub.example.com/x"})
+	if code != 200 {
+		t.Fatalf("preview: %d %v", code, m)
+	}
+	detected, _ := m["detectedNodeDns"].(map[string]any)
+	if detected == nil || detected["url"] != "https://doh.pub/dns-query" || detected["bootstrap"] != "223.5.5.5" {
+		t.Fatalf("detectedNodeDns = %v", m["detectedNodeDns"])
+	}
+
+	// 带着 auto 保存:记录里 nodeDnsAuto 为 true
+	e.create(t, "auto", "https://sub.example.com/x", map[string]any{"nodeDns": detected, "nodeDnsAuto": true})
+	recs := e.list(t)
+	if got := recs[0]["nodeDnsAuto"]; got != true {
+		t.Fatalf("nodeDnsAuto = %v, want true", got)
+	}
+
+	// 手填(不带 nodeDnsAuto):false
+	code, m = e.do("POST", "/api/openbox/subscriptions", map[string]any{
+		"name": "manual", "url": "https://sub.example.com/x",
+		"renameOptions": map[string]any{"enabled": false},
+		"nodeDns":       map[string]any{"url": "https://1.1.1.1/dns-query"},
+	})
+	if code != 200 {
+		t.Fatalf("create manual: %d %v", code, m)
+	}
+	recs = e.list(t)
+	for _, r := range recs {
+		if r["name"] == "manual" {
+			if got := r["nodeDnsAuto"]; got != false {
+				t.Fatalf("手填的 nodeDnsAuto = %v, want false", got)
+			}
+		}
+	}
+
+	// 链接订阅没有 dns 段:不带 detectedNodeDns
+	e.pages["https://sub.example.com/links"] = links("A")
+	code, m = e.do("POST", "/api/openbox/subscriptions/preview", map[string]any{"url": "https://sub.example.com/links"})
+	if code != 200 {
+		t.Fatalf("preview links: %d %v", code, m)
+	}
+	if v, has := m["detectedNodeDns"]; has && v != nil {
+		t.Fatalf("链接订阅不该有 detectedNodeDns: %v", v)
 	}
 }

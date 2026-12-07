@@ -1,0 +1,391 @@
+<template>
+  <!-- DNS 重写:布局和域名过滤卡统一;规则存在档案 dns.rewrite 里 -->
+  <div class="card bg-base-100 border-base-300/60 border">
+    <div class="card-body gap-3 p-4 text-sm">
+      <div class="flex flex-col gap-1">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-base font-semibold">{{ $t('dnsRewriteTitle') }}</h2>
+            <input
+              type="checkbox"
+              class="toggle toggle-sm shrink-0"
+              :aria-label="$t('dnsRewriteTitle')"
+              :checked="rewriteEnabled"
+              :disabled="saving || busy"
+              @change="toggleMaster"
+            />
+            <span
+              class="badge badge-sm"
+              :class="rewriteEnabled ? 'badge-success' : ''"
+            >{{ $t(rewriteEnabled ? 'dfEnabled' : 'dfDisabled') }}</span>
+          </div>
+          <div class="flex shrink-0 items-center app-inline-gap">
+            <button
+              v-tip="$t('dnsRewriteRestore')"
+              type="button"
+              class="btn btn-ghost btn-square btn-sm"
+              :disabled="saving"
+              :aria-label="$t('dnsRewriteRestore')"
+              @click="showRestore = true"
+            >
+              <ArrowUturnLeftIcon class="h-4 w-4" />
+            </button>
+            <button
+              v-tip="$t('dnsRewriteAdd')"
+              type="button"
+              class="btn btn-primary btn-sm btn-square"
+              :disabled="saving"
+              :aria-label="$t('dnsRewriteAdd')"
+              @click="openEditor(null)"
+            >
+              <PlusIcon class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+        <p class="text-base-content/60 text-xs leading-relaxed">{{ $t('dnsRewriteDescription') }}</p>
+      </div>
+
+      <p
+        v-if="!rules.length"
+        class="text-base-content/50 text-xs"
+      >{{ $t('dnsRewriteEmpty') }}</p>
+      <!-- 规则一行一条,分割线分开,不再套一层卡片 -->
+      <div
+        v-else
+        class="divide-base-content/10 divide-y"
+      >
+        <div
+          v-for="rule in rules"
+          :key="rule.id"
+          class="flex items-center gap-2 py-2 first:pt-0 last:pb-0"
+          :class="rule.enabled === false && 'opacity-50'"
+        >
+          <input
+            type="checkbox"
+            class="toggle toggle-sm shrink-0"
+            :checked="rule.enabled !== false"
+            :disabled="saving"
+            @change="toggleRule(rule, ($event.target as HTMLInputElement).checked)"
+          />
+          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 font-mono text-xs">
+            <span class="truncate">{{ rule.source }}</span>
+            <span class="text-base-content/50">→</span>
+            <span class="truncate">{{ targetText(rule) }}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-square btn-xs"
+            :aria-label="$t('groupEdit')"
+            @click="openEditor(rule)"
+          >
+            <PencilSquareIcon class="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-square btn-xs hover:text-error"
+            :aria-label="$t('delete')"
+            @click="askDelete(rule)"
+          >
+            <TrashIcon class="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+      <p class="text-base-content/50 text-xs">{{ $t('dnsRewriteNote') }}</p>
+    </div>
+
+    <DialogWrapper
+      v-model="showRestore"
+      :title="$t('dnsRewriteRestore')"
+    >
+      <div class="flex flex-col gap-3">
+        <p class="text-sm">{{ $t('dnsRewriteRestoreConfirm') }}</p>
+      </div>
+      <template #footer>
+        <button
+          type="button"
+          class="btn btn-sm"
+          @click="showRestore = false"
+        >
+          {{ $t('cancel') }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-error"
+          :disabled="saving"
+          @click="restoreDefaults"
+        >
+          <span
+            v-if="saving"
+            class="loading loading-spinner loading-xs"
+          />
+          {{ $t('confirm') }}
+        </button>
+      </template>
+    </DialogWrapper>
+
+    <DialogWrapper
+      v-model="showEditor"
+      :title="$t(editing ? 'dnsRewriteEditTitle' : 'dnsRewriteAddTitle')"
+      box-class="w-full max-w-lg"
+    >
+      <div
+        v-if="draft"
+        class="flex flex-col gap-3"
+      >
+        <div class="flex flex-col gap-1">
+          <label class="text-xs font-medium">{{ $t('dnsRewriteSource') }}</label>
+          <input
+            v-model="draft.source"
+            type="text"
+            class="input input-sm w-full font-mono"
+            placeholder="services.googleapis.cn / *.example.com"
+          />
+          <p class="text-base-content/50 text-xs">{{ $t('dnsRewriteSourceHint') }}</p>
+        </div>
+        <div class="flex flex-col gap-1">
+          <label class="text-xs font-medium">{{ $t('dnsRewriteTarget') }}</label>
+          <div
+            role="tablist"
+            v-segmented
+            class="tabs-box tabs tabs-xs w-fit"
+          >
+            <a
+              role="tab"
+              :class="['tab', draft.kind === 'domain' && 'tab-active']"
+              @click="draft.kind = 'domain'"
+            >{{ $t('dnsRewriteKindDomain') }}</a>
+            <a
+              role="tab"
+              :class="['tab', draft.kind === 'ip' && 'tab-active']"
+              @click="draft.kind = 'ip'"
+            >{{ $t('dnsRewriteKindIp') }}</a>
+          </div>
+          <input
+            v-if="draft.kind === 'domain'"
+            v-model="draft.domain"
+            type="text"
+            class="input input-sm w-full font-mono"
+            placeholder="services.googleapis.com / *.googleapis.com"
+          />
+          <!-- 与上游一致:固定 IP 用公共 TagInput(单行标签输入,空白 / 逗号 / 分号都能分隔) -->
+          <TagInput
+            v-else
+            ref="addressInput"
+            v-model="draft.addresses"
+            :label="$t('dnsRewriteKindIp')"
+            :separator="ADDRESS_SEPARATOR"
+            placeholder="192.168.3.1, 2001:db8::1"
+          />
+          <p class="text-base-content/50 text-xs">{{ $t(draft.kind === 'domain' ? 'dnsRewriteDomainHint' : 'dnsRewriteIpHint') }}</p>
+        </div>
+      </div>
+      <template #footer>
+        <button
+          type="button"
+          class="btn btn-sm"
+          @click="showEditor = false"
+        >
+          {{ $t('cancel') }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="saving"
+          @click="saveDraft"
+        >
+          <span
+            v-if="saving"
+            class="loading loading-spinner loading-xs"
+          />
+          {{ $t('subscriptionSave') }}
+        </button>
+      </template>
+    </DialogWrapper>
+
+    <DialogWrapper
+      v-model="showDelete"
+      :title="$t('dnsRewriteDeleteTitle')"
+    >
+      <div class="flex flex-col gap-4">
+        <p class="text-sm">{{ $t('dnsRewriteDeleteConfirm', { source: pendingDelete?.source || '' }) }}</p>
+      </div>
+      <template #footer>
+        <button
+          type="button"
+          class="btn btn-sm"
+          @click="showDelete = false"
+        >
+          {{ $t('cancel') }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-error btn-sm"
+          :disabled="saving"
+          @click="confirmDelete"
+        >
+          {{ $t('confirm') }}
+        </button>
+      </template>
+    </DialogWrapper>
+  </div>
+</template>
+
+<script setup lang="ts">
+import type { OpenboxDnsRewriteRule, OpenboxProfile } from '@/api/openbox'
+import { fetchDnsRewriteDefaults } from '@/api/openbox'
+import DialogWrapper from '@/components/common/DialogWrapper.vue'
+import TagInput from '@/components/common/TagInput.vue'
+import { showNotification } from '@/helper/notification'
+import { ADDRESS_SEPARATOR } from '@/helper/tagInput'
+import { ArrowUturnLeftIcon, PencilSquareIcon, PlusIcon, TrashIcon } from '@heroicons/vue/24/outline'
+import { computed, ref } from 'vue'
+
+const props = defineProps<{
+  profile: OpenboxProfile
+  patchProfile: (patch: Record<string, unknown>) => Promise<OpenboxProfile>
+  busy?: boolean
+}>()
+
+const rules = computed<OpenboxDnsRewriteRule[]>(() => props.profile.dns?.rewrite?.rules ?? [])
+const rewriteEnabled = computed(() => props.profile.dns?.rewrite?.enabled !== false)
+const saving = ref(false)
+
+const targetText = (rule: OpenboxDnsRewriteRule) => (rule.domain ? rule.domain : (rule.addresses ?? []).join(', '))
+
+const notifyError = (err: unknown) =>
+  showNotification({ content: 'routingSaveFailed', params: { message: err instanceof Error ? err.message : String(err) }, type: 'alert-error' })
+
+// 增删规则、改源域名、启停会改内核的 DNS 规则(按「启用的源域名」生成),后台自动重新生成并生效;
+// 只改目标(域名 / IP)是面板侧的重写服务在做,两秒内自己生效。两种提示文案不同
+const needsRestart = (before: OpenboxDnsRewriteRule[], after: OpenboxDnsRewriteRule[]) => {
+  const key = (list: OpenboxDnsRewriteRule[]) => list.map((r) => `${r.id}\u0000${normalizeDomain(r.source)}\u0000${r.enabled !== false}`).sort().join('\n')
+  return key(before) !== key(after)
+}
+// 整份规则表一次写回(数组是整体替换的,不会被默认值合并回来);服务端校验不过会报错回来
+const persist = async (next: OpenboxDnsRewriteRule[], enabled = rewriteEnabled.value) => {
+  saving.value = true
+  const restart = needsRestart(rules.value, next) || enabled !== rewriteEnabled.value
+  try {
+    await props.patchProfile({ dns: { rewrite: { enabled, initialized: 1, rules: next } } })
+    showNotification({ content: restart ? 'dnsRewriteSavedRestart' : 'dnsRewriteSavedLive', type: 'alert-success' })
+    return true
+  } catch (err) {
+    notifyError(err)
+    return false
+  } finally {
+    saving.value = false
+  }
+}
+
+const toggleRule = (rule: OpenboxDnsRewriteRule, enabled: boolean) =>
+  persist(rules.value.map((r) => (r.id === rule.id ? { ...r, enabled } : r)))
+
+const toggleMaster = (event: Event) =>
+  persist(rules.value, (event.target as HTMLInputElement).checked)
+
+// ---- 编辑弹窗 ----
+// 弹窗只定义规则本身(源 / 目标);启用与否在列表的开关上,备注不在这里改
+interface Draft { id: string; source: string; kind: 'domain' | 'ip'; domain: string; addresses: string[] }
+const showEditor = ref(false)
+const editing = ref<OpenboxDnsRewriteRule | null>(null)
+const draft = ref<Draft | null>(null)
+// 标签输入里还没回车提交的那半行文字,保存前由 commit() 收进标签
+const addressInput = ref<InstanceType<typeof TagInput> | null>(null)
+const openEditor = (rule: OpenboxDnsRewriteRule | null) => {
+  editing.value = rule
+  draft.value = rule
+    ? { id: rule.id, source: rule.source, kind: rule.domain ? 'domain' : 'ip', domain: rule.domain || '', addresses: [...(rule.addresses ?? [])] }
+    : { id: '', source: '', kind: 'domain', domain: '', addresses: [] }
+  showEditor.value = true
+}
+
+const DOMAIN_RE = /^(?:\*\.)?(?:(?!-)[a-z0-9_-]{1,63}(?<!-)\.)*(?!-)[a-z0-9_-]{1,63}(?<!-)$/i
+const normalizeDomain = (v: string) => v.trim().toLowerCase().replace(/\.+$/, '')
+const isIPv4 = (v: string) => /^(\d{1,3}\.){3}\d{1,3}$/.test(v) && v.split('.').every((x) => Number(x) <= 255)
+const isIPv6 = (v: string) => /^[0-9a-f:.]+$/i.test(v) && v.includes(':')
+
+const saveDraft = async () => {
+  const d = draft.value
+  if (!d || saving.value) return
+  const source = normalizeDomain(d.source)
+  if (!source || !DOMAIN_RE.test(source) || source.indexOf('*') > 0) {
+    showNotification({ content: 'dnsRewriteBadSource', type: 'alert-error' })
+    return
+  }
+  if (rules.value.some((r) => r.id !== d.id && normalizeDomain(r.source) === source)) {
+    showNotification({ content: 'dnsRewriteDuplicate', params: { source }, type: 'alert-error' })
+    return
+  }
+  const rule: OpenboxDnsRewriteRule = {
+    id: d.id || `rw-${Date.now().toString(36)}`,
+    enabled: editing.value ? editing.value.enabled !== false : true,
+    source, domain: '', addresses: [],
+    note: editing.value?.note || '',
+  }
+  if (d.kind === 'domain') {
+    const domain = normalizeDomain(d.domain)
+    // 目标可以是 *.xxx(保留完整子域前缀),但只有查询域名也以 *. 开头才成立
+    if (!domain || !DOMAIN_RE.test(domain) || domain.length > 253 || (domain.startsWith('*.') && !source.startsWith('*.')) || domain === source) {
+      showNotification({ content: 'dnsRewriteBadDomain', type: 'alert-error' })
+      return
+    }
+    rule.domain = domain
+  } else {
+    addressInput.value?.commit()
+    const addresses = d.addresses.map((x) => x.trim().toLowerCase()).filter(Boolean)
+    if (!addresses.length || addresses.some((a) => !isIPv4(a) && !isIPv6(a))) {
+      showNotification({ content: 'dnsRewriteBadAddress', type: 'alert-error' })
+      return
+    }
+    rule.addresses = [...new Set(addresses)]
+  }
+  const next = editing.value ? rules.value.map((r) => (r.id === editing.value?.id ? rule : r)) : [...rules.value, rule]
+  if (await persist(next)) showEditor.value = false
+}
+
+// ---- 删除 ----
+const showDelete = ref(false)
+const pendingDelete = ref<OpenboxDnsRewriteRule | null>(null)
+const askDelete = (rule: OpenboxDnsRewriteRule) => {
+  pendingDelete.value = rule
+  showDelete.value = true
+}
+const confirmDelete = async () => {
+  const rule = pendingDelete.value
+  if (!rule) return
+  if (await persist(rules.value.filter((r) => r.id !== rule.id))) {
+    showDelete.value = false
+    pendingDelete.value = null
+  }
+}
+
+const showRestore = ref(false)
+// ---- 恢复默认:只动两条默认项(按稳定 id 重置 / 补回),其它规则原样保留;同源的自定义规则让默认项让位 ----
+const restoreDefaults = async () => {
+  if (saving.value) return
+  let defaults: OpenboxDnsRewriteRule[]
+  try {
+    defaults = await fetchDnsRewriteDefaults()
+  } catch (err) {
+    notifyError(err)
+    return
+  }
+  const out: OpenboxDnsRewriteRule[] = []
+  const seen = new Set<string>()
+  for (const r of rules.value) {
+    const d = defaults.find((x) => x.id === r.id)
+    if (d) { out.push({ ...d }); seen.add(d.id) } else out.push(r)
+  }
+  for (const d of defaults) {
+    if (seen.has(d.id) || out.some((r) => r.source === d.source)) continue
+    out.push({ ...d })
+  }
+  if (JSON.stringify(out) === JSON.stringify(rules.value)) {
+    showRestore.value = false
+    showNotification({ content: 'dnsRewriteAlreadyDefault', type: 'alert-info' })
+    return
+  }
+  const ok = await persist(out)
+  if (ok) showRestore.value = false
+}
+</script>

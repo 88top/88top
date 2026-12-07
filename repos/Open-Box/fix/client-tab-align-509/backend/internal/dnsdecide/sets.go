@@ -1,0 +1,526 @@
+package dnsdecide
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxSetFile    = 64 << 20 // 规则集文件(.srs 或 .json)的大小上限
+	maxSetJSON    = 128 << 20
+	decodeTimeout = 60 * time.Second
+	cacheSize     = 6
+)
+
+// FileSets 按配置里 route.rule_set 登记的本地规则集(local,source / binary 两种格式)和内联规则集(inline)
+// 回答 Sets。binary 格式靠 `sing-box rule-set decompile` 转成源码再读;remote 类型不联网取,按判断不了处理。
+//
+// 一个规则集只有在「所有规则都只含域名类条件」时才能完整判断;含有 IP、端口等条件的规则(例如 geoip-cn)
+// 对一个只有域名的查询没法判断,没有别的规则命中时返回 ErrUnknownSet,不猜。
+type FileSets struct {
+	Defs    map[string]SetDef
+	SingBox string // sing-box 可执行文件;空 = 从 PATH 找
+	TmpDir  string
+
+	mu    sync.Mutex
+	cache []cacheItem // 最近用到的在末尾
+}
+
+// SetDef 是 route.rule_set 里的一项。
+type SetDef struct {
+	Type   string // local / inline / remote
+	Format string // source / binary
+	Path   string
+	Rules  []any // inline 的规则
+}
+
+type cacheItem struct {
+	path string
+	size int64
+	mod  int64
+	m    *setMatcher
+}
+
+// SetDefsFromConfig 取出 route.rule_set。
+func SetDefsFromConfig(cfg map[string]any) map[string]SetDef {
+	out := map[string]SetDef{}
+	route, _ := cfg["route"].(map[string]any)
+	list, _ := route["rule_set"].([]any)
+	for _, e := range list {
+		m, _ := e.(map[string]any)
+		tag, _ := m["tag"].(string)
+		if tag == "" {
+			continue
+		}
+		d := SetDef{}
+		d.Type, _ = m["type"].(string)
+		d.Format, _ = m["format"].(string)
+		d.Path, _ = m["path"].(string)
+		d.Rules, _ = m["rules"].([]any)
+		out[tag] = d
+	}
+	return out
+}
+
+// Match 实现 Sets,用 f.Defs 登记的规则集。
+func (f *FileSets) Match(ctx context.Context, tag, domain string) (bool, error) {
+	return f.match(ctx, f.Defs, tag, domain)
+}
+
+// Bind 返回一个用 defs 登记规则集的 Sets,和 f 共用解码缓存。每次预测都重读配置、规则集登记可能变,
+// 但缓存按「文件路径 + 大小 + 修改时间」认,所以可以共用,也不用改 f.Defs(并发预测时不会互相踩)。
+func (f *FileSets) Bind(defs map[string]SetDef) *Bound { return &Bound{f, defs} }
+
+// Bound 是绑定了一份规则集登记的 FileSets:Match 按域名判断(实现 Sets),MatchIP 按目标 IP 判断。
+type Bound struct {
+	f    *FileSets
+	defs map[string]SetDef
+}
+
+// Match 回答「这个规则集包含不包含这个域名」,见 FileSets。
+func (b *Bound) Match(ctx context.Context, tag, domain string) (bool, error) {
+	return b.f.match(ctx, b.defs, tag, domain)
+}
+
+// MatchIP 回答「这个规则集包含不包含这个 IP」。规则集里只含域名条件的规则对 IP(没有域名的连接)恒不命中;
+// 只含 ip_cidr 的规则按网段判断;其余形状(logical、invert、域名和 IP 混在一条里、端口等)判断不了,
+// 没有别的规则命中时返回 ErrUnknownSet,不猜。
+func (b *Bound) MatchIP(ctx context.Context, tag string, ip netip.Addr) (bool, error) {
+	def, ok := b.defs[tag]
+	if !ok {
+		return false, fmt.Errorf("%w: 配置里没有规则集 %s", ErrUnknownSet, tag)
+	}
+	m, err := b.f.load(ctx, tag, def)
+	if err != nil {
+		return false, err
+	}
+	if m.hasIP(ip) {
+		return true, nil
+	}
+	if m.ipPartial {
+		return false, fmt.Errorf("%w: %w: 规则集 %s 里有只看 IP 判断不了的规则", ErrUnknownSet, ErrSetPartial, tag)
+	}
+	return false, nil
+}
+
+func (f *FileSets) match(ctx context.Context, defs map[string]SetDef, tag, domain string) (bool, error) {
+	def, ok := defs[tag]
+	if !ok {
+		return false, fmt.Errorf("%w: 配置里没有规则集 %s", ErrUnknownSet, tag)
+	}
+	m, err := f.load(ctx, tag, def)
+	if err != nil {
+		return false, err
+	}
+	if m.has(domain) {
+		return true, nil
+	}
+	if m.partial {
+		return false, fmt.Errorf("%w: %w: 规则集 %s 里有只看域名判断不了的规则", ErrUnknownSet, ErrSetPartial, tag)
+	}
+	return false, nil
+}
+
+func (f *FileSets) load(ctx context.Context, tag string, def SetDef) (*setMatcher, error) {
+	switch def.Type {
+	case "inline":
+		return compile(def.Rules), nil
+	case "local", "":
+	default:
+		return nil, fmt.Errorf("%w: 规则集 %s 是 %s 类型,不联网取", ErrUnknownSet, tag, def.Type)
+	}
+	if def.Path == "" {
+		return nil, fmt.Errorf("%w: 规则集 %s 没有路径", ErrUnknownSet, tag)
+	}
+	fi, err := os.Stat(def.Path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: 规则集 %s 的文件读不到", ErrUnknownSet, tag)
+	}
+	if fi.Size() > maxSetFile {
+		return nil, fmt.Errorf("%w: 规则集 %s 的文件太大", ErrUnknownSet, tag)
+	}
+	if m := f.cacheGet(def.Path, fi.Size(), fi.ModTime().UnixNano()); m != nil {
+		return m, nil
+	}
+	var src []byte
+	if def.Format == "binary" || (def.Format == "" && strings.HasSuffix(def.Path, ".srs")) {
+		src, err = f.decompile(ctx, tag, def.Path)
+	} else {
+		src, err = readLimited(def.Path, maxSetJSON)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Rules []any `json:"rules"`
+	}
+	if err := json.Unmarshal(src, &doc); err != nil {
+		return nil, fmt.Errorf("%w: 规则集 %s 不是有效的规则集 JSON", ErrUnknownSet, tag)
+	}
+	m := compile(doc.Rules)
+	f.cachePut(def.Path, fi.Size(), fi.ModTime().UnixNano(), m)
+	return m, nil
+}
+
+func (f *FileSets) decompile(ctx context.Context, tag, path string) ([]byte, error) {
+	bin := f.SingBox
+	if bin == "" {
+		bin = "sing-box"
+	}
+	exe, err := exec.LookPath(bin)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 没有 sing-box,解不开二进制规则集 %s", ErrUnknownSet, tag)
+	}
+	dir, err := os.MkdirTemp(f.TmpDir, "dnsdecide-*")
+	if err != nil {
+		return nil, fmt.Errorf("%w: 创建临时目录失败", ErrUnknownSet)
+	}
+	defer os.RemoveAll(dir)
+	out := filepath.Join(dir, "out.json")
+	cctx, cancel := context.WithTimeout(ctx, decodeTimeout)
+	defer cancel()
+	var diag bytes.Buffer
+	cmd := exec.CommandContext(cctx, exe, "rule-set", "decompile", "--output", out, path)
+	cmd.Stdout, cmd.Stderr = &limited{b: &diag, max: 2048}, &limited{b: &diag, max: 2048}
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: 解码规则集 %s 失败", ErrUnknownSet, tag)
+	}
+	return readLimited(out, maxSetJSON)
+}
+
+type limited struct {
+	b   *bytes.Buffer
+	max int
+}
+
+func (l *limited) Write(p []byte) (int, error) {
+	if room := l.max - l.b.Len(); room > 0 {
+		if len(p) > room {
+			l.b.Write(p[:room])
+		} else {
+			l.b.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func readLimited(path string, max int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 读不到 %s", ErrUnknownSet, filepath.Base(path))
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil || int64(len(b)) > max {
+		return nil, fmt.Errorf("%w: %s 读不全或太大", ErrUnknownSet, filepath.Base(path))
+	}
+	return b, nil
+}
+
+func (f *FileSets) cacheGet(path string, size, mod int64) *setMatcher {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, c := range f.cache {
+		if c.path == path && c.size == size && c.mod == mod {
+			f.cache = append(append(f.cache[:i:i], f.cache[i+1:]...), c) // 挪到末尾
+			return c.m
+		}
+	}
+	return nil
+}
+
+func (f *FileSets) cachePut(path string, size, mod int64, m *setMatcher) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, c := range f.cache {
+		if c.path == path {
+			f.cache = append(f.cache[:i:i], f.cache[i+1:]...)
+			break
+		}
+	}
+	f.cache = append(f.cache, cacheItem{path, size, mod, m})
+	if len(f.cache) > cacheSize {
+		f.cache = f.cache[len(f.cache)-cacheSize:]
+	}
+}
+
+// setMatcher 是一个规则集里「只含域名类条件」的规则合在一起的匹配器;partial 为真表示还有判断不了的规则。
+type setMatcher struct {
+	exact   map[string]struct{}
+	suffix  []string
+	keyword []string
+	regex   []*regexp.Regexp
+	partial bool
+	// all 为真表示有一条规则对任何 TCP / UDP 连接都成立(只写了 network: [tcp, udp]):热切换开关「开」时落盘的内容就是这个,
+	// 见 singbox 的 flipFlagOnSource。命中它的规则集对任何域名、任何 IP 都算包含。
+	all bool
+	// private 为真表示包含全部私有 / 回环 / 链路本地 / 组播地址(ip_is_private: true 的规则)
+	private bool
+	// 按 IP 判断用:只含 ip_cidr 的规则合在一起;ipPartial 为真表示还有对 IP 判断不了的规则
+	cidrs     []netip.Prefix
+	ipPartial bool
+}
+
+// Entry 是规则集(或一条规则)里具体命中的一个条目。Type 取 domain / domain_suffix / domain_keyword / domain_regex / ip_cidr,
+// Value 是条目原文(域名小写)。
+type Entry struct {
+	Type  string `json:"type"`
+	Value string `json:"value"`
+}
+
+// Entries 返回规则集里命中这个目标的具体条目(域名目标比域名条目,IP 目标比 ip_cidr 条目),按「精确、后缀、关键词、正则、网段」排。
+// 读不出规则集返回 error;只返回确实命中的条目,判断不了的规则不影响这里(是否命中由 Match / MatchIP 说了算)。
+func (b *Bound) Entries(ctx context.Context, tag, domain string, ip netip.Addr) ([]Entry, error) {
+	def, ok := b.defs[tag]
+	if !ok {
+		return nil, fmt.Errorf("%w: 配置里没有规则集 %s", ErrUnknownSet, tag)
+	}
+	m, err := b.f.load(ctx, tag, def)
+	if err != nil {
+		return nil, err
+	}
+	return m.entries(domain, ip), nil
+}
+
+func (m *setMatcher) entries(d string, ip netip.Addr) []Entry {
+	var out []Entry
+	if ip.IsValid() {
+		for _, p := range m.cidrs {
+			if p.Contains(ip.Unmap()) {
+				out = append(out, Entry{"ip_cidr", p.String()})
+			}
+		}
+		return out
+	}
+	if _, ok := m.exact[d]; ok {
+		out = append(out, Entry{"domain", d})
+	}
+	for _, s := range m.suffix {
+		if SuffixMatch(s, d) {
+			out = append(out, Entry{"domain_suffix", s})
+		}
+	}
+	for _, k := range m.keyword {
+		if strings.Contains(d, k) {
+			out = append(out, Entry{"domain_keyword", k})
+		}
+	}
+	for _, re := range m.regex {
+		if re.MatchString(d) {
+			out = append(out, Entry{"domain_regex", re.String()})
+		}
+	}
+	return out
+}
+
+// RuleEntries 返回一条规则自己写的条件里命中这个目标的条目(只看 domain / domain_suffix / domain_keyword / domain_regex / ip_cidr,
+// 不展开规则集)。
+func RuleEntries(rule map[string]any, domain string, ip netip.Addr) []Entry {
+	m := compile([]any{
+		map[string]any{"domain": rule["domain"], "domain_suffix": rule["domain_suffix"], "domain_keyword": rule["domain_keyword"], "domain_regex": rule["domain_regex"]},
+		map[string]any{"ip_cidr": rule["ip_cidr"]},
+	})
+	return m.entries(domain, ip)
+}
+
+// 规则集规则里属于「域名这一组」的键;其余键(ip_cidr、port、process_name 等)出现就判断不了。
+var addrKeys = map[string]bool{"domain": true, "domain_suffix": true, "domain_keyword": true, "domain_regex": true}
+
+// isMatchAll:规则只有 network 一个条件、且同时列了 tcp 和 udp(顺序、大小写不论)。连接要么是 TCP 要么是 UDP,所以恒成立;
+// 只列一个(例如只有 udp)取决于连接本身的协议,这里不知道,不算。
+func isMatchAll(rule map[string]any) bool {
+	n := 0
+	for k, v := range rule {
+		if k == "type" || empty(v) {
+			continue
+		}
+		if k != "network" {
+			return false
+		}
+		n++
+	}
+	if n != 1 {
+		return false
+	}
+	tcp, udp := false, false
+	for _, x := range strs(rule["network"]) {
+		switch strings.ToLower(x) {
+		case "tcp":
+			tcp = true
+		case "udp":
+			udp = true
+		}
+	}
+	return tcp && udp
+}
+
+// isPrivateOnly:规则只有 ip_is_private: true 一个条件。
+func isPrivateOnly(rule map[string]any) bool {
+	n := 0
+	for k, v := range rule {
+		if k == "type" || empty(v) {
+			continue
+		}
+		if k != "ip_is_private" || v != true {
+			return false
+		}
+		n++
+	}
+	return n == 1
+}
+
+// nonPublic 与 routedecide 对 ip_is_private 的判法一致:私有、回环、链路本地、组播、未指定地址都算。
+func nonPublic(ip netip.Addr) bool {
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func compile(rules []any) *setMatcher {
+	m := &setMatcher{exact: map[string]struct{}{}}
+	for _, r := range rules {
+		rule, _ := r.(map[string]any)
+		if rule == nil {
+			continue
+		}
+		if t, _ := rule["type"].(string); t == "logical" {
+			m.partial, m.ipPartial = true, true
+			continue
+		}
+		if inv, _ := rule["invert"].(bool); inv {
+			m.partial, m.ipPartial = true, true
+			continue
+		}
+		if isMatchAll(rule) {
+			m.all = true
+			continue
+		}
+		pure, hasAddr, ipOnly, hasKey := true, false, true, false
+		for k, v := range rule {
+			if k == "type" || empty(v) {
+				continue
+			}
+			hasKey = true
+			if k != "ip_cidr" {
+				ipOnly = false
+			}
+			if addrKeys[k] {
+				hasAddr = true
+			} else {
+				pure = false
+			}
+		}
+		// 对 IP(没有域名的连接)判断:只含 ip_cidr 的按网段;只含域名条件的恒不命中;其余形状判断不了
+		// 只写了 ip_is_private: true(mihomo 内建的 GEOIP,private / GEOIP,LAN,见 mihomo.nativeSet):按私有地址判,不需要名单
+		if isPrivateOnly(rule) {
+			m.private = true
+			m.partial = true // 对只有域名的查询判断不了(缺目的地址)
+			continue
+		}
+		switch {
+		case hasKey && ipOnly:
+			for _, c := range strs(rule["ip_cidr"]) {
+				if pf, err := parseCIDROrAddr(c); err == nil {
+					m.cidrs = append(m.cidrs, pf)
+				} else {
+					m.ipPartial = true // 写不对的网段:不知道它会不会命中
+				}
+			}
+		case hasKey && !(pure && hasAddr):
+			m.ipPartial = true
+		}
+		if !pure {
+			m.partial = true // 同时带 IP 等条件(或只有 IP 条件):对只有域名的查询判断不了
+			continue
+		}
+		if !hasAddr {
+			continue
+		}
+		for _, s := range strs(rule["domain"]) {
+			m.exact[strings.ToLower(strings.TrimSuffix(s, "."))] = struct{}{}
+		}
+		for _, s := range strs(rule["domain_suffix"]) {
+			if s = strings.ToLower(s); s != "" {
+				m.suffix = append(m.suffix, s)
+			}
+		}
+		for _, s := range strs(rule["domain_keyword"]) {
+			if s = strings.ToLower(s); s != "" {
+				m.keyword = append(m.keyword, s)
+			}
+		}
+		for _, s := range strs(rule["domain_regex"]) {
+			if re, err := regexp.Compile(s); err == nil {
+				m.regex = append(m.regex, re)
+			} else {
+				m.partial = true // 编不过的正则:不知道它会不会命中
+			}
+		}
+	}
+	return m
+}
+
+// parseCIDROrAddr 接受 192.0.2.0/24 和单个地址(规则集源码里 ip_cidr 允许写单个 IP)。
+func parseCIDROrAddr(s string) (netip.Prefix, error) {
+	if pf, err := netip.ParsePrefix(s); err == nil {
+		return pf.Masked(), nil
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return netip.PrefixFrom(a, a.BitLen()), nil
+}
+
+func (m *setMatcher) hasIP(ip netip.Addr) bool {
+	if m.all {
+		return true
+	}
+	ip = ip.Unmap()
+	if m.private && nonPublic(ip) {
+		return true
+	}
+	for _, p := range m.cidrs {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *setMatcher) has(d string) bool {
+	if m.all {
+		return true
+	}
+	if _, ok := m.exact[d]; ok {
+		return true
+	}
+	for _, s := range m.suffix {
+		if SuffixMatch(s, d) {
+			return true
+		}
+	}
+	for _, k := range m.keyword {
+		if strings.Contains(d, k) {
+			return true
+		}
+	}
+	for _, re := range m.regex {
+		if re.MatchString(d) {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,403 @@
+name: Release (backend)
+
+# 自研后端的发布工作流(M6 第六节)。
+#
+# 上游自 v0.1.463 起闭源,只有编译后的 panel/dist。本仓库不再重新封装上游产物,而是自己构建:
+#   1. prepare  版本号与官方错开:官方 v0.1.x,自研 v1.1.x,首个版本 v1.1.501,
+#               之后按远端已有的 v1.1.<N> 自动 +1。同时确认这个 tag 还没被用过
+#               (发布不可覆盖,重复跑请用 version 输入指定新号)。
+#   2. panel    在 panel/ 里 pnpm install --frozen-lockfile + pnpm build,产出 panel/dist(与架构无关,只做一次)。
+#   3. package  按 amd64 / arm64 各跑一次 backend/packaging/build-package.sh:
+#               后端、openbox-core、sing-box(补丁源码自己编)、Mihomo(同上)、panel/dist、
+#               同步来的 openwrt / debian、后端服务脚本 -> manifest.json + tar.gz + SHA256SUMS。
+#   4. release  把两个架构的包、合并后的 SHA256SUMS、install.sh / uninstall.sh 附到发布上。
+#               默认**直接发布**(draft=false),这样 update 的 check 立刻能看到新版本;
+#               想先自己确认再点发布,就在 Run workflow 时把 draft 勾上。
+#
+# 规则库:versions.env 里 INCLUDE_GEODATA=1,随包带上。构建时用 --geodata-build
+# 让 build-package.sh 调 build-geodata.sh:下载规则库开源源码(按 sha256 校验)、
+# 解压,再用刚编好的 sing-box 把其中**全部**分类 rule-set compile 成 .srs 放进包。
+#
+# 可选的仓库变量(Settings → Secrets and variables → Actions → Variables):
+#   OPENBOX_UPDATE_MIRROR  只写进 release notes 的镜像前缀示例,构建不用
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号(留空 = v1.1.<上一个版本号 +1>,首个版本是 v1.1.501)'
+        required: false
+      draft:
+        description: '建草稿发布(直接发就用默认的 false;想先自己确认再点发布就勾上)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-backend-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      upstream: ${{ steps.v.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: v
+        name: Resolve version
+        run: |
+          set -eu
+          # shellcheck source=/dev/null
+          . backend/packaging/versions.env
+          version='${{ inputs.version }}'
+          if [ -z "$version" ]; then
+            # 版本号与官方错开:官方是 v0.1.x,自研从 v1.1.501 起(编号接着官方的 500 往后排),
+            # 免得两个 tag 长得像,更新检查时也分得清是哪一个。
+            # 自动递增:查远端已有的 v1.1.<N> 取最大号 +1。用 ls-remote 而不是本地 tag,
+            # 因为 checkout 默认浅克隆、不带 tag。
+            latest=$(git ls-remote --tags origin 'refs/tags/v1.1.*' 2>/dev/null \
+              | sed -n 's#.*refs/tags/v1\.1\.\([0-9][0-9]*\)\(\^{}\)\{0,1\}$#\1#p' \
+              | sort -n | tail -n 1)
+            if [ -n "$latest" ]; then
+              version="v1.1.$((latest + 1))"
+            else
+              version="v1.1.501"
+            fi
+          fi
+          case "$version" in
+            v[0-9]*) ;;
+            *) echo "版本号必须以 v 开头并跟数字,收到:$version" >&2; exit 1 ;;
+          esac
+          # 发布不覆盖:同名 tag 已经存在就停,别把已发出去的包悄悄换掉
+          if git ls-remote --exit-code --tags origin "refs/tags/$version" >/dev/null 2>&1; then
+            echo "tag $version 已经存在。重跑请用 Run workflow 的 version 输入指定一个新号。" >&2
+            exit 1
+          fi
+          echo "版本号:$version(上游对齐 v0.1.$OPENBOX_UPSTREAM)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "upstream=$OPENBOX_UPSTREAM" >> "$GITHUB_OUTPUT"
+
+  panel:
+    name: Build panel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: panel/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: panel/pnpm-lock.yaml
+      - name: Install
+        working-directory: panel
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        working-directory: panel
+        run: pnpm build
+      - name: Check output
+        run: |
+          set -eu
+          test -f panel/dist/index.html || { echo "panel/dist 里没有 index.html" >&2; exit 1; }
+          du -sh panel/dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panel-dist
+          path: panel/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package (${{ matrix.arch }})
+    needs: [prepare, panel]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+
+      # build-package.sh 默认从 <仓库>/panel/dist 取前端;这里把上一步的产物放到那个位置
+      - uses: actions/download-artifact@v4
+        with:
+          name: panel-dist
+          path: panel/dist
+
+      # 内核要现编:两个都是打过 open-box 补丁的源码(地址与 sha256 钉在 versions.env),
+      # 不能用 SagerNet / MetaCubeX 的官方二进制(见 docs/M6.md 第六节 c)。
+      # --geodata-build:下载规则库源码(校验 sha256)并用刚编好的 sing-box 把全部分类编成 .srs 随包。
+      # versions.env 的 INCLUDE_GEODATA=1 时,这一步缺了会在 build-package.sh 里直接失败。
+      - name: Build package
+        # pipefail:没有它 `... | tee` 的退出码永远是 tee 的 0,脚本 die 了这一步也是绿的。
+        shell: bash
+        run: |
+          set -o pipefail
+          sh backend/packaging/build-package.sh '${{ matrix.arch }}' pkg \
+            --version '${{ needs.prepare.outputs.version }}' \
+            --geodata-build 2>&1 | tee /tmp/package-${{ matrix.arch }}.log
+      # 有的网络环境下浏览器取不到 Actions 日志页(只显示 "This job failed"),Annotations 却能看到:
+      # 失败时把日志最后 3000 字节写进注释,不用下载附件也能定位。
+      - name: Package failure summary
+        if: failure()
+        shell: bash
+        run: |
+          [ -f /tmp/package-${{ matrix.arch }}.log ] || { echo "::error::没有 package 日志:失败发生在 Build package 之前(检出 / 装 Go / 下载前端产物)"; exit 0; }
+          _tail="$(tail -c 3000 /tmp/package-${{ matrix.arch }}.log | tr -d '\r' | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')"
+          echo "::error title=Build package 失败(${{ matrix.arch }}) 日志末尾::${_tail}"
+
+      # 打包脚本 set -eu,中途 die 就直接退出;把完整输出留下来才看得到是哪一步、报了什么。
+      - name: Upload package log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.arch }}-log
+          path: /tmp/package-${{ matrix.arch }}.log
+          if-no-files-found: warn
+
+      - name: Show what got built
+        run: |
+          set -eu
+          ls -l pkg
+          cat pkg/SHA256SUMS
+
+          # 随包的 shell 脚本必须是 LF 换行。
+          # CRLF 的脚本在路由器上根本跑不起来:sh 读到 "set -eu\r",
+          # \r 被当成参数的一部分,报 "set: line 24: illegal option -",
+          # 前面还会先冒一句 ": not found"(那一行只剩一个 \r)。
+          # 2026-12-04 就这么让用户卡了一整天:scripts/install.sh 被 Windows 的
+          # 换行处理成 CRLF 推上去,本地安装直接失败。
+          # .gitattributes 里已按路径钉死 eol=lf,这里再兜一层:包里只要有一个
+          # shell 脚本带 \r 就不许发。
+          _crlf_bad=""
+          # 覆盖所有会装到设备上的 shell 脚本:带 .sh 的、openwrt/bin 与 openwrt/initd
+          # 下没有后缀的、debian/bin 与 debian/shim 下的。曾经只列了 openwrt 两项,
+          # 漏掉 debian/ 和 compat/node,所以那一批一直是 CRLF 也没人发现。
+          for _f in $(tar -tzf pkg/*.tar.gz | grep -E '(^|/)(openwrt/bin/[^/]+|openwrt/bin/compat/[^/]+|openwrt/initd/[^/]+|debian/bin/[^/]+|debian/shim/[^/]+|[^/]+\.sh)$'); do
+            # 只查文本文件:openwrt/bin/compat/ 下还有 libobmadvise-*.so 这类 ELF 二进制,
+            # 里面出现 0x0D 字节是正常的,不是换行问题(2026-12-04 因此误判、整个发布被拦)。
+            # 含 NUL 字节的当二进制跳过(脚本里不会有 NUL)。
+            _nul="$(tar -xzOf pkg/*.tar.gz "$_f" | LC_ALL=C tr -cd '\000' | wc -c)"
+            if [ "$_nul" -eq 0 ] && tar -xzOf pkg/*.tar.gz "$_f" | grep -qU $'\r'; then
+              _crlf_bad="$_crlf_bad $_f"
+            fi
+          done
+          if [ -n "$_crlf_bad" ]; then
+            echo "下面这些包内脚本是 CRLF 换行,装到路由器上会报 illegal option -:" >&2
+            for _f in $_crlf_bad; do echo "  $_f" >&2; done
+            exit 1
+          fi
+          echo "包内 shell 脚本均为 LF 换行"
+
+          # 包里该有的东西一个都不能少:两个内核、后端、core、前端、服务脚本。
+          # install.sh / update.sh 会从下面这些路径取文件,少一个就是「装完缺东西」,
+          # 在设备上表现为某个功能莫名其妙不工作(真机踩过:/etc/init.d/openbox 没装上,
+          # 面板三个状态全「—」)。所以逐个校验,缺了在打包阶段就失败。
+          # 新增随包文件时,只要 install.sh 会用到,就往这张表里加一行。
+          tar -tzf pkg/*.tar.gz > /tmp/files.txt
+          # 包结构是扁平的(顶层直接是 bin/ panel/ …,与官方发布包一致);
+          # 老版本曾整包套一层 openbox-<版本>-linux-<架构>/,这里两种都认。
+          has_file() {
+            grep -qxF "$1" /tmp/files.txt && return 0
+            grep -qxF "openbox-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}/$1" /tmp/files.txt
+          }
+          for f in bin/openbox-panel bin/openbox-core bin/sing-box bin/mihomo \
+                   panel/dist/index.html manifest.json meta.json uninstall.sh \
+                   openwrt/initd/openbox openwrt/initd/openbox-panel \
+                   openwrt/bin/open-box \
+                   openwrt/luci/root/usr/share/luci/menu.d/luci-app-openbox.json \
+                   openwrt/luci/root/usr/share/rpcd/acl.d/luci-app-openbox.json \
+                   debian/systemd/openbox.service debian/systemd/openbox-panel.service \
+                   debian/bin/openbox-ctl debian/bin/openbox-panel-ctl \
+                   debian/bin/openbox-panel-run; do
+            has_file "$f" || { echo "包里缺 $f" >&2; exit 1; }
+          done
+          # LuCI 视图文件按目录拷,文件名会变(status.js → main.js),所以只校验目录下至少有一个 .js
+          grep -qE '(^|/)openwrt/luci/htdocs/luci-static/resources/view/openbox/.*\.js$' /tmp/files.txt \
+            || { echo "包里缺 LuCI 视图文件(openwrt/luci/.../view/openbox/*.js)" >&2; exit 1; }
+          # 规则库:INCLUDE_GEODATA=1 时必须是全量:geosite-cn / geoip-cn 在,且 geosite、geoip 的 .srs
+          # 各自有一大批(源码里是 2000 多份 geosite、200 多份 geoip;只剩零星几个说明编漏了)。
+          # 这条以前只数手挑清单里那几个,所以「只带 2 个分类」一直没被发现。
+          # shellcheck source=/dev/null
+          . backend/packaging/versions.env
+          if [ "$INCLUDE_GEODATA" = 1 ]; then
+            for f in geodata/geosite-cn.srs geodata/geoip-cn.srs; do
+              has_file "$f" || { echo "包里缺规则库文件 $f(INCLUDE_GEODATA=1)" >&2; exit 1; }
+            done
+            n_site=$(grep -cE '(^|/)geodata/geosite-[^/]+\.srs$' /tmp/files.txt || true)
+            n_ip=$(grep -cE '(^|/)geodata/geoip-[^/]+\.srs$' /tmp/files.txt || true)
+            [ "$n_site" -ge 1000 ] && [ "$n_ip" -ge 100 ] \
+              || { echo "规则库分类太少(geosite=$n_site geoip=$n_ip),可能没编全" >&2; exit 1; }
+            echo "规则库已随包:geosite $n_site 份 / geoip $n_ip 份"
+          fi
+          echo "文件数:$(wc -l < /tmp/files.txt)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbox-linux-${{ matrix.arch }}
+          path: |
+            pkg/*.tar.gz
+            pkg/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    # 这个名字原来叫 "Draft release",但实际是不是草稿由 draft 输入决定(默认 false)。
+    # 名字会显示在运行图上,容易让人以为「没勾 draft 还是发了草稿」。
+    name: Publish release
+    needs: [prepare, package]
+    runs-on: ubuntu-latest
+    permissions:
+      # 只有这个任务需要写权限
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: openbox-linux-*
+          path: dist
+
+      - name: Merge checksums
+        run: |
+          set -eu
+          # 每个架构各有一份 SHA256SUMS(只有一行,指自己的包);合并成一份,按文件名排序
+          cat dist/*/SHA256SUMS | sort -k2 > SHA256SUMS
+          # 包挪到当前目录,合并后的 SHA256SUMS 才对得上(里面写的是不带目录的文件名)
+          mv dist/*/*.tar.gz .
+          rm -rf dist
+          cat SHA256SUMS
+          # 合并后必须两个架构都在,且每行都能对上文件
+          test "$(wc -l < SHA256SUMS)" -eq 2
+          sha256sum -c SHA256SUMS
+
+      - name: Add install / uninstall / update scripts
+        run: |
+          set -eu
+          # 路由器上装包用的脚本就在仓库里,原样附上,并给各自的 sha256 便于用户先核对再执行。
+          #
+          # update.sh 是必须的:LuCI 的「检查更新」和 open-box check 用
+          #   <release>/update.sh.sha256 是否存在
+          # 来判断这个 release 是不是「给路由器用的完整包」(见 openwrt/bin/open-box
+          # 的 _ob_router_release_ok)。缺了它,检查更新永远查不到新版本 —— 表现就是
+          # 「检查更新」按钮一直没反应 / 一直说已是最新。
+          cp "scripts/install.sh" install.sh
+          cp "scripts/uninstall.sh" uninstall.sh
+          cp "scripts/update.sh" update.sh
+          for s in install uninstall update; do
+            test -s "$s.sh"
+            sha256sum "$s.sh" > "$s.sh.sha256"
+          done
+          ls -l ./*.tar.gz ./*.sh ./*.sha256 SHA256SUMS
+
+      - name: Compose release notes
+        run: |
+          set -eu
+          # shellcheck source=/dev/null
+          . backend/packaging/versions.env
+          version='${{ needs.prepare.outputs.version }}'
+          # manifest.json 的字段见 backend/internal/release/manifest.go:
+          # 组件都在 components 下(只有 backend / core / singbox / panel / geodata),files 是数组。
+          # 没有 mihomo 组件,所以 Mihomo 版本从 versions.env 取(与打进去的是同一个值)。
+          #
+          # 包里是扁平结构(manifest.json 在根),但历史上也曾整包套一层
+          # openbox-<版本>-linux-<架构>/ —— 两种都试,免得又因为结构变化挂在这里。
+          #
+          # 注意不能写 `tar -tzf ... | grep -qxF ...`:grep 命中后立刻退出,tar 还在写,
+          # 会吃 SIGPIPE,管道退出码变成 141(被当成"没找到"),于是错误地去取旧路径然后失败。
+          # 先把清单落到文件,再查文件。
+          tar -tzf "openbox-${version}-linux-amd64.tar.gz" > /tmp/mf_list.txt
+          if grep -qxF "manifest.json" /tmp/mf_list.txt; then
+            _mf_path="manifest.json"
+          else
+            _mf_path="openbox-${version}-linux-amd64/manifest.json"
+          fi
+          fields=$(tar -xzOf "openbox-${version}-linux-amd64.tar.gz" "$_mf_path" | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          c = m.get("components", {})
+          def v(name, key="version"):
+              return (c.get(name) or {}).get(key, "")
+          for line in (
+              m.get("version", ""),
+              m.get("builtAt", ""),
+              v("core"),
+              v("singbox"),
+              v("geodata"),
+              v("geodata", "date"),
+              str(len(m.get("files") or [])),
+          ):
+              print(line)')
+          core=$(printf '%s\n' "$fields" | sed -n 3p)
+          singbox=$(printf '%s\n' "$fields" | sed -n 4p)
+          geo=$(printf '%s\n' "$fields" | sed -n 5p)
+          geodate=$(printf '%s\n' "$fields" | sed -n 6p)
+          count=$(printf '%s\n' "$fields" | sed -n 7p)
+          {
+            echo "## Open-Box ${version}"
+            echo ""
+            echo "自研后端 + 自研 core + 同步的前端面板,不依赖上游闭源服务端。"
+            echo ""
+            echo "- 上游对齐版本:\`v0.1.${OPENBOX_UPSTREAM}\`"
+            echo "- 构建时间(UTC):\`$(printf '%s\n' "$fields" | sed -n 2p)\`"
+            echo "- openbox-core:\`${core:-未标注}\`"
+            echo "- sing-box:\`${singbox:-未标注}\`(补丁源码 \`${SINGBOX_SOURCE_ASSET}\` 自己编)"
+            echo "- Mihomo:\`${MIHOMO_BUILD_VERSION}\`(补丁源码 \`${MIHOMO_SOURCE_ASSET}\` 自己编)"
+            if [ -n "$geo" ]; then
+              echo "- 规则库:\`${geo}\`${geodate:+(数据日期 ${geodate})}——全部分类已编译进包的 \`.srs\`,装机即生效"
+            else
+              echo "- 规则库:本包**未包含**;依赖 geosite / geoip 的分流没有规则集可用,切换 sing-box 内核会被拦下。"
+            fi
+            echo "- 包内文件数:\`${count}\`"
+            echo ""
+            echo "### 安装包"
+            echo ""
+            echo '```'
+            echo "openbox-${version}-linux-amd64.tar.gz"
+            echo "openbox-${version}-linux-arm64.tar.gz"
+            echo "SHA256SUMS"
+            echo '```'
+            echo ""
+            echo "### 安装"
+            echo ""
+            echo '```bash'
+            echo "# 直连"
+            echo "sh install.sh --version ${version}"
+            echo ""
+            echo "# 镜像(把 <镜像前缀> 换成你信任的加速站点)"
+            echo "sh install.sh --version ${version} --mirror <镜像前缀>"
+            echo ""
+            echo "# 卸载(默认保留 etc / data;加 --purge 才删)"
+            echo "sh uninstall.sh"
+            echo '```'
+            echo ""
+            echo "安装布局在 \`/opt/open-box\`;面板服务名 \`openbox-panel\`,内核服务名 \`openbox\`。"
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Open-Box ${{ needs.prepare.outputs.version }}
+          tag_name: ${{ needs.prepare.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          body_path: release-notes.md
+          draft: ${{ inputs.draft }}
+          fail_on_unmatched_files: true
+          files: |
+            *.tar.gz
+            *.sh
+            *.sha256
+            SHA256SUMS

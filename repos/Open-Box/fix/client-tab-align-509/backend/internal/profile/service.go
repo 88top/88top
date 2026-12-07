@@ -1,0 +1,457 @@
+package profile
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+
+	"github.com/timeflysoon/Open-Box/backend/internal/bandwidth"
+	"github.com/timeflysoon/Open-Box/backend/internal/clientapp"
+	"github.com/timeflysoon/Open-Box/backend/internal/core"
+	"github.com/timeflysoon/Open-Box/backend/internal/scoreweights"
+	"github.com/timeflysoon/Open-Box/backend/internal/shareservers"
+	"github.com/timeflysoon/Open-Box/backend/internal/store"
+)
+
+const storeName = "profile"
+
+// ErrCoreUnavailable 表示需要 openbox-core 的操作没有可用的核心。
+var ErrCoreUnavailable = errors.New("openbox-core 不可用,无法完成该操作")
+
+// ValidationError 是用户输入不合法(HTTP 400)。
+type ValidationError struct{ Msg string }
+
+func (e *ValidationError) Error() string { return e.Msg }
+
+// Core 是档案服务用到的核心能力;测试里用假实现。
+type Core interface {
+	// MigrateRouting 对应核心的 migrateStoredRouting:把改版前的旧路由翻译成站点集。
+	MigrateRouting(ctx context.Context, routing map[string]any) (out map[string]any, changed bool, err error)
+	// NormalizeGroups 对应核心的 normalizeGroups:补全节点组字段并带上内置直连 / 拒绝。
+	NormalizeGroups(ctx context.Context, groups []any) ([]any, error)
+}
+
+// Service 读写档案。
+type Service struct {
+	st   *store.Store
+	core Core // 可为 nil
+	log  *slog.Logger
+}
+
+// New 创建服务。c 可以为 nil(核心不可用时,旧路由迁移被跳过,默认节点组接口返回 ErrCoreUnavailable)。
+func New(st *store.Store, c Core, log *slog.Logger) *Service {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Service{st: st, core: c, log: log}
+}
+
+// legacyRoutingKeys 是改版前路由里的老字段,出现任何一个就需要走迁移。
+var legacyRoutingKeys = []string{"regions", "regionId", "regionMode", "categories", "directRulesets", "fallback"}
+
+func hasLegacyRouting(r map[string]any) bool {
+	for _, k := range legacyRoutingKeys {
+		if _, ok := r[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// removedProfileKeys 是已经整体下线的档案字段。业务优选(businessPreference)整块功能拿掉了,
+// 老库里还留着那个对象:留着会让人以为功能还在,将来也可能被某个解析逻辑误用,所以读到就丢掉。
+var removedProfileKeys = []string{"businessPreference"}
+
+// dropRemovedKeys 从档案(调用方拥有的那份)里删掉下线字段。
+func dropRemovedKeys(eff map[string]any) {
+	for _, k := range removedProfileKeys {
+		delete(eff, k)
+	}
+}
+
+// hasRemovedKey 报告存下来的档案里还有没有下线字段(有就在下次读时顺手清掉)。
+func hasRemovedKey(stored map[string]any) bool {
+	for _, k := range removedProfileKeys {
+		if _, ok := stored[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// effective 返回「默认值 + 已保存内容」合成的完整档案。
+// 已保存过 routing 时不再叠默认 routing:老档案的旧字段和默认站点集混在一起会得到错误的迁移结果。
+func effective(stored map[string]any) map[string]any {
+	d := Default()
+	if _, has := stored["routing"]; has {
+		delete(d, "routing")
+	}
+	eff := Merge(d, stored)
+	renameCustomURL(eff)
+	dropRemovedKeys(eff)
+	return eff
+}
+
+// renameCustomURL 把旧版本写下的 bandwidth.endpointCustomUrl 改成面板用的 customUrl。
+// 复制一份再改,不动传进来的 stored。
+func renameCustomURL(eff map[string]any) {
+	b, ok := eff["bandwidth"].(map[string]any)
+	if !ok {
+		return
+	}
+	old, ok := b["endpointCustomUrl"]
+	if !ok {
+		return
+	}
+	next := make(map[string]any, len(b))
+	for k, v := range b {
+		next[k] = v
+	}
+	delete(next, "endpointCustomUrl")
+	if _, has := next["customUrl"]; !has {
+		next["customUrl"] = old
+	}
+	eff["bandwidth"] = next
+}
+
+// migrate 在需要时调用核心迁移旧路由,返回是否改动了 eff。核心不可用或失败时保持原样(只记日志)。
+func (s *Service) migrate(ctx context.Context, eff map[string]any) bool {
+	r, ok := eff["routing"].(map[string]any)
+	if !ok || !hasLegacyRouting(r) || s.core == nil {
+		return false
+	}
+	out, changed, err := s.core.MigrateRouting(ctx, r)
+	if err != nil {
+		s.log.Warn("迁移旧版分流失败,保持原样", "err", err)
+		return false
+	}
+	if !changed {
+		return false
+	}
+	eff["routing"] = out
+	return true
+}
+
+// fixLegacyTestURL 把「恰好等于旧版 https 默认值」的测速地址改回上游现用的 HTTP 默认
+// (对应上游 engine/test-url.mjs 的 ensureTestUrlDefaults)。返回是否改动了 eff。
+//
+// 只认两个旧默认值本身:用户自己填的地址(哪怕只是换了端口或路径)一个字都不动。
+func (s *Service) fixLegacyTestURL(eff map[string]any) bool {
+	changed := false
+	if v, ok := eff["testUrl"].(string); ok && v == legacyTestURL {
+		eff["testUrl"] = DefaultTestURL
+		changed = true
+	}
+	if v, ok := eff["directTestUrl"].(string); ok {
+		for _, old := range legacyDirectTestURLs {
+			if v == old {
+				eff["directTestUrl"] = DefaultDirectTestURL
+				changed = true
+				break
+			}
+		}
+	}
+	return changed
+}
+
+// Get 返回完整档案。读到旧版分流 / 旧版测速默认值时迁移并写回。
+func (s *Service) Get(ctx context.Context) (map[string]any, error) {
+	stored := map[string]any{}
+	if _, err := s.st.Load(storeName, &stored); err != nil {
+		return nil, fmt.Errorf("读取档案失败: %w", err)
+	}
+	eff := effective(stored)
+	migrated := s.migrate(ctx, eff)
+	urlFixed := s.fixLegacyTestURL(eff)
+	if migrated || urlFixed || hasRemovedKey(stored) {
+		return s.Patch(ctx, map[string]any{}) // 在锁里重新迁移并落盘
+	}
+	return eff, nil
+}
+
+// Patch 把 patch 深度合并进档案并保存,返回合并后的完整档案。
+// 校验失败返回 *ValidationError,不改动已保存的内容。
+func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]any, error) {
+	var result map[string]any
+	stored := map[string]any{}
+	err := s.st.Update(storeName, &stored, func() error {
+		cur := effective(stored)
+		s.migrate(ctx, cur)
+		// 旧版 https 默认值改回上游现用的 HTTP 默认;用户这次显式写了测速地址就不动它。
+		_, setTest := patch["testUrl"]
+		_, setDirectTest := patch["directTestUrl"]
+		if !setTest && !setDirectTest {
+			s.fixLegacyTestURL(cur)
+		}
+		clean := prepare(cur, patch)
+		if err := normalizeClientApp(cur, clean); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		if err := normalizeBandwidth(clean); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		if err := normalizeNodeScoreWeights(clean); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		if err := normalizeServers(clean); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		next := Merge(cur, clean)
+		dropRemovedKeys(next) // 老面板/旧备份里可能还带着 businessPreference,别让它回到库里
+		if _, patched := patch["routing"]; patched {
+			s.migrate(ctx, next) // 新写入的 routing 同样可能带旧字段(例如从旧备份导入)
+		}
+		if err := Check(next); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		stored, result = next, next
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ErrServerNotFound 表示档案 servers 里没有这个 id。
+var ErrServerNotFound = errors.New("档案里没有这台共享服务器")
+
+// UpdateServer 在存储锁里读出 servers 里 id 对应的那一台(深拷贝),交给 change 原地修改,再把整份 servers 按 Patch 的同一套校验写回。
+// 读、改、写在同一把锁里,不会和别处对档案的保存互相覆盖。change 返回错误就什么都不写;没有这台服务器回 ErrServerNotFound;
+// 改完的值不合格回 *ValidationError、不落盘。返回改完的那一台(规整后)。
+func (s *Service) UpdateServer(ctx context.Context, id string, change func(server map[string]any) error) (map[string]any, error) {
+	var out map[string]any
+	stored := map[string]any{}
+	err := s.st.Update(storeName, &stored, func() error {
+		cur := effective(stored)
+		s.migrate(ctx, cur)
+		list, _ := cur["servers"].([]any)
+		idx := -1
+		for i, e := range list {
+			if m, ok := e.(map[string]any); ok {
+				if got, _ := m["id"].(string); got == id {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx < 0 {
+			return ErrServerNotFound
+		}
+		srv := Clone(list[idx]).(map[string]any)
+		if err := change(srv); err != nil {
+			return err
+		}
+		next := make([]any, len(list))
+		copy(next, list)
+		next[idx] = srv
+		clean := prepare(cur, map[string]any{"servers": next})
+		if err := normalizeServers(clean); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		merged := Merge(cur, clean)
+		if err := Check(merged); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		stored = merged
+		out, _ = clean["servers"].([]any)[idx].(map[string]any)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// UpdatePolicies 在存储锁里读出 routing.policies(深拷贝),交给 change 改,把返回的新列表按 Patch 的同一套校验写回
+// (只换 policies,routing 其它部分不动)。change 返回错误就什么都不写;写回的内容不合格回 *ValidationError、不落盘。
+// 返回写回后的 policies。读、改、写在同一把锁里,不会和别处对档案的保存互相覆盖。
+func (s *Service) UpdatePolicies(ctx context.Context, change func(list []any) ([]any, error)) ([]any, error) {
+	var out []any
+	stored := map[string]any{}
+	err := s.st.Update(storeName, &stored, func() error {
+		cur := effective(stored)
+		s.migrate(ctx, cur)
+		routing, _ := cur["routing"].(map[string]any)
+		list, _ := routing["policies"].([]any)
+		next, err := change(Clone(list).([]any))
+		if err != nil {
+			return err
+		}
+		if next == nil {
+			next = []any{}
+		}
+		clean := prepare(cur, map[string]any{"routing": map[string]any{"policies": next}})
+		merged := Merge(cur, clean)
+		s.migrate(ctx, merged)
+		if err := Check(merged); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		stored = merged
+		r, _ := merged["routing"].(map[string]any)
+		out, _ = r["policies"].([]any)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// normalizeClientApp 校验并规整补丁里的 shareRegions / serverInfo(规则见 clientapp.NormalizeShareRegions /
+// NormalizeServerInfo)。只在补丁带了这两个键时做:档案里已有的旧数据不会拦住不相关的保存。
+// serverInfo 是整份覆盖(传 {} = 全用默认),所以先把 cur 里的旧值摘掉,免得被深度合并留下旧字段。
+// clean 必须是 prepare 返回的副本;cur 必须是 effective 得到的副本(都可以随意改)。
+func normalizeClientApp(cur, clean map[string]any) error {
+	if v, ok := clean["shareRegions"]; ok && v != nil {
+		norm, err := clientapp.NormalizeShareRegions(v)
+		if err != nil {
+			return err
+		}
+		clean["shareRegions"] = norm
+	}
+	if v, ok := clean["serverInfo"]; ok && v != nil {
+		norm, err := clientapp.NormalizeServerInfo(v)
+		if err != nil {
+			return err
+		}
+		clean["serverInfo"] = norm
+		delete(cur, "serverInfo")
+	}
+	return nil
+}
+
+// normalizeServers 校验并规整补丁里的 servers(共享网络的服务器,规则见 shareservers.Normalize)。
+// 只在补丁带了 servers 时做:档案里已有的旧数据不会拦住不相关的保存。servers 是整份数组,合并时整体替换。
+func normalizeServers(clean map[string]any) error {
+	v, ok := clean["servers"]
+	if !ok || v == nil {
+		return nil
+	}
+	norm, err := shareservers.Normalize(v)
+	if err != nil {
+		return err
+	}
+	clean["servers"] = norm
+	return nil
+}
+
+// prepare 清理 patch 里不该由客户端写的内容,返回新的 patch(不改入参)。
+//   - rulesetDir 由服务端决定,客户端传的忽略;
+//   - chainProxies[].node 是服务端按 link 解析出的只读摘要:link 没变就沿用旧摘要,否则丢弃(等服务端重新解析)。
+func prepare(cur, patch map[string]any) map[string]any {
+	out := make(map[string]any, len(patch))
+	for k, v := range patch {
+		if k == "rulesetDir" {
+			continue
+		}
+		out[k] = v
+	}
+	if list, ok := out["chainProxies"].([]any); ok {
+		out["chainProxies"] = keepChainSummaries(cur, list)
+	}
+	return out
+}
+
+func keepChainSummaries(cur map[string]any, list []any) []any {
+	old := map[string]map[string]any{}
+	if prev, ok := cur["chainProxies"].([]any); ok {
+		for _, e := range prev {
+			if m, ok := e.(map[string]any); ok {
+				if id, _ := m["id"].(string); id != "" {
+					old[id] = m
+				}
+			}
+		}
+	}
+	out := make([]any, 0, len(list))
+	for _, e := range list {
+		m, ok := e.(map[string]any)
+		if !ok {
+			out = append(out, e) // 交给 Check / 后续校验处理
+			continue
+		}
+		c := Clone(m).(map[string]any)
+		delete(c, "node")
+		id, _ := c["id"].(string)
+		if prev, found := old[id]; found && id != "" {
+			if prev["link"] == c["link"] && prev["node"] != nil {
+				c["node"] = prev["node"]
+			}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// DefaultGroups 返回默认节点组(含内置直连 / 拒绝),由核心补全字段。
+func (s *Service) DefaultGroups(ctx context.Context) ([]any, error) {
+	if s.core == nil {
+		return nil, ErrCoreUnavailable
+	}
+	return s.core.NormalizeGroups(ctx, DefaultGroupsInput())
+}
+
+// CoreAdapter 把 *core.Client 适配成 Core。
+type CoreAdapter struct{ C *core.Client }
+
+// MigrateRouting 实现 Core。
+func (a CoreAdapter) MigrateRouting(ctx context.Context, routing map[string]any) (map[string]any, bool, error) {
+	var res struct {
+		Routing map[string]any `json:"routing"`
+		Changed bool           `json:"changed"`
+	}
+	if err := a.C.CallInto(ctx, "migrateStoredRouting", []any{routing}, &res); err != nil {
+		return nil, false, err
+	}
+	return res.Routing, res.Changed, nil
+}
+
+// NormalizeGroups 实现 Core。
+func (a CoreAdapter) NormalizeGroups(ctx context.Context, groups []any) ([]any, error) {
+	var out []any
+	if err := a.C.CallInto(ctx, "normalizeGroups", []any{groups}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func normalizeNodeScoreWeights(clean map[string]any) error {
+	v, ok := clean["nodeScoreWeights"]
+	if !ok {
+		return nil
+	}
+	w, err := scoreweights.Normalize(v)
+	if err != nil {
+		return err
+	}
+	clean["nodeScoreWeights"] = map[string]any{"latency": w.Latency, "download": w.Download, "jitter": w.Jitter}
+	return nil
+}
+
+func normalizeBandwidth(clean map[string]any) error {
+	v, ok := clean["bandwidth"]
+	if !ok {
+		return nil
+	}
+	norm, err := bandwidth.NormalizeSettings(v)
+	if err != nil {
+		return err
+	}
+	out := map[string]any{
+		"intervalHours": float64(norm.IntervalHours),
+		"intervalUnit":  norm.IntervalUnit,
+		"maxDownloadMB": float64(norm.MaxDownloadMB),
+		"startHour":     float64(norm.StartHour),
+	}
+	// 上游 v0.1.493 的测速站点:有才写,没写就不落盘(保持老档案形态,也让「没设过」可区分)
+	if norm.Endpoint != "" {
+		out["endpoint"] = norm.Endpoint
+	}
+	if norm.CustomURL != "" {
+		out["customUrl"] = norm.CustomURL
+	}
+	clean["bandwidth"] = out
+	return nil
+}
