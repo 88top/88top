@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "9d58eb7b31fdb4e25e663cbfe8a48ecc4cac484f"
+      "remote_sha": "024591877d420395e0aa628d30ef1e33acd1b0ca"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -140,7 +140,7 @@
       "remote_sha": "d93bffbbb5f0ec96ccf884a10cff4bf665492013"
     },
     "master": {
-      "remote_sha": "8baab217d98edef50c40342e1bb1b74952b78da4"
+      "remote_sha": "edc7835222274e075fabd45f05a32f8a3a14c3ec"
     }
   },
   "timeflysoon/Nrfr": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "963b38520ae7a6ff02f2c6a4813cc8d1f718e487"
+      "remote_sha": "003f1ab5305fef55593bf4e24001a41d633877de"
     }
   },
   "timeflysoon/dae": {
@@ -213,7 +213,7 @@
   },
   "timeflysoon/github-chinese": {
     "gh-pages": {
-      "remote_sha": "dde1ba1515451bdd090dede3e67fce48db583be0"
+      "remote_sha": "a71432c01f43709b0e1680d730d6a070865f4892"
     }
   },
   "timeflysoon/gl-inet-onescript": {
@@ -223,7 +223,7 @@
   },
   "timeflysoon/gopeed": {
     "main": {
-      "remote_sha": "e6cd775dbf94070fec67c62401dc4919446dee0e"
+      "remote_sha": "6f8cb78d404b39256afea22bf7981b58b92587cb"
     }
   },
   "timeflysoon/img-installer": {
@@ -233,7 +233,7 @@
   },
   "timeflysoon/immortalwrt": {
     "master": {
-      "remote_sha": "73bc086a62f951d96e5d7404f04c4d73e141cad2"
+      "remote_sha": "de13f504a2b85ec5e357cc13e1d98b04298373ff"
     },
     "openwrt-18.06": {
       "remote_sha": "f7bc84bd30a038b0fd251ce59b6619e5eae94848"
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "f19c0e4088aba708a1986d6241f8212ce47e696c"
+      "remote_sha": "8f681d90893e49d7a1293e7c2f55bf487383d83b"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -304,13 +304,13 @@
       "remote_sha": "4178770badecb1b349fbcd62c737e0d7a2079729"
     },
     "meta": {
-      "remote_sha": "c553b50afc57bf5f5acac6d4ac5005bd01d8f506"
+      "remote_sha": "a4ac10c69c02e092ed212130f26689296a1df718"
     },
     "release": {
-      "remote_sha": "f378ba89c314450fab523fbe913850b54902d8ab"
+      "remote_sha": "6acc331935fd522d8d210c063e193d3a8bd196e1"
     },
     "sing": {
-      "remote_sha": "5864ccbd4a7eb90c25f6fe6207348b922a9e07eb"
+      "remote_sha": "b73f06b00befa9e730b0a7d20a648e4de5b33452"
     }
   },
   "timeflysoon/quickstart": {
@@ -345,7 +345,7 @@
       "remote_sha": "d1ffe2b87a9c57b53088ab9aee1f4f679096b640"
     },
     "main": {
-      "remote_sha": "57680118fede765a9be766baf0032bb65bcd2aac"
+      "remote_sha": "eb9214f6ef3b5a335991d5a107f9e9b12765aedc"
     },
     "translations-deadend": {
       "remote_sha": "e483486dff5deef147fed8605b5dfaa1010649f6"
@@ -353,7 +353,7 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "625f9a53b371ae5c328432e00aad08dc4e38a112"
+      "remote_sha": "5fa77b53aa69a9698865c92ba553502cca10dc67"
     }
   },
   "timeflysoon/store": {
@@ -376,10 +376,10 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "c553b50afc57bf5f5acac6d4ac5005bd01d8f506"
+      "remote_sha": "a4ac10c69c02e092ed212130f26689296a1df718"
     },
     "release": {
-      "remote_sha": "f378ba89c314450fab523fbe913850b54902d8ab"
+      "remote_sha": "6acc331935fd522d8d210c063e193d3a8bd196e1"
     }
   },
   "timeflysoon/turboacc": {
@@ -400,7 +400,7 @@
   },
   "timeflysoon/v2rayNG": {
     "master": {
-      "remote_sha": "eb0d88df712adf407152151da40c936214bf2508"
+      "remote_sha": "00d48e1bd2e75063e3acdc181c57ecb5a2deddaa"
     },
     "v1_10_32": {
       "remote_sha": "bd6b67cbfc71caa7ed94d2c64e8ac7756af61276"
@@ -408,7 +408,7 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "bdb81b02876a27415eaad07ceffcabba165a4eee"
+      "remote_sha": "e178702f1ef4a42ffb2ac481b4162dfbfe7c8a48"
     }
   },
   "timeflysoon/weasel": {
@@ -459,7 +459,7 @@
   },
   "timeflysoon/dlssg_for_sm86": {
     "main": {
-      "remote_sha": "8f9a2860ee1997f6f6ec12e0caac64c6b9f44d97"
+      "remote_sha": "cb1d61005d26d69d525da5f8d639ec9157a28d5c"
     }
   },
   "timeflysoon/Open-Box": {
@@ -467,13 +467,10 @@
       "remote_sha": "1e8ac29f40f302bb209e37c009a213844717b7d4"
     },
     "main": {
-      "remote_sha": "902f39f7884ecd27f1942ef190c4456a326f247b"
+      "remote_sha": "63fd00495408800c20407afae2d453f91fc082d1"
     },
     "backup": {
       "remote_sha": "83156abbbd46f6572d1a93d7798341993d576c9c"
-    },
-    "fix/client-tab-align-509": {
-      "remote_sha": "8699df2ca38b4bf2f989123848b930b59200ce20"
     }
   },
   "timeflysoon/singbox_ruleset": {
@@ -483,7 +480,7 @@
   },
   "timeflysoon/honk": {
     "main": {
-      "remote_sha": "19ef18d252c108f87b3a652ab514fa914e2ffa8d"
+      "remote_sha": "75ce11267ea3fb36bc39439faf73e09da01d33c2"
     }
   },
   "timeflysoon/RunFilesBuilder": {

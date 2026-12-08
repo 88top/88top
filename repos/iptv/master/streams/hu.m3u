@@ -125,8 +125,6 @@ https://stream.medialive.hu/gran/grantvlive/playlist.m3u8
 https://cloudfront44.lexanetwork.com:1344/relay44_1/HDE043.sdp/playlist.m3u8
 #EXTINF:-1 tvg-id="GyongyosiTV.hu@SD",Gyöngyösi TV (576p)
 https://cloudfront41.lexanetwork.com:1344/relay02/livestream005.sdp/playlist.m3u8
-#EXTINF:-1 tvg-id="HtMusicChannel.hu@SD",H!T Music Channel (480p)
-http://hitmusic.hu/hitmusic.m3u8
 #EXTINF:-1 tvg-id="HalomTV.hu@SD",Halom TV (576i)
 rtmp://212.92.13.108/live/livestream1
 #EXTINF:-1 tvg-id="HangulatTV.hu@SD",Hangulat TV (720p)
@@ -408,3 +406,5 @@ http://88.212.7.14/live/zenebutik/index.m3u8
 https://cloudfront44.lexanetwork.com:1344/freerelay/zuglotv.sdp/playlist.m3u8
 #EXTINF:-1 tvg-id="HirTV.hu@SD",Hir TV
 https://video11.videa.hu/static/live/8.3754346.2530409.1.0.1.1/index.m3u8
+#EXTINF:-1 tvg-id="FilmMania.hu@Poland",Film Mania Poland
+https://bygeremixd.alwaysdata.net/huhu/huhusito.php?id=3165750608

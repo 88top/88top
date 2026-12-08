@@ -10,7 +10,7 @@ import (
 )
 
 // 本地分流(客户端配置)的同步状态:同步开关、配对码、nonce、最后同步时刻。
-// 本文件只管「状态」:读、开关、更换配对码。配置怎么用配对码封起来、App 用的公开同步接口,
+// 本文件只管「状态」:读、开关、更换配对码。配置怎么用配对码封起来、App 按 token 取配置,
 // 前端没有规定,见 STATUS.md「client-config/file」条目,这里不涉及。对齐上游 v0.1.402 配对码长度与字母表(维护者授权参考上游)。
 //
 // 配对码属于凭据:只回给已登录的面板,不写日志,响应带 no-store。
@@ -21,16 +21,38 @@ const (
 	pairCodeLen      = 4  // 上游 cS:4 个字符
 	nonceBytes       = 12 // 上游 nP:12 字节 → 24 位十六进制
 	maxRotateTries   = 16 // 换码时最多重抽几次,保证新旧不同(随机源坏了才会用尽)
+
+	// configEnabledKey 是本地分流同步开关的存储键,与上游同一个 key、同一套语义:
+	// 单独一行裸字符串,只有明确写了 "0" 才算关,**没设过 = 开着**(上游 v0.1.462 起如此,
+	// v0.1.509 的二进制里仍是这个键)。不带 openbox/ 前缀进导出的那套约定,它自己带前缀、不进导出。
+	configEnabledKey = "openbox/client-config-enabled"
+	configEnabledOn  = "1"
+	configEnabledOff = "0"
 )
 
+// configState 只放配对码这一套凭据;同步开关见 configEnabledKey(单独一行)。
+// 老版本把 enabled 写在 clientConfig 里,现在不再读也不再写:结构体里没有这个字段,
+// 下一次落盘时旧的 "enabled" 就自然消失了。
 type configState struct {
-	Enabled    bool   `json:"enabled"`
 	PairCode   string `json:"pairCode"`
 	Nonce      string `json:"nonce"`
 	LastSyncAt int64  `json:"lastSyncAt,omitempty"` // 毫秒;从没同步过是 0
 }
 
+// ClientConfigEnabled 读同步开关。没设过 = 开着(对齐上游:老设备照旧能同步,
+// 只有用户在面板上明确点过电源图标才关)。读库失败照实报错,不猜。
+func (s *Service) ClientConfigEnabled() (bool, error) {
+	v, ok, err := s.Store.SettingRaw(configEnabledKey)
+	if err != nil {
+		return false, fmt.Errorf("读取本地分流同步开关失败: %w", err)
+	}
+	return !ok || v != configEnabledOff, nil
+}
+
 // Issue 是 GET /api/openbox/client-config 的响应,字段与前端 OpenboxClientConfigIssue 一一对应。
+// Token / Key / Device 是「统一的那一个码」用的凭据(对齐上游 v0.1.462 的 issued):码里带 token + 密钥,
+// App 拿 token 到 /client/v1/:routerId/config/:token 取配置、用密钥解密,之后还能再同步。
+// 它们和配对码一样是凭据:只回给已登录的面板,响应带 no-store。
 type Issue struct {
 	Enabled      bool     `json:"enabled"`
 	PairCode     string   `json:"pairCode"`
@@ -40,18 +62,40 @@ type Issue struct {
 	RouterName   string   `json:"routerName"`
 	LanAddresses []string `json:"lanAddresses"`
 	PanelPort    int      `json:"panelPort"`
+	Token        string   `json:"token"`
+	Key          string   `json:"key"`
+	Device       Device   `json:"device"`
 }
 
-// ClientConfig 返回当前状态。第一次读时生成配对码和 nonce 并保存,同步开关默认关着
-// (开着就等于对局域网和外网放出 App 用的公开接口,要用户自己点开)。
+// Device 是界面上要看的设备信息(不带 token 和密钥)。
+type Device struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	CreatedAt    int64  `json:"createdAt"`
+	LastSyncAt   int64  `json:"lastSyncAt"`
+	LastSyncFrom string `json:"lastSyncFrom"`
+}
+
+// ClientConfig 返回当前状态。第一次读时生成配对码和 nonce 并保存。
+// 同步开关默认开着(对齐上游:没设过 = 开着),要关得用户自己点电源图标。
 func (s *Service) ClientConfig(ctx context.Context) (Issue, error) {
 	return s.configChange(ctx, nil)
 }
 
 // SetClientConfigEnabled 打开或关闭同步开关,返回新值。不动配对码和最后同步时刻。
+// 先把状态读齐(读不到档案就报错、什么都不写,和读配对码一样),再写开关那一行。
 func (s *Service) SetClientConfigEnabled(ctx context.Context, enabled bool) (bool, error) {
-	is, err := s.configChange(ctx, func(c *configState) error { c.Enabled = enabled; return nil })
-	return is.Enabled, err
+	if _, err := s.configChange(ctx, nil); err != nil {
+		return false, err
+	}
+	v := configEnabledOff
+	if enabled {
+		v = configEnabledOn
+	}
+	if err := s.Store.PutSettingRaw(configEnabledKey, v); err != nil {
+		return false, fmt.Errorf("保存本地分流同步开关失败: %w", err)
+	}
+	return enabled, nil
 }
 
 // RotateClientConfig 更换配对码和 nonce(之前导入的设备、导出的文件随之失效),
@@ -131,11 +175,33 @@ func (s *Service) configChange(ctx context.Context, mutate func(*configState) er
 	if err != nil && !errors.Is(err, errNoChange) {
 		return Issue{}, fmt.Errorf("读写客户端配置状态失败: %w", err)
 	}
+	// 开关是单独一行,和配对码不是一个文件;读它失败就照实报错,不把状态当成关
+	enabled, err := s.ClientConfigEnabled()
+	if err != nil {
+		return Issue{}, err
+	}
 	c := st.Config
 	return Issue{
-		Enabled: c.Enabled, PairCode: c.PairCode, Nonce: c.Nonce, LastSyncAt: c.LastSyncAt,
+		Enabled: enabled, PairCode: c.PairCode, Nonce: c.Nonce, LastSyncAt: c.LastSyncAt,
 		RouterID: info.RouterID, RouterName: info.RouterName, LanAddresses: info.LanAddresses, PanelPort: info.PanelPort,
 	}, nil
+}
+
+// Issued 是面板「本地分流」卡片要的整份:在 ClientConfig 之上再带上统一的那套凭据(token / 密钥 / 设备),
+// 对齐上游 v0.1.462 的 issued。只有登录后的 GET /client-config 用它 —— 公开接口那边认设备,
+// 不能顺手把别的设备收掉。
+func (s *Service) Issued(ctx context.Context) (Issue, error) {
+	is, err := s.ClientConfig(ctx)
+	if err != nil {
+		return Issue{}, err
+	}
+	dev, err := s.unifiedDevice(ctx)
+	if err != nil {
+		return Issue{}, err
+	}
+	is.Token, is.Key = dev.Token, dev.Key
+	is.Device = Device{ID: dev.ID, Name: dev.Name, CreatedAt: dev.CreatedAt, LastSyncAt: dev.LastSyncAt, LastSyncFrom: dev.LastSyncFrom}
+	return is, nil
 }
 
 func validPairCode(s string) bool {

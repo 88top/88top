@@ -239,7 +239,7 @@ func TestRunBuildsTerminalAndReturnsSource(t *testing.T) {
 		t.Errorf("Ensure 要用能力检测挑出的 LAN 口: %v", lan)
 	}
 	src, _ := got["source"].(map[string]any)
-	want := map[string]any{"kind": "virtual", "name": "obterm", "ip": "192.168.5.77", "mac": "02:00:00:aa:bb:cc", "via": "dhcp",
+	want := map[string]any{"kind": "virtual", "name": "openbox-probe", "ip": "192.168.5.77", "mac": "02:00:00:aa:bb:cc", "via": "dhcp",
 		"gateway": "192.168.5.1", "lanDevice": "br-lan", "reused": true, "dhcpMs": float64(42)}
 	for k, v := range want {
 		if src[k] != v {
@@ -510,11 +510,17 @@ func TestRunProbesInsideTerminalAndFillsDNSAndExit(t *testing.T) {
 	if got["probeStderr"] != "note" {
 		t.Errorf("probeStderr:%v", got["probeStderr"])
 	}
-	// 还没做的部分不带
-	for _, k := range []string{"entry", "dnsEvidence", "kernelDns", "kernel", "firstLayer", "dnsForward"} {
+	// 还没做的部分不带(entry / kernel 上游一定给,这里没接取证依赖就如实说「拿不到证据」)
+	for _, k := range []string{"dnsEvidence", "kernelDns", "firstLayer", "dnsForward"} {
 		if _, has := got[k]; has {
 			t.Errorf("不该有 %s", k)
 		}
+	}
+	if e, _ := got["entry"].(map[string]any); e == nil || e["kind"] != "unknown" || e["reason"] != "no-connection" {
+		t.Errorf("没接取证依赖时 entry 要如实说 no-connection:%v", got["entry"])
+	}
+	if k, _ := got["kernel"].(map[string]any); k == nil || k["seen"] != false {
+		t.Errorf("没接内核时 kernel 应是 seen:false:%v", got["kernel"])
 	}
 	if _, has := ex["forward"]; has {
 		t.Error("不该有 exit.forward")

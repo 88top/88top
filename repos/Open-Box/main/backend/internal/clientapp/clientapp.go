@@ -1,7 +1,7 @@
 // Package clientapp 是「客户端 App」页面(手机 / 电脑 App 与路由器配合)在路由器这一侧的服务层。
 //
 // 本包只做前端类型(panel/src/api/clientApp.ts)能推出来的部分:路由器标识、局域网信息、地区分流、路由器名称。
-// App 自己的私有约定(配对码封包、App 用的公开同步接口)前端没有规定,这里不涉及,见 STATUS.md 对应条目。
+// App 自己的私有约定(配对码封包、App 按 token 取配置)前端没有规定,这里不涉及,见 STATUS.md 对应条目。
 // 自己的设计,没有参照上游。
 package clientapp
 
@@ -40,6 +40,20 @@ type state struct {
 	Shares map[string]*shareState `json:"shareCodes,omitempty"`
 	// Devices 是 App 在线配对后的设备(token 哈希 + 密钥),见 devices.go。
 	Devices []*device `json:"clientDevices,omitempty"`
+}
+
+// ClientBuilt 是「客户端那一份内核配置」及其附带信息,字段与 internal/clientbuild.Built 一一对应。
+// 这里单独定义是为了不引 clientbuild(它引 singbox,而 profile 的测试又引本包,会成环)。
+type ClientBuilt struct {
+	Config    map[string]any
+	Flags     []any
+	RuleSets  []string
+	RuleFiles map[string]any
+	DirectTag string
+	Failover  any
+	Source    map[string]any
+	View      map[string]any
+	Kernel    string
 }
 
 // ServerInfo 是档案里的路由器标识(serverInfo),四个字段都可以空。原样回给前端。
@@ -97,7 +111,7 @@ type Service struct {
 	Now func() time.Time
 	// KDFIter 是配对码封包的 PBKDF2 迭代次数,0 = DefaultSealIter(60 万次);只有测试会改小。
 	KDFIter int
-	// ContentFilter 取启用的内容过滤集合的快照(*contentfilter.Service.Snapshot 的包装),并进导出文件和公开同步接口共用的明文。
+	// ContentFilter 取启用的内容过滤集合的快照(*contentfilter.Service.Snapshot 的包装),并进导出文件与 App 按 token 取配置共用的明文。
 	// nil = 明文里不带 contentFilter 这一项;返回 *contentfilter.TooLargeError 时导出和同步如实报 *ContentFilterTooLargeError。
 	ContentFilter func(ctx context.Context) (contentfilter.Snapshot, error)
 	// ContentFilterBuilt 取合并文档(含 Body),给 token 子资源 .../content-filter/:hash;nil 时从 ContentFilter 重编码文档字段。
@@ -107,6 +121,11 @@ type Service struct {
 	// App 经 config/:token/rule-set/:tag 取规则集文件时按这两处找;空 = 对应的一类回 404。
 	GeoDir     string
 	RulesetDir string
+	// BuildClient 生成客户端那一份内核配置(config / flags / ruleFiles / directTag / failover / source / view),
+	// 由 internal/clientbuild 实现。nil = 导出与 App 按 token 取配置回 503(纯前端联调、单元测试)。
+	BuildClient func(ctx context.Context) (*ClientBuilt, error)
+	// Version 是面板 / 后端的版本号,写进 bundle 的 router.openboxVersion。
+	Version string
 
 	// UpdateServer 在档案里原子地改一台共享服务器:读出 id 对应的那一台(副本)交给 change 修改再写回,没有这台回 ErrServerNotFound
 	// (profile.Service.UpdateServer 的包装,把它的错误换成本包的)。nil = 不支持,share-codes/{x}/rotate 回 503。
@@ -115,7 +134,7 @@ type Service struct {
 	Deploy func(ctx context.Context) DeployResult
 
 	keys      keyCache    // 当前这一代配对码派生出的密钥,只在内存里
-	syncLimit syncLimiter // 公开同步接口按来源 IP 的失败限速
+	syncLimit syncLimiter // 公开取回接口(共享服务器 App 码)按来源 IP 的失败限速
 	sealOnce  sync.Once
 	sealSem   chan struct{} // 同一时刻最多几份封包在生成,见 acquireSeal
 

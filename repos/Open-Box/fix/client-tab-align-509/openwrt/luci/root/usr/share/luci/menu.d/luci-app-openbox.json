@@ -1,8 +1,0 @@
-{
-	"admin/services/openbox": {
-		"title": "Open-Box",
-		"order": 30,
-		"action": { "type": "view", "path": "openbox/main" },
-		"depends": { "acl": [ "luci-app-openbox" ] }
-	}
-}
