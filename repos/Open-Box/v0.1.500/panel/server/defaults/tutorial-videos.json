@@ -1,0 +1,40 @@
+{
+  "videos": [
+    {
+      "id": "G_7AmjfSRQ8",
+      "title": "最新软路由代理 Open-Box 发布！全图形极简配置，超越 OpenClash/Nikki/Passwall + SubStore + Zashboard？"
+    },
+    {
+      "id": "fczlXs2t5tI",
+      "title": "集成 ADGuard Home + 故障转移 + 解决 Google Play 无法下载，Open-Box 更新了啥？"
+    },
+    {
+      "id": "5_Z9d2zyzAw",
+      "title": "魔改 Sing-Box 1.14 内核，直连提速 200%！等同 Dae 性能，绝无 DNS 泄露 + 链式代理，Open-Box 完整体来了！"
+    },
+    {
+      "id": "NVUssX8ILxE",
+      "title": "Open-Box 客户端 Android 来啦！真一键配置 + 完美分流，绝无DNS泄露，是时候卸载 Karing/ClashMi 等其他代理 App 了"
+    },
+    {
+      "id": "A1yFmwQLES4",
+      "title": "Windows/macOS 来了，Open-Box 客户端，真一键配置 + 完美分流，绝无DNS泄露，生产力平台哪能缺席？"
+    },
+    {
+      "id": "DfNwBbd3ECQ",
+      "title": "Open-Box 客户端 Liunx 版上线，支持 Ubuntu/Debian，真一键配置，Android 端解决Google Play 下载问题/Geimini无网络问题，iOS 更新预告！"
+    },
+    {
+      "id": "qQhOoUOWe70",
+      "title": "网速提升10倍！ 提前杀死比赛？Open-Box 重构 负载均衡 + 带宽择优，Youtube 双 8K60帧无压"
+    },
+    {
+      "id": "_Y2VeP4fYkk",
+      "title": "之前更快，现在更稳！ 延时 x 带宽 x 抖动 + 业务择优 的  Open-Box 的大更新"
+    },
+    {
+      "id": "m4JrFPYdEMk",
+      "title": "Sing-Box + Mihomo 双核引擎，Open-Box 自我进化，性能拔尖，内存骤降！"
+    }
+  ]
+}

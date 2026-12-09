@@ -1,0 +1,23 @@
+{
+  "_note": [
+    "上次**成功发布**时实际用的上游状态(规范第七节第 7 条)。只在手动发布成功后更新。",
+    "check-upstream.sh 每次构建拿它跟上游最新比对:tag 或源码包资产名变了就重编,没变就复用。",
+    "kernel_source 记的是作者内核发布仓库的 release 与两个源码包资产名。源码包本身就是",
+    "「打好补丁的整棵树」,所以不再有单独的补丁集哈希,靠 source_asset + 各内核 BUILD-INFO 里的",
+    "source_sha256 区分内容。",
+    "first_seen_at 只在 tag 变化时重置;tag 长期不变超过 STALE_DAYS 天就报停更信号。",
+    "geodata.ref 是随包规则库源码的提交号,也是构建时拉 git 用的 ref。"
+  ],
+  "kernel_source": {
+    "tag": "v0.1.509",
+    "tag_commit": "986054dad4efd92823554b4e77e5e52c56e32cdf",
+    "singbox_asset": "sing-box-1.14.4-openbox-67-source.tar.gz",
+    "mihomo_asset": "mihomo-v1.19.34-openbox.28-source.tar.gz",
+    "has_source": true,
+    "first_seen_at": "2026-12-08T14:27:39Z"
+  },
+  "geodata": {
+    "ref": "5bdc13b56dd18b57f4efe16d530d63195b206520",
+    "commit": "5bdc13b56dd18b57f4efe16d530d63195b206520"
+  }
+}
