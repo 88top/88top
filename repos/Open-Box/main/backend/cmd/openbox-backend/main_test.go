@@ -63,7 +63,8 @@ func TestAppWiring(t *testing.T) {
 		t.Fatalf("设置密码: %v %v", err, resp)
 	}
 	resp.Body.Close()
-	if code, body := get(c, ts.URL+"/api/anything"); code != 404 || !strings.Contains(body, "接口不存在") {
+	// 路由层 404 与上游 v0.1.509 一致:纯文本 "404 page not found"
+	if code, body := get(c, ts.URL+"/api/anything"); code != 404 || !strings.Contains(body, "404 page not found") {
 		t.Fatalf("登录后未知接口应为 404: %d %s", code, body)
 	}
 
@@ -81,7 +82,7 @@ func TestAppWiring(t *testing.T) {
 		t.Fatalf("service/status: %d %s", code, body)
 	}
 
-	// 清 DNS 缓存已装配:POST 才有;测试机上没有可清的层时是 503 + error,而不是 404 / 405
+	// 清 DNS 缓存已装配:POST 才有;测试机上没有可清的层时是 503 + error,而不是 404 / 404
 	// 组件更新:没联网也能回状态;升级(run)立即返回 200,进度靠轮询 status(提交那一步还没接上,M6-6)
 	if code, body := get(c, ts.URL+"/api/openbox/update/status"); code != 200 || !strings.Contains(body, `"version":"dev"`) || !strings.Contains(body, `"stage":"idle"`) {
 		t.Errorf("update/status: %d %s", code, body)
@@ -89,7 +90,7 @@ func TestAppWiring(t *testing.T) {
 	if resp, err := c.Post(ts.URL+"/api/openbox/update/run", "application/json", strings.NewReader(`{"channel":"auto"}`)); err != nil || resp.StatusCode != 200 {
 		t.Errorf("update/run 应回 200: %v %v", err, resp)
 	}
-	if code, _ := get(c, ts.URL+"/api/openbox/dns/flush-cache"); code != 405 {
+	if code, _ := get(c, ts.URL+"/api/openbox/dns/flush-cache"); code != 404 {
 		t.Fatalf("dns/flush-cache GET: %d", code)
 	}
 
@@ -100,8 +101,9 @@ func TestAppWiring(t *testing.T) {
 	if code, body := get(c, ts.URL+"/api/openbox/traffic/usage"); code != 200 || !strings.Contains(body, `"days":0`) {
 		t.Fatalf("traffic/usage: %d %s", code, body)
 	}
-	if code, _ := get(c, ts.URL+"/api/openbox/traffic/day"); code != 400 {
-		t.Fatalf("traffic/day 缺 day: %d", code)
+	// 上游 v0.1.509 的 day 缺省取今天(462 那版才是必填)
+	if code, body := get(c, ts.URL+"/api/openbox/traffic/day"); code != 200 || !strings.Contains(body, `"day":"`) {
+		t.Fatalf("traffic/day 缺 day: %d %s", code, body)
 	}
 
 	// 客户端 App 信息已装配:路由器 ID 第一次读时生成,之后(含重启后)不变;POST 不被接受
@@ -119,7 +121,7 @@ func TestAppWiring(t *testing.T) {
 	if code != 200 || json.Unmarshal([]byte(body), &first) != nil || len(first.RouterID) != 32 || first.RouterName != wantName || len(first.ShareRegions) != 3 {
 		t.Fatalf("client-app/info: %d %s", code, body)
 	}
-	if resp, err := c.Post(ts.URL+"/api/openbox/client-app/info", "application/json", strings.NewReader("{}")); err != nil || resp.StatusCode != 405 {
+	if resp, err := c.Post(ts.URL+"/api/openbox/client-app/info", "application/json", strings.NewReader("{}")); err != nil || resp.StatusCode != 404 {
 		t.Fatalf("client-app/info POST: %v %v", err, resp)
 	}
 
@@ -170,4 +172,71 @@ func mustURL(t *testing.T, s string) *neturl.URL {
 		t.Fatal(err)
 	}
 	return req.URL
+}
+
+// 全新安装:后端启动时把随包的面板设置快照与默认背景图写进库,面板首屏就是上游 v0.1.509
+// 那套默认(圆角 16、透明度 75、模糊 7、默认背景图)。已经设置过的安装不该被改(另有单测)。
+func TestFreshInstallSeedsPanelDefaults(t *testing.T) {
+	root := t.TempDir()
+	web := filepath.Join(root, "web")
+	_ = os.MkdirAll(web, 0o755)
+	_ = os.WriteFile(filepath.Join(web, "index.html"), []byte("<html>PANEL</html>"), 0o644)
+	cfg := system.Config{Paths: system.Paths{DataDir: filepath.Join(root, "data"), ConfigDir: filepath.Join(root, "conf"), WebDir: web},
+		CoreService: "openbox-test-no-such-service", PanelService: "openbox-test-no-such-panel"}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv, _, err := newApp(cfg, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	jar, _ := cookiejar.New(nil)
+	c := &http.Client{Jar: jar}
+	resp, err := c.Post(ts.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"password":"secret-1"}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("设置密码: %v %v", err, resp)
+	}
+	resp.Body.Close()
+
+	resp, err = c.Get(ts.URL + "/api/storage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap struct {
+		Entries map[string]string `json:"entries"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&snap)
+	resp.Body.Close()
+	var keys []string
+	for k := range snap.Entries {
+		if !strings.HasPrefix(k, "config/access-") {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) != 80 {
+		t.Fatalf("/api/storage 返回 %d 条默认设置(不含 access-*),应为 80 条", len(keys))
+	}
+	for k, want := range map[string]string{
+		"config/corner-radius":           "16",
+		"config/dashboard-transparent":   "75",
+		"config/blur-intensity":          "7",
+		"config/custom-background-image": "local-image-1788361724032",
+	} {
+		if got := snap.Entries[k]; got != want {
+			t.Errorf("%s = %q,应为 %q", k, got, want)
+		}
+	}
+
+	resp, err = c.Get(ts.URL + "/api/background-image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var img struct {
+		Image string `json:"image"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&img)
+	resp.Body.Close()
+	if !strings.HasPrefix(img.Image, "data:image/jpeg;base64,") {
+		t.Fatalf("默认背景图没写进库: %.60q", img.Image)
+	}
 }

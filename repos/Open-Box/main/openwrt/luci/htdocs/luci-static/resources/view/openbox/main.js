@@ -458,24 +458,14 @@ function waitDeploy(deadline, target) {
 // 版本
 // ---------------------------------------------------------------------------
 var META_PATH = '/opt/open-box/meta.json';
-// 旧版发布包里只有 manifest.json(meta.json 是后加的),LuCI 的版本号两处都要认,
-// 否则已经装在机器上的旧包会一直显示「未安装」。
-var MANIFEST_PATH = '/opt/open-box/manifest.json';
 var REPO = 'timeflysoon/Open-Box';
 
-function readVersionFrom(path) {
-	return fs.read(path).then(function (txt) {
+function readInstalledVersion() {
+	return fs.read(META_PATH).then(function (txt) {
 		var meta = JSON.parse(txt);
 		return meta && meta.version ? String(meta.version) : null;
 	}).catch(function () {
 		return null;
-	});
-}
-
-function readInstalledVersion() {
-	return readVersionFrom(META_PATH).then(function (v) {
-		if (v) return v;
-		return readVersionFrom(MANIFEST_PATH);
 	});
 }
 
@@ -583,10 +573,7 @@ var UNINSTALL_PATH = '/opt/open-box/uninstall.sh';
 var UNINSTALL_STATUS_PATH = '/tmp/openbox-uninstall.status';
 var UNINSTALL_LOG_PATH = '/tmp/openbox-uninstall.log';
 var UNINSTALL_POLL_INTERVAL_MS = 1000;
-// 5 分钟,不是上游的 3 分钟:自研后端在停服之间多跑一次 cleanup(限时 90 秒,撤虚拟终端的
-// netns + veth),这段是有下限的耗时,不是卡住。按上游的 3 分钟,正常卸载会被误报成
-// 「可能还在后台跑」。
-var UNINSTALL_POLL_TIMEOUT_MS = 300000;
+var UNINSTALL_POLL_TIMEOUT_MS = 180000; // 3 分钟:停服务 + 重载防火墙 + 删几百 MB 的宽松上限
 
 // 卸载走本地脚本(随发布包铺下来的那份),不依赖外网——这个页面存在的意义就是
 // 面板/网络出问题时还能操作。fs.exec 需要 ACL 里对该路径的 exec 授权。
@@ -625,9 +612,6 @@ function parseUninstallStatus(txt) {
 function uninstallStageText(stage) {
 	switch (stage) {
 		case 'stopping': return tr('Stopping services...');
-		// 停完、删文件之前的那一步:逐项核对 dnsmasq / 隧道网卡 / 命名空间是不是真的回到了安装前。
-		// 不给它文案会落进 default 显示「正在卸载…」,用户看不出卡在哪。
-		case 'verifying': return tr('Checking that the network was restored...');
 		case 'firewall': return tr('Reverting firewall rules...');
 		case 'files': return tr('Removing init scripts and LuCI files...');
 		case 'removing': return tr('Deleting program files...');
@@ -668,10 +652,7 @@ function pollUninstall(onStage, staleText) {
 					if (staleText !== null && staleText !== undefined && String(txt) === String(staleText)) return null;
 					return parseUninstallStatus(txt);
 				}).catch(function () { return null; }),
-				// 安装目录还在不在:meta.json 与 manifest.json 都在才算还在(旧包只有后者)。
-				fs.read(META_PATH).then(function () { return true; }).catch(function () {
-					return fs.read(MANIFEST_PATH).then(function () { return true; }).catch(function () { return false; });
-				})
+				fs.read(META_PATH).then(function () { return true; }).catch(function () { return false; })
 			]).then(function (r) {
 				var status = r[0], metaThere = r[1];
 				if (status && status.stage && onStage) onStage(status.stage);
@@ -1448,8 +1429,9 @@ return view.extend({
 						'padding:.5em;font-size:85%;white-space:pre-wrap;margin:0'
 				}, logTail));
 			}
-			var buttons = [ E('button', { 'class': 'cbi-button', 'click': function () { ui.hideModal(); } }, tr('Close')) ];
-			body.push(E('div', { 'class': 'right', 'style': BTNROW }, buttons));
+			body.push(E('div', { 'class': 'right', 'style': BTNROW }, [
+				E('button', { 'class': 'cbi-button', 'click': function () { ui.hideModal(); } }, tr('Close'))
+			]));
 			ui.showModal(title || tr('Update failed'), body);
 		}
 

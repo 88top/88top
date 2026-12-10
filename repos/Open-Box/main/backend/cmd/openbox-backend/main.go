@@ -38,6 +38,7 @@ import (
 	factoryresetapi "github.com/timeflysoon/Open-Box/backend/internal/api/factoryreset"
 	failoverapi "github.com/timeflysoon/Open-Box/backend/internal/api/failover"
 	groupsapi "github.com/timeflysoon/Open-Box/backend/internal/api/groups"
+	iconsapi "github.com/timeflysoon/Open-Box/backend/internal/api/icons"
 	kernelapi "github.com/timeflysoon/Open-Box/backend/internal/api/kernel"
 	latencyapi "github.com/timeflysoon/Open-Box/backend/internal/api/latency"
 	latencyhistoryapi "github.com/timeflysoon/Open-Box/backend/internal/api/latencyhistory"
@@ -65,7 +66,6 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/auth"
 	"github.com/timeflysoon/Open-Box/backend/internal/backup"
 	"github.com/timeflysoon/Open-Box/backend/internal/bandwidth"
-	"github.com/timeflysoon/Open-Box/backend/internal/cleanup"
 	"github.com/timeflysoon/Open-Box/backend/internal/clientapp"
 	"github.com/timeflysoon/Open-Box/backend/internal/clientbuild"
 	"github.com/timeflysoon/Open-Box/backend/internal/conntrack"
@@ -86,6 +86,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/dnsrewrite"
 	"github.com/timeflysoon/Open-Box/backend/internal/dnssync"
 	"github.com/timeflysoon/Open-Box/backend/internal/dnstest"
+	"github.com/timeflysoon/Open-Box/backend/internal/egresscountry"
 	"github.com/timeflysoon/Open-Box/backend/internal/factoryreset"
 	"github.com/timeflysoon/Open-Box/backend/internal/failover"
 	"github.com/timeflysoon/Open-Box/backend/internal/geodata"
@@ -102,12 +103,14 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/nodequality"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodesharing"
 	"github.com/timeflysoon/Open-Box/backend/internal/nsprobe"
+	"github.com/timeflysoon/Open-Box/backend/internal/panelseed"
 	"github.com/timeflysoon/Open-Box/backend/internal/penetration"
 	"github.com/timeflysoon/Open-Box/backend/internal/policyentries"
 	"github.com/timeflysoon/Open-Box/backend/internal/portcheck"
 	"github.com/timeflysoon/Open-Box/backend/internal/probe"
 	"github.com/timeflysoon/Open-Box/backend/internal/profile"
 	"github.com/timeflysoon/Open-Box/backend/internal/regiondetect"
+	"github.com/timeflysoon/Open-Box/backend/internal/release"
 	"github.com/timeflysoon/Open-Box/backend/internal/routedecide"
 	"github.com/timeflysoon/Open-Box/backend/internal/routeget"
 	"github.com/timeflysoon/Open-Box/backend/internal/routetest"
@@ -138,6 +141,32 @@ var version = "dev"
 // builtAt 由编译时 -ldflags "-X main.builtAt=..." 注入(构建时间,给「组件更新」页显示);没注入就是空串。
 var builtAt = ""
 
+// installedVersion 回答「这台设备上装的是哪一版」。
+// 上游 v0.1.509 的答案是安装根目录的 meta.json(LuCI 页面、面板顶栏、组件更新页都读它),
+// 与此刻跑的二进制是怎么编出来的无关;只有 meta 不存在(源码直接跑、开发机)时才用编译时注入的版本。
+// 不这么做的话,二进制一旦被换过——本地 go build、手工替换、升级时只换了 bin 没重打包——
+// 版本号就掉成 "dev",面板顶栏、后端设置的标识行、组件更新页一起显示成 dev,
+// 连「检查更新」也因为没有可比的版本号而失效。
+func installedVersion(installRoot string) (string, string) {
+	if m, ok := release.ReadMeta(installRoot); ok {
+		return m.Version, m.BuiltAt
+	}
+	return version, builtAt
+}
+
+// cliInstallRoot 给不确定安装根的子命令(version)猜一个:环境变量优先,
+// 否则按「自己在 <安装根>/bin/ 里」取上两级。猜错只会回落到注入版本,不会读到别人家的 meta。
+func cliInstallRoot() string {
+	if v := strings.TrimSpace(os.Getenv(system.EnvInstallRoot)); v != "" {
+		return v
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Dir(filepath.Dir(exe))
+}
+
 func main() { os.Exit(run(os.Args[1:])) }
 
 func run(args []string) int {
@@ -145,11 +174,6 @@ func run(args []string) int {
 	// 它不读配置、不碰数据目录,只发一次探测、打一份 JSON。
 	if len(args) >= 1 && args[0] == "ns-probe" {
 		return nsprobe.Main(args[1:], os.Stdout, os.Stderr)
-	}
-	// 隐藏子命令:卸载脚本先调它把后端对系统的改动收干净(撤销 DNS 接管、停内核、拆虚拟终端),
-	// 退出码非 0 就不继续删文件(M6 第五节)。不建目录、不读档案、不开端口——这时候这些东西可能正在被删。
-	if len(args) >= 1 && args[0] == "cleanup" {
-		return runCleanup(args[1:])
 	}
 	// serve:与上游面板同一个启动契约(/etc/init.d/openbox-panel 里是 `openbox-panel serve`)。
 	// 上游那份脚本用 PORT / HOST / OPENBOX_ROOT 三个环境变量传参,这里把它们翻成本程序自己的参数,
@@ -178,7 +202,10 @@ func run(args []string) int {
 	// 并要求输出以 "openbox-panel " 开头)。改名成 openbox-panel 之后这条
 	// 变成硬要求 —— 以前名字不同,官方脚本找不到文件会直接报错;同名后它会真的执行到这里。
 	if len(args) == 1 && (args[0] == "-version" || args[0] == "--version" || args[0] == "version") {
-		fmt.Println("openbox-panel", version)
+		// 与面板显示同一个来源:安装根的 meta.json 优先,单独拷出来跑或装到非标准位置时才回落注入值。
+		// 不然会出现「面板显示 v1.1.524、命令行却报 dev」这种自相矛盾。
+		v, _ := installedVersion(cliInstallRoot())
+		fmt.Println("openbox-panel", v)
 		return 0
 	}
 	// password 子命令:与上游面板同一个契约。两个调用方:
@@ -351,16 +378,6 @@ func recoverUpdate(ctx context.Context, cfg system.Config, ln net.Listener, log 
 	if err != nil {
 		log.Error("升级恢复失败", "err", err)
 	}
-}
-
-// dnsReverter 把 system.DNSTakeover 接到 cleanup 的接口上,错误文案与停内核那条路一致。
-type dnsReverter struct{ t *system.DNSTakeover }
-
-func (r dnsReverter) BeforeKernelStop(ctx context.Context) error {
-	if err := r.t.Revert(ctx); err != nil {
-		return fmt.Errorf("撤销 DNS 接管失败: %w", err)
-	}
-	return nil
 }
 
 // runDeployOnce 执行一次完整部署然后返回:给 `openbox-panel deploy` 用。
@@ -577,50 +594,6 @@ func serveArgs(getenv func(string) string) []string {
 	return out
 }
 
-// runCleanup 是 `openbox-panel cleanup` 的实现。成功时往 stdout 打一行结果,失败时原因在 stderr 与日志里。
-func runCleanup(args []string) int {
-	cfg, err := system.LoadConfig(args, os.Getenv, os.Stderr)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "参数错误:", err)
-		return 2
-	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
-	initKind := system.DetectInitHere()
-	svcCtl := &system.Services{Kind: initKind, Run: system.ExecRunner, ProcUptime: system.ReadProcUptime}
-	// 接管与虚拟终端的记账现在在库里:cleanup 要读它才知道上次改过什么
-	st, err := store.Open(cfg.DataDir)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "打开数据目录失败:", err)
-		return 1
-	}
-	defer st.Close()
-	takeover := &system.DNSTakeover{
-		StateFile: "dns-takeover",
-		Store:     st,
-		Exec:      svcCtl.Run,
-		Kind:      initKind,
-		DataDir:   cfg.DataDir,
-		QueryLog:  cfg.DNSQueryLog,
-	}
-	vterm := &system.VTermNet{Run: system.ExecRunner, StateFile: "terminal-net", Store: st}
-
-	res, err := (&cleanup.Service{
-		Services:    svcCtl,
-		CoreService: cfg.CoreService,
-		DNS:         dnsReverter{takeover},
-		VTerm:       vterm,
-		Log:         log,
-	}).Run(context.Background())
-	if err != nil {
-		log.Error("卸载前清理失败", "err", err)
-		fmt.Fprintln(os.Stderr, "清理失败:", err)
-		return 1
-	}
-	fmt.Printf("清理完成:撤销 DNS 接管 %v,内核 %v,虚拟终端 %v(服务管理器:%v)\n",
-		res.DNSReverted, res.KernelStopped, res.TerminalRemoved, res.Managed)
-	return 0
-}
-
 // deployHolder 让「服务接口的启动/重启走部署」这件事能跨过声明顺序:
 // serviceapi 在 deploySvc 之前就注册了(它还要用 dnsSync 等更早的东西),这里先用占位,
 // 等 deploySvc 建好后再 Set 进去。未 Set 时 Run 返回一个明确的错误,不会静默退回旧行为。
@@ -653,6 +626,9 @@ func (h *deployHolder) Run(ctx context.Context) singbox.DeployResult {
 // newApp 组装存储、各接口分组和中间件。返回的 background 在进程启动后调用(传入随退出信号结束的 ctx),
 // 启动后台任务(每日流量的采样、启动时清 DNS 接管的遗留)并返回等它们收尾的函数。
 func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx context.Context) (wait func()), error) {
+	// 这台设备上装的是哪一版:优先读安装根的 meta.json,读不到才用编译时注入的版本(见 installedVersion)。
+	// 面板顶栏、后端设置的标识行、组件更新页、检查更新都用这一个来源,不能各读各的。
+	appVersion, appBuiltAt := installedVersion(cfg.InstallRoot)
 	// 当前内核与按内核选控制接口的读取器:连接快照 / 代理列表 / 清 DNS 缓存 / 内核日志都经它,
 	// 不再写死读 sing-box 的 config.json(mihomo 下那份是过期的)
 	kernelOf := func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) }
@@ -671,6 +647,21 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	} else if res.Removed > 0 {
 		log.Info("旧版 state/*.json 已收尾", "adopted", res.Adopted, "removed", res.Removed)
 	}
+	// 全新安装(库里一条 config/* 都没有)时写入随包的面板设置快照与默认背景图,对齐上游
+	// v0.1.509:新装机器打开面板就是那套主题 / 圆角 16 / 透明度 75 / 模糊 7 / 默认背景图。
+	// 已经在用的安装一律不动(用户改过的值不会被默认值盖掉),判据与上游一致。
+	if n, err := panelseed.Seed(st); err != nil {
+		log.Warn("写入默认面板设置失败", "err", err)
+	} else if n > 0 {
+		log.Info("全新安装:已写入默认面板设置", "rows", n)
+	}
+	// 在这次补充播种逻辑之前装的机器:补一次随包默认背景(只补 background 相关,用户调过的
+	// 透明度 / 模糊不动),让升级上来的面板也和上游 509 一样有那张背景。只做一次,标记在库里。
+	if fixed, err := panelseed.Repair(st); err != nil {
+		log.Warn("补默认面板背景失败", "err", err)
+	} else if fixed {
+		log.Info("已补上随包默认面板背景(此前没有播种逻辑的老安装)")
+	}
 	authMgr, err := auth.NewManager(st)
 	if err != nil {
 		return nil, nil, err
@@ -681,11 +672,14 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 
 	srv := server.New(server.Options{
 		Logger:     log,
-		Version:    version,
+		Version:    appVersion,
+		DBPath:     filepath.Join(cfg.DataDir, "openbox.sqlite"),
 		Middleware: []server.Middleware{authapi.Require(authMgr)},
 	})
 	authapi.Register(srv.Mux(), authapi.Deps{Auth: authMgr, Log: log})
 	storageapi.Register(srv.Mux(), storageapi.Deps{Store: st})
+	// 图标库(igoutu / iconify 搜索、下载到本地、本地图标增删查):对齐上游 v0.1.509
+	iconsapi.Register(srv.Mux(), iconsapi.Deps{Store: st, Log: log})
 
 	// 核心不可用时档案接口照常工作,只是旧版分流迁移和默认节点组不可用
 	var coreAPI profile.Core
@@ -703,7 +697,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 
 	// 备份:导出(档案 + 节点组,可选订阅和节点,外加面板设置和背景图)和导入;两者共用一个服务(导入同一时刻只做一次)
 	backupSvc := &backup.Service{
-		Profiles: profileSvc, Groups: groupsSvc, Subs: subsSvc, Panel: storageapi.Panel{Store: st}, Version: version,
+		Profiles: profileSvc, Groups: groupsSvc, Subs: subsSvc, Panel: storageapi.Panel{Store: st}, Version: appVersion,
 	}
 	backupapi.Register(srv.Mux(), backupapi.Deps{Exporter: backupSvc, Importer: backupSvc})
 	var genCore singbox.Caller
@@ -928,6 +922,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		log.Warn("创建测速临时目录失败,节点测速、DNS 上游测试不可用", "dir", probeDir, "error", err)
 	}
 	probeRunner := &probe.Runner{Bin: cfg.SingBox, Dir: probeDir}
+	// 随包规则库(只读):按分类名查条目时交给 sing-box 解码;临时文件放在上面建好的 tmp 里。
+	// 出口 IP 的国家判定(egresscountry)也用这一份,所以先建好
+	geoLib := geodata.New(cfg.GeoDir, cfg.SingBox, probeDir)
 
 	// 档案里的 DNS 地区;读不到按 cn(与前端一致)
 	dnsRegion := func(ctx context.Context) string {
@@ -943,6 +940,49 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		return "cn"
 	}
 	wanDNS := func() []string { return system.ReadWANDNS(system.WANResolverFiles) }
+
+	// 出口 IP 与所在国家:和上游 v0.1.509 的 system/router-region.mjs 一个口径。
+	//   - 出口 IP 只问两家国内 DDNS 的回显(ip.3322.net、ddns.oray.com/checkip),并且让临时 sing-box
+	//     打上内核自身流量的标记从直连侧去取。内核开着 tun / auto_redirect 时路由器自己发的连接也会被抓去
+	//     按分流规则走,api.ip.sb、ipwho.is、ipify 这类「IP 检测」站正好落进代理规则,回的是节点的 IP
+	//     ——中国大陆的路由器因此被判成境外(实测:真实出口 39.190.55.110,问 api.ip.sb 回 209.141.37.44 美国)。
+	//   - 国家不看任何外部接口,按随包 geoip 规则库查(见 internal/egresscountry)。
+	// 直连侧问哪台 DNS:档案里直连那台(不是「上游 DNS」记号就照用),否则用系统上游 DNS,
+	// 都没有时由 Fetcher 兜底(223.5.5.5,和随包默认的直连上游一致)
+	directDNS := func() []string {
+		if p, err := profileSvc.Get(context.Background()); err == nil {
+			if d, ok := p["dns"].(map[string]any); ok {
+				if s, _ := d["direct"].(string); s != "" && s != profile.WAN {
+					return []string{s}
+				}
+			}
+		}
+		return wanDNS()
+	}
+	// 先查哪些国家:地区分流里出现的那些(上游 detectEgressCountry 的 first)
+	shareCountries := func(ctx context.Context) []string {
+		groups := clientapp.DefaultShareRegions()
+		if p, err := profileSvc.Get(ctx); err == nil {
+			if arr, ok := p["shareRegions"].([]any); ok && len(arr) > 0 {
+				if raw, err := json.Marshal(arr); err == nil {
+					var custom []clientapp.Group
+					if json.Unmarshal(raw, &custom) == nil && len(custom) > 0 {
+						groups = custom
+					}
+				}
+			}
+		}
+		out := make([]string, 0, 8)
+		for _, g := range groups {
+			out = append(out, g.Regions...)
+		}
+		return out
+	}
+	egressDetector := &egresscountry.Detector{
+		Fetcher:   &egresscountry.Fetcher{Bin: cfg.SingBox, Dir: probeDir, DNS: directDNS},
+		Countries: &egresscountry.Countries{Dir: cfg.GeoDir, Lib: geoLib},
+		First:     shareCountries,
+	}
 
 	// 清 DNS 缓存:内核(读正式配置里的控制接口)、dnsmasq(给进程发 SIGHUP)、systemd-resolved
 	dnsFlushLayers := dnscache.Layers{
@@ -1005,7 +1045,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	dnsapi.Register(srv.Mux(), dnsapi.Deps{
 		WAN:      wanDNS,
 		Region:   dnsRegion,
-		Detector: &regiondetect.Detector{},
+		Detector: egressDetector,
 		// 上游测试:临时 sing-box 让内核真查一次;代理侧经生成配置里的兜底出站
 		Test: (&dnstest.Tester{
 			Query:   probeRunner,
@@ -1181,8 +1221,6 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		return ruleSetDecoder(ctx, rulelist.BinaryMRS, body)
 	})
 	lists := rulelist.NewService(nil).WithDecoder(ruleSetDecoder)
-	// 随包规则库(只读):按分类名查条目时交给 sing-box 解码;临时文件放在上面建好的 tmp 里
-	geoLib := geodata.New(cfg.GeoDir, cfg.SingBox, probeDir)
 	// 规则集链接「立即更新」:只对一个链接重拉重编 .srs(目录与配置生成用的规则集目录一致),不重启、不部署
 	refresher := &singbox.Refresher{
 		Lists: singbox.ListFiles{SingBox: cfg.SingBox, Dir: filepath.Join(cfg.DataDir, "rules")},
@@ -1742,7 +1780,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 提交(替换文件并重启)是 M6-6,还没接上,所以跑完会明确回一句「本次没有改动系统」
 	updateSvc := &update.Service{
 		Checker: &update.Checker{MirrorPrefix: cfg.UpdateMirror, APIBase: cfg.UpdateAPI},
-		Version: version, BuiltAt: builtAt,
+		Version: appVersion, BuiltAt: appBuiltAt,
 		KernelVersion:  func(ctx context.Context) string { return singbox.ReadKernelVersion(ctx, cfg.SingBox).Version },
 		DataDir:        cfg.DataDir,
 		GeoDir:         cfg.GeoDir,
@@ -1853,12 +1891,26 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 
 	// 站点延迟(概览页):请求经内核的面板入站走一遍路由,从内核连接列表认出线路;历史单独存 site-latency-history,不和节点历史混
-	sitelatencyapi.Register(srv.Mux(), sitelatencyapi.Deps{Service: &sitelatency.Service{
-		Hist: &latencyhistory.Service{Store: st, File: "site-latency-history"},
-		Snapshot: func(ctx context.Context) (singbox.KernelSnapshot, error) {
-			return kctl.Connections(ctx)
+	// GET 用面板设置里的「测试站点」;clientAppSvc 在下面才建,所以这里通过闭包取(建好之前为空,用上游默认四个)
+	var clientTestSites func(ctx context.Context) []clientapp.TestSite
+	sitelatencyapi.Register(srv.Mux(), sitelatencyapi.Deps{
+		Service: &sitelatency.Service{
+			Hist: &latencyhistory.Service{Store: st, File: "site-latency-history"},
+			Snapshot: func(ctx context.Context) (singbox.KernelSnapshot, error) {
+				return kctl.Connections(ctx)
+			},
 		},
-	}})
+		Sites: func(ctx context.Context) []sitelatency.Site {
+			if clientTestSites == nil {
+				return nil
+			}
+			out := make([]sitelatency.Site, 0, len(clientTestSites(ctx)))
+			for _, s := range clientTestSites(ctx) {
+				out = append(out, sitelatency.Site{ID: s.ID, URL: s.URL})
+			}
+			return out
+		},
+	})
 
 	// 真实路由测试(做了 DNS 判定、经内核 DNS 入站的解析、真实访问和线路;还没做的见 STATUS.md):经内核的面板入站访问一次,从连接列表认出命中的规则和线路;
 	// 探测前让内核丢掉 DNS 缓存(只是让缓存失效)
@@ -2222,7 +2274,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 
 	// 诊断包:版本 / 固件 / 服务状态 / 脱敏的运行配置和档案 / 最近日志,只读
 	diagnosticsapi.Register(srv.Mux(), diagnosticsapi.Deps{Service: &diagnostics.Service{
-		Version: version, CoreService: cfg.CoreService, PanelService: cfg.PanelService,
+		Version: appVersion, CoreService: cfg.CoreService, PanelService: cfg.PanelService,
 		ConfigFile: filepath.Join(cfg.ConfigDir, "config.json"), Init: system.DetectInitHere(),
 		KernelVersion: func(ctx context.Context) string { return singbox.ReadKernelVersion(ctx, cfg.SingBox).Version },
 		ServiceStatus: svcCtl.Status,
@@ -2260,6 +2312,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		factoryreset.RemoveFiles("内核缓存", filepath.Join(cfg.DataDir, "cache.db")),
 		// 订阅、节点、节点组、档案、面板设置、背景图、各种状态……全部 .json;访问密码留到最后,DNS 接管和虚拟终端的记录是撤销用的、不删
 		factoryreset.Step{Name: "已保存的数据", Run: func(context.Context) error { _, err := st.Clear("auth", "dns-takeover", "terminal-net"); return err }},
+		// 面板设置刚被清空,按随包默认重新播种(上游 wipeAll 之后也再播一次):恢复出厂后面板还是
+		// 上游那套默认外观,而不是前端代码里的出厂值(透明度 90 / 模糊 10 / 没有背景图)
+		factoryreset.Step{Name: "面板默认设置", Run: func(context.Context) error { _, err := panelseed.Seed(st); return err }},
 	)
 	factoryresetapi.Register(srv.Mux(), factoryresetapi.Deps{Service: &factoryreset.Service{
 		Services: svcCtl, CoreService: cfg.CoreService, DNS: dnsSync,
@@ -2291,7 +2346,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 
 	// 激活和教程视频:没有对应概念,只回固定内容(DESIGN D9 和第 8 节),不保存任何东西
 	activationapi.Register(srv.Mux(), activationapi.Deps{
-		Version:      version,
+		Version:      appVersion,
 		RouterKernel: func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) },
 		SingBoxVersion: func(ctx context.Context) string {
 			return singbox.ReadKernelVersion(ctx, cfg.SingBox).Version
@@ -2329,7 +2384,6 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 
 	// 客户端 App 页的信息:路由器标识、局域网地址与网段、地区分流、路由器名称。只读网卡和档案,
 	// 路由器 ID 第一次读时生成并存进状态目录。本地分流的同步状态(client-config:开关、配对码、换码)也在这里;封包等私有约定另列条目
-	egressDetector := &regiondetect.Detector{} // 与 dns/region-detect 各用各的:互不占用「判断中」状态
 	// 内容过滤:规则集和脚本的快照(记录在 content-filter.json,每份文本另存 content-filter/<id>.txt),路由器只存不执行。
 	// 同一个实例既给 content-filter* 接口用,也给本地分流的同步明文取启用集合的快照(同一把锁,拿到的是同一时刻的内容)
 	contentFilterSvc := &contentfilter.Service{Store: st, Dir: filepath.Join(cfg.DataDir, "content-filter")}
@@ -2400,7 +2454,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				DirectTag: b.DirectTag, Failover: b.Failover, Source: b.Source, View: b.View, Kernel: b.Kernel,
 			}, nil
 		},
-		Version: version,
+		Version: appVersion,
 		// 共享服务器换配对码:密码在档案里原子地换(读改写在档案的存储锁里),再走部署让新密码生效;部署和面板的「部署」共用同一份「最近一次部署」记录
 		UpdateServer: func(ctx context.Context, id string, change func(map[string]any) error) (map[string]any, error) {
 			out, err := profileSvc.UpdateServer(ctx, id, change)
@@ -2417,14 +2471,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			r := deploySvc.Run(ctx)
 			return clientapp.DeployResult{OK: r.OK, Busy: r.Busy, Message: r.Message}
 		},
-		// 出口国家:内核在运行时才判(只查询,不改任何设置),结果缓存在状态目录里
-		DetectEgress: func(ctx context.Context) (string, string, error) {
-			r := egressDetector.Detect(ctx)
-			if r.Region == nil {
-				return "", "", errors.New(r.Error)
-			}
-			return r.IP, r.Country, nil
-		},
+		// 出口国家:只查询、不改任何设置,结果缓存在状态目录里(与 dns/region-detect 共用同一个判定器,
+		// 和上游「两处用同一个 fetchEgressIp」一致)
+		DetectEgress: egressDetector.Egress,
 		Running: func(ctx context.Context) (bool, error) {
 			info, err := svcCtl.Status(ctx, cfg.CoreService)
 			if errors.Is(err, system.ErrNoInit) { // 面板不在路由器上(没有 procd / systemd):判断不可用,不是出错
@@ -2433,6 +2482,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			return info.Running, err
 		},
 	}
+	// 站点延迟 GET 用面板设置里的「测试站点」,与客户端页 / App 的 regions 用同一份
+	clientTestSites = clientAppSvc.TestSites
 	clientappapi.Register(srv.Mux(), clientappapi.Deps{Service: clientAppSvc, Config: clientAppSvc, File: clientAppSvc, Pair: clientAppSvc, Share: clientAppSvc, Egress: clientAppSvc})
 
 	contentfilterapi.Register(srv.Mux(), contentfilterapi.Deps{Service: contentFilterSvc})
@@ -2459,6 +2510,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}})
 
 	// 前端静态文件与前端路由回落;最后挂,/api 下的路径由各接口分组优先处理
+	//
+	// /api 精确路径单独挂前端入口页:上游 v0.1.509 实测 GET/POST /api 都是 200 + index.html
+	// (静态回落挂在路由之前),而 /api/ 子树仍是纯文本 404(见 server.New)。不挂这个的话
+	// ServeMux 会因为存在 "/api/" 而把 /api 301 到 /api/,与上游不一致。
+	srv.Mux().Handle("/api", server.SPAHandler(cfg.WebDir))
 	srv.Mux().Handle("/", server.StaticHandler(cfg.WebDir))
 
 	// 再加一项:在线换出站(不重启内核)。起来先对一轮账 —— 面板停着时改过的、上次没换进去的,

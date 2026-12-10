@@ -234,7 +234,7 @@ jobs:
           fi
 
       # 内核要现编:两个都是打过 open-box 补丁的源码(地址与 sha256 钉在 versions.env),
-      # 不能用 SagerNet / MetaCubeX 的官方二进制(见 docs/M6.md 第六节 c)。
+      # 不能用 SagerNet / MetaCubeX 的官方二进制。
       # --geodata-build:下载规则库源码(校验 sha256)并用刚编好的 sing-box 把全部分类编成 .srs 随包。
       # versions.env 的 INCLUDE_GEODATA=1 时,这一步缺了会在 build-package.sh 里直接失败。
       - name: Build package
@@ -417,6 +417,31 @@ jobs:
             sha256sum "$s.sh" > "$s.sh.sha256"
           done
           ls -l ./*.tar.gz ./*.sh ./*.sha256 SHA256SUMS
+
+      # 上游格式的资产别名。update.sh 照搬上游取法时用的是
+      #   open-box-<版本>-linux-<架构>.tar.gz(带版本号)或 open-box-linux-<架构>.tar.gz(稳定名),
+      # 校验一律「资产名.sha256」,不是合并的 SHA256SUMS。
+      # 放在 release 阶段而不是打包阶段:pkg/ 里保持只有唯一的那个包,
+      # 打包步骤的 `pkgs=(pkg/*.tar.gz)` 单包断言和 `tar -tzf pkg/*.tar.gz` 才不会被打破。
+      # 旧的 openbox-<版本>-... 必须一起发出去,已经装在机器上的旧 update.sh 认那个名字。
+      - name: Add upstream-format aliases
+        run: |
+          set -eu
+          version='${{ needs.prepare.outputs.version }}'
+          # 架构后缀要按 update.sh 的写法:x86_64 → x64,arm64 → arm64。
+          # 包本身叫 ...-linux-amd64 / -arm64,但别名必须换成 x64:
+          # update.sh 的 ARCH 是 x64,名字不一致就永远取不到。
+          for pair in "amd64:x64" "arm64:arm64"; do
+            src_arch="${pair%%:*}"
+            ob_arch="${pair##*:}"
+            src="openbox-${version}-linux-${src_arch}.tar.gz"
+            [ -f "$src" ] || { echo "::error::缺少 $src"; exit 1; }
+            for alias in "open-box-${version}-linux-${ob_arch}.tar.gz" "open-box-linux-${ob_arch}.tar.gz"; do
+              cp "$src" "$alias"
+              sha256sum "$alias" > "$alias.sha256"
+            done
+          done
+          ls -l open-box-*.tar.gz open-box-*.sha256
 
       - name: Compose release notes
         run: |

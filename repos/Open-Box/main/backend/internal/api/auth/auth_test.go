@@ -80,6 +80,17 @@ func (r result) want(t *testing.T, status int, key, val string) {
 	}
 }
 
+// wantAuth 断言登录 / 设密 / 改密的成功响应:上游只有 enabled + authenticated(没有 passwordSet)。
+func (r result) wantAuth(t *testing.T, enabled, authed bool) {
+	t.Helper()
+	if r.status != 200 || r.body["enabled"] != enabled || r.body["authenticated"] != authed {
+		t.Fatalf("状态不符: %d %v, 期望 enabled=%v authenticated=%v", r.status, r.body, enabled, authed)
+	}
+	if _, has := r.body["passwordSet"]; has {
+		t.Fatalf("登录响应不该带 passwordSet(上游没有): %v", r.body)
+	}
+}
+
 func (r result) wantStatus(t *testing.T, enabled, authed, set bool) {
 	t.Helper()
 	if r.status != 200 || r.body["enabled"] != enabled || r.body["authenticated"] != authed || r.body["passwordSet"] != set {
@@ -130,19 +141,19 @@ func TestFullFlow(t *testing.T) {
 	e.do(other, "GET", "/api/health", "").want(t, 200, "", "")
 	e.do(other, "POST", "/api/auth/login", `{"password":"nope"}`).want(t, 401, "code", "ACCESS_PASSWORD_INVALID")
 	e.do(other, "GET", "/api/private", "").want(t, 401, "code", "ACCESS_PASSWORD_REQUIRED")
-	e.do(other, "POST", "/api/auth/login", `{"password":"secret-1"}`).wantStatus(t, true, true, true)
+	e.do(other, "POST", "/api/auth/login", `{"password":"secret-1"}`).wantAuth(t, true, true)
 	e.do(other, "GET", "/api/private", "").want(t, 200, "", "")
 
 	// 修改密码:必须先登录,必须给对当前密码
 	e.do(e.client(), "POST", "/api/auth/change-password", `{"currentPassword":"secret-1","newPassword":"newpass1"}`).want(t, 401, "code", "ACCESS_PASSWORD_REQUIRED")
 	e.do(c, "POST", "/api/auth/change-password", `{"currentPassword":"bad","newPassword":"newpass1"}`).want(t, 401, "code", "ACCESS_PASSWORD_INVALID")
 	e.do(c, "POST", "/api/auth/change-password", `{"currentPassword":"secret-1","newPassword":"abc"}`).want(t, 400, "error", "PASSWORD_TOO_SHORT")
-	e.do(c, "POST", "/api/auth/change-password", `{"currentPassword":"secret-1","newPassword":"newpass1"}`).wantStatus(t, true, true, true)
+	e.do(c, "POST", "/api/auth/change-password", `{"currentPassword":"secret-1","newPassword":"newpass1"}`).wantAuth(t, true, true)
 	// 本机会话因重发 Cookie 保持有效,另一个浏览器的会话失效
 	e.do(c, "GET", "/api/private", "").want(t, 200, "", "")
 	e.do(other, "GET", "/api/private", "").want(t, 401, "code", "ACCESS_PASSWORD_REQUIRED")
 	e.do(e.client(), "POST", "/api/auth/login", `{"password":"secret-1"}`).want(t, 401, "code", "ACCESS_PASSWORD_INVALID")
-	e.do(other, "POST", "/api/auth/login", `{"password":"newpass1"}`).wantStatus(t, true, true, true)
+	e.do(other, "POST", "/api/auth/login", `{"password":"newpass1"}`).wantAuth(t, true, true)
 
 	// 登出
 	lo := e.do(c, "POST", "/api/auth/logout", "")
@@ -169,9 +180,12 @@ func TestLoginRateLimitOverHTTP(t *testing.T) {
 		e.do(other, "POST", "/api/auth/login", `{"password":"bad"}`).want(t, 401, "code", "ACCESS_PASSWORD_INVALID")
 	}
 	r := e.do(other, "POST", "/api/auth/login", `{"password":"secret-1"}`)
-	r.want(t, 429, "code", "ACCESS_PASSWORD_LOCKED")
-	if r.resp.Header.Get("Retry-After") == "" || !strings.Contains(r.body["message"].(string), "秒") {
-		t.Fatalf("429 应带 Retry-After 和中文提示: %v", r.body)
+	r.want(t, 429, "code", "ACCESS_LOCKED")
+	if r.resp.Header.Get("Retry-After") == "" || !strings.Contains(r.body["message"].(string), "Too many failed attempts") {
+		t.Fatalf("429 应带 Retry-After 和上游同款提示: %v", r.body)
+	}
+	if r.body["retryAfter"] == nil {
+		t.Fatalf("429 应带 retryAfter(上游有这个字段): %v", r.body)
 	}
 }
 
@@ -196,12 +210,44 @@ func TestSecureCookieBehindHTTPSProxy(t *testing.T) {
 func TestMethodsAndResponseHeaders(t *testing.T) {
 	e := newEnv(t)
 	c := e.client()
-	e.do(c, "GET", "/api/auth/login", "").want(t, 405, "", "")
-	e.do(c, "GET", "/api/auth/setup", "").want(t, 405, "", "")
-	e.do(c, "POST", "/api/auth/status", "").want(t, 405, "", "")
+	// 没设密码时 login 在守卫之下(上游 462 的豁免集合只有 health/status/setup),所以是 403
+	e.do(c, "GET", "/api/auth/login", "").want(t, 403, "error", "PASSWORD_SETUP_REQUIRED")
+	e.do(c, "GET", "/api/auth/setup", "").want(t, 404, "", "")
+	e.do(c, "POST", "/api/auth/status", "").want(t, 404, "", "")
 	if cc := e.do(c, "GET", "/api/auth/status", "").resp.Header.Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("鉴权响应不应被缓存: %q", cc)
 	}
+}
+
+// TestChangePasswordNonPostIs404 覆盖「非 POST 的 change-password 由路由器回 404」:
+// 实测 v0.1.509 的 GET/PUT/DELETE/PATCH 都是 404 纯文本(它的 auth 组没有会话中间件,
+// 改密由处理函数自查),而 v0.1.462 是全局守卫先回 401。两版不一致,按口径对齐 509。
+func TestChangePasswordNonPostIs404(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	// 先设好密码,确保走的是「设了密码」这条分支
+	e.do(c, "POST", "/api/auth/setup", `{"password":"1111"}`).want(t, 200, "", "")
+	for _, m := range []string{"GET", "PUT", "DELETE", "PATCH"} {
+		r := e.do(c, m, "/api/auth/change-password", "")
+		// 路由层 404 是纯文本,解析不出 JSON,所以 body 是 nil
+		if r.status != 404 || r.body != nil {
+			t.Fatalf("%s 应是 404 纯文本: %d %v", m, r.status, r.body)
+		}
+	}
+	// POST 仍然要求会话(没有会话时处理函数自己回 401)
+	e.do(e.client(), "POST", "/api/auth/change-password", `{"currentPassword":"x","newPassword":"yyyy"}`).
+		want(t, 401, "code", "ACCESS_PASSWORD_REQUIRED")
+}
+
+// TestLoginTolerantBody 覆盖「空体 / 坏 JSON 当空密码试一次」:
+// 实测 v0.1.509 对这两种请求体都回 401 ACCESS_PASSWORD_INVALID(并计入失败次数),不是 400。
+func TestLoginTolerantBody(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	e.do(c, "POST", "/api/auth/setup", `{"password":"1111"}`).want(t, 200, "", "")
+	e.do(e.client(), "POST", "/api/auth/login", "").want(t, 401, "code", "ACCESS_PASSWORD_INVALID")
+	e.do(e.client(), "POST", "/api/auth/login", "notjson").want(t, 401, "code", "ACCESS_PASSWORD_INVALID")
+	e.do(e.client(), "POST", "/api/auth/login", `{"password":""}`).want(t, 401, "code", "ACCESS_PASSWORD_INVALID")
 }
 
 func TestOversizedBodyRejected(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 )
 
@@ -32,6 +33,11 @@ const (
 	localDNSRegex       = `(^[^.]+$|\.(lan|local|home|internal|home\.arpa)$)`
 	ruleTargetDelimiter = ","
 )
+
+// ghfastDirectHosts 是上游 v0.1.509 写死的订阅加速域名(真机 .5 的 mihomo.yaml:
+// `DOMAIN,ghfast.top,DIRECT` 三条路由规则 + fake-ip-filter 里同样的 real-ip 三条)。
+// v0.1.462 没有这三条,是 509 新增的,所以 main 按 509 补上。
+var ghfastDirectHosts = []string{"ghfast.top", "gh-proxy.com", "gh.llkk.cc"}
 
 // DNSUpstreamBoot 是上游 DNS 的 bootstrap 解析器(与 core 的 mihomoDnsUpstreams 同形)。
 type DNSUpstreamBoot struct {
@@ -285,6 +291,11 @@ type DNSBuildInput struct {
 	IPv6Mode string // node / ipv4 / bypass / off(上游 qt)
 	Platform string // openwrt / container / linux …
 
+	// ProxyHosts 是所有代理(节点 / 链式 / 共享)的服务器域名,按 proxies 里的出现顺序去重。
+	// 上游 v0.1.509 会把它们逐条写进 fake-ip-filter 的 real-ip 段:
+	// 代理服务器自己必须解析出真实 IP(见真机 .5 mihomo.yaml),否则连不上。
+	ProxyHosts []string
+
 	DeployedProviders map[string]Provider // 上次已经写过的 provider(tag → 条目),能复用就复用
 }
 
@@ -295,6 +306,42 @@ type DNSBuildResult struct {
 	// Warnings 是装配时跳过了什么(例如「不进 FakeIP 的域名」里引用了没注册的规则集)。
 	// 跳过不能静默:会带进 BuildResult.Warnings,再写进 inputs 快照的 warning。
 	Warnings []string
+}
+
+// normalizeProxyHosts 去掉空值、IP 字面量与重复项,保留首次出现的顺序。
+// IP 字面量写进 fake-ip-filter 是噪音(fake-ip 只换域名),上游不会出现这种条目。
+func normalizeProxyHosts(hosts []string) []string {
+	seen := make(map[string]bool, len(hosts))
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" || seen[h] {
+			continue
+		}
+		if _, err := netip.ParseAddr(h); err == nil {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
+// mihomoFakeIPRange 是上游 internal/kernel.MihomoFakeIPRangeOption(真机 v0.1.509 反汇编):
+// 档案 dns.fakeIpRange 填了合法 IPv4 网段时取「网络地址 +1」当 mihomo 的 fake-ip-range
+// (198.20.0.0/16 → 198.20.0.1/16,和上游写死的 198.18.0.1/16 同一写法:占位地址从 +1 起);
+// 没填 / 不是 IPv4 CIDR 时用上游写死的 198.18.0.1/16。上游不校验 +1 之后是否还在网段内(/24 的 .255 会进到下一段),
+// 这里同样不校验,保持逐字节一致。
+func mihomoFakeIPRange(dns map[string]any) string {
+	s, _ := dns["fakeIpRange"].(string)
+	if s = strings.TrimSpace(s); s != "" {
+		if p, err := netip.ParsePrefix(s); err == nil && p.Addr().Is4() {
+			if next := p.Addr().Next(); next.Is4() {
+				return fmt.Sprintf("%s/%d", next, p.Bits())
+			}
+		}
+	}
+	return fakeIPRangeV4
 }
 
 // BuildDNSConfig 对应上游 EC:装配 dns 段与它要用的 rule-providers。
@@ -457,6 +504,16 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		userMode, userLines, userWarnings := userFakeIPFilter(dns, in.Kinds, providers)
 		filterMode = userMode
 		fakeIPFilter = append(fakeIPFilter, rewriteFilter...)
+		// 上游 v0.1.509 写死的三条订阅加速域名:直连 + 不进假 IP(真机 .5 mihomo.yaml
+		// 的 fake-ip-filter 第 3~5 条,顺序也照它)。462 没有这三条,属于 509 新增。
+		for _, h := range ghfastDirectHosts {
+			fakeIPFilter = append(fakeIPFilter, "DOMAIN,"+h+",real-ip")
+		}
+		// 代理服务器域名:必须解析出真实 IP,否则 FakeIP 会把节点地址也换成占位地址。
+		// 上游把 proxies 里每个域名型 server 按出现顺序写在这里(真机 .5 第 6~18 条)。
+		for _, h := range normalizeProxyHosts(in.ProxyHosts) {
+			fakeIPFilter = append(fakeIPFilter, "DOMAIN,"+h+",real-ip")
+		}
 		fakeIPFilter = append(fakeIPFilter, localNameFilter...)
 		fakeIPFilter = append(fakeIPFilter, userLines...)
 		warnings = append(warnings, userWarnings...)
@@ -524,7 +581,7 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	} else {
 		cfg.Set("enhanced-mode", "redir-host")
 	}
-	cfg.Set("fake-ip-range", fakeIPRangeV4)
+	cfg.Set("fake-ip-range", mihomoFakeIPRange(dns))
 	range6 := ""
 	if in.IPv6Mode == "node" {
 		range6 = fakeIPRangeV6
@@ -536,7 +593,10 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	}
 	cfg.Set("default-nameserver", []string{ServerURL(boot)})
 	cfg.Set("use-system-hosts", false)
-	cfg.Set("proxy-server-nameserver", proxyURLs)
+	// proxy-server-nameserver:解析代理服务器域名用的上游。上游 v0.1.509 写的是「直连 DNS」
+	// 原样(真机 .5 = ["udp://223.5.5.5:53"]),不带 #RULES —— 代理隧道还没起来时,
+	// 这个解析不能依赖规则分流。此前这里错用了代理 DNS(#RULES),等于让隧道自己解析自己。
+	cfg.Set("proxy-server-nameserver", directURLs)
 	cfg.Set("direct-nameserver", directURLs)
 	cfg.Set("nameserver", serversFor(fallback))
 	// v0.1.496:把「指定域名 DNS」(dns.domainUpstreams)并进策略。此前 mihomo 一侧完全不读它,

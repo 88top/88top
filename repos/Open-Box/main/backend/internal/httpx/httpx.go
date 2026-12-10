@@ -10,8 +10,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"sort"
-	"strings"
 )
 
 // JSON 写出 JSON 响应。
@@ -30,6 +28,12 @@ func Error(w http.ResponseWriter, status int, msg string) {
 	JSON(w, status, map[string]string{"error": msg})
 }
 
+// Message 写出 {"message":"..."}:上游 v0.1.509 的 /api/openbox/traffic/* 用这个形状
+// (实测 day/hour/month/drill 的参数错误都是纯 {"message":"英文"} 的 400)。
+func Message(w http.ResponseWriter, status int, msg string) {
+	JSON(w, status, map[string]string{"message": msg})
+}
+
 // CodeError 写出带机器码的错误:{"code":"X","error":"信息","message":"信息"}。
 // 前端据 code 判断(例如 401 + ACCESS_PASSWORD_REQUIRED),据 error / message 展示。
 func CodeError(w http.ResponseWriter, status int, code, msg string) {
@@ -42,25 +46,18 @@ func ErrorCode(w http.ResponseWriter, status int, code, msg string) {
 	JSON(w, status, map[string]string{"error": code, "message": msg})
 }
 
-// NotFound 是 /api/ 下未知路径的统一响应。
-func NotFound(w http.ResponseWriter, _ *http.Request) {
-	Error(w, http.StatusNotFound, "接口不存在")
+// NotFound 是路由层没有匹配时的 404:与上游 v0.1.509 一致,纯文本 "404 page not found\n"。
+//
+// 实测(.5 = v0.1.509,.7 = v0.1.462):未知路径、方法不匹配都是 http.NotFound 的那一份响应
+// (Content-Type: text/plain; charset=utf-8,Content-Length: 19,没有 Allow 头)。业务层的
+// 「这个对象不存在」不要用这个函数,用 Error(w, 404, ...) 保持 JSON 错误体。
+func NotFound(w http.ResponseWriter, r *http.Request) {
+	http.NotFound(w, r)
 }
 
-// Methods 按 HTTP 方法分发;其它方法返回 JSON 格式的 405(标准库默认返回纯文本)。
+// Methods 按 HTTP 方法分发;方法不匹配时与上游一致返回 404(不是 405,也没有 Allow 头)。
 // 注册 HEAD 以外的方法时,GET 会自动兼容 HEAD。
 func Methods(m map[string]http.HandlerFunc) http.HandlerFunc {
-	allow := make([]string, 0, len(m)+1)
-	for k := range m {
-		allow = append(allow, k)
-	}
-	if _, ok := m[http.MethodGet]; ok {
-		if _, has := m[http.MethodHead]; !has {
-			allow = append(allow, http.MethodHead)
-		}
-	}
-	sort.Strings(allow)
-	allowHeader := strings.Join(allow, ", ")
 	return func(w http.ResponseWriter, r *http.Request) {
 		method := r.Method
 		h, ok := m[method]
@@ -68,8 +65,7 @@ func Methods(m map[string]http.HandlerFunc) http.HandlerFunc {
 			h, ok = m[http.MethodGet]
 		}
 		if !ok {
-			w.Header().Set("Allow", allowHeader)
-			Error(w, http.StatusMethodNotAllowed, "不支持的请求方法")
+			NotFound(w, r)
 			return
 		}
 		h(w, r)
@@ -98,6 +94,17 @@ func DecodeJSON(w http.ResponseWriter, r *http.Request, v any, maxBytes int64) b
 	}
 	Error(w, http.StatusBadRequest, "请求体不是有效的 JSON")
 	return false
+}
+
+// DecodeJSONTolerant 与 DecodeJSON 一样读请求体,但解析失败时不写响应、直接返回 false,
+// 由调用方决定「解析不出来」怎么处理。
+//
+// 用在两处上游语义是「坏请求体等于空参数」的接口(实测 v0.1.509):
+//   - POST /api/auth/login 空体 / 坏 JSON → 401 ACCESS_PASSWORD_INVALID(当空密码试一次);
+//   - POST /client/v1/{routerId}/pair 空体 → 404 {"error":"unpaired"}(先认路由器,再管请求体)。
+func DecodeJSONTolerant(w http.ResponseWriter, r *http.Request, v any, maxBytes int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	return json.NewDecoder(r.Body).Decode(v) == nil
 }
 
 // NoStore 禁止缓存响应(鉴权、配置类接口用)。
