@@ -15,19 +15,104 @@
 
 - 模块:M0 骨架、M1 配置流水线、M2 DNS 与过滤、M3 观测、M4 自动化、M5 系统运维、M6 打包与发布,代码与单元测试均已完成;
   双内核(sing-box / Mihomo)装配、预检、切换与回滚已完成;`update` 的下载 → 校验 → 解包 → 提交 → 重启已在隔离安装根上真跑通。
-- 与上游:`catch-up-upstream` 当前是 v0.1.511;main 近期按 v0.1.509 / v0.1.510 对齐(见 `git log`)。键集与引用的核对口径见 `docs/ALIGNMENT.md` 第 2 节。
-- 面板 / 后端接口:面板调用的接口后端全部有路由,`docs/ENDPOINTS.md` 无「缺口」条目。
+- 与上游:`catch-up-upstream` 当前是 v0.1.511,main 已按 511 对齐,**非例外差集为 0**(2026-12-11 复核):
+  缺 64 键 = 例外 C 49 + D 14 + G 1;多 97 键全属例外 E;值差异 2 属例外 B 白名单;引用差 69 全在例外 A/B/C/D/G 内。
+  三语各 2548 键,`verify-i18n.py --upstream` 退出码 0。口径见 `docs/ALIGNMENT.md` 第 2 节。
+- 面板 / 后端接口:面板调用的接口后端全部有路由(102 条 `/api/openbox/...` 调用逐条核对,未注册 0),`docs/ENDPOINTS.md` 无「缺口」条目。
+- 解锁判定:12 项里 10 项与 511 在 TW/JP/HK/KR/SG/MY 逐项一致(含 region);`gemini` 与 `max` 两项是 511 自身不稳
+  (前者全域 failed、后者同地区换节点就翻转),main 按真实响应判定,不照抄其错误结果。详见下方待办 1 的解锁段。
 - 工作流:`origin/main` 上 `backend.yml` 与 `release-backend.yml` 都在(同步脚本删过它们多次,开工先确认)。
 
 ## 待办(按顺序做)
 
-1. **落地例外 F:卸载多调一次 `openbox-panel cleanup`(代码尚未落地,先做这个)。**
-   现状与 F 不符:`32f445c` 已删掉 `cleanup` 子命令与 `internal/cleanup` 包,`scripts/uninstall.sh` 目前与上游逐字节一致。要做:
-   - `git show 32f445c^` 取回 `internal/cleanup`(`cleanup.go` / `cleanup_test.go`)与 `main.go` 里的 `cleanup` 子命令(`dnsReverter` / `runCleanup`);
-   - `07c3cbf` 已把 vterm 的命名空间 / veth 命名与固定 MAC 对齐上游,恢复后核对 cleanup 拆的是**新名字**,跑 `go build ./...` 与 `go test ./internal/system/... ./internal/cleanup/...`;
-   - `scripts/uninstall.sh` 在「`$PANEL_SVC disable`」之后、「`$CORE_SVC stop`」之前插入一行:限时 90 秒、`|| true`,上方注释写明这是有意例外及原因;
-   - 核对 A~F 扫描时把这一行的命中视为预期;落地后删掉本条。
-   **别再删 cleanup**:它是例外,不是死代码。
+1. **对齐 v0.1.511:已完成,差集只剩例外 A~G**(2026-12-10 比对结论:462 与 511 **不一致**,main 对齐 511;462 的 Node 明文只作理解参考。节点标签 25 键已于 2026-12-10 晚随代码补齐)。
+   依据:462 2230 键、500 2420 键、511 2515 键;462 独有 `bandwidthManualTest` / `obUpdateChannel*`;`uptimeUnderMinute` 在 462 与 500 都有、511 删除;500→511 新增 96 键、改写 10 条长文案(评分公式、订阅登录提示等)。
+   已对齐:6 条评分公式长文案(1.5×→2×、每周期补测 2 次、最新成功记录)、`unitMinute` / `unitSecond`、4 个 `quality*` 键(上游亦未引用)、删除 `uptimeUnderMinute`(511 已删)。
+   已对齐(2026-12-10 晚):22 个 `subscriptionProgress*` + `subscriptionPreviewRetry`。后端在 `POST /subscriptions`、`/preview`、`/login`、`PATCH /{id}` 上按 `Accept: application/x-ndjson` 逐行回 `{progress}` / `{result}` / `{error}`,阶段 `login → fetching → parsing → vetting → saving → applying`;前端 `requestNdjson` 在 content-type 不是 ndjson 时回落 `json()`,老后端照样能用。
+   **评分扣分阶梯已改代码**(2026-12-10 晚):`bwDrop` 由 6·(1.5ⁿ−1)(3 / 7.5 / 14.25 / 24.375 / 30)改为
+   6·(2ⁿ−1)(6 / 18 / 30 封顶),与 511 文案「刚失败 1 次扣 6 分、等效 2 次扣 18 分」一致;底数走 `bwFailStep`、
+   首项走 `bwDropUnit` 两个常量,`TestBwDropFormula` / `TestBwDropScalesWithWeight` 已同步。511 文案没再给封顶值,
+   沿用原封顶 30(= 30% 权重下该维度能贡献的上限),所以第 3 次失败起就扣到顶。
+   已对齐(2026-12-10 晚,节点标签 25 键 + 6 个 `nodeScoreRefresh*` 死键):
+   - 浮层改成上游 v0.1.511 的六页签:延时 / 带宽 / 评分 / 解锁 / 节点 / 风险。**页签标签**用 `nodeTipTab*` 六个键,
+     **标题栏**用 `nodeTipLatency` / `nodeTipBandwidth` / `nodeTipScore` / `nodeTipUnlock` / `nodeInfo` / `nodeRiskAssessment`(与上游同一分工)。
+   - 评分页签:`LatencyTag` 的评分段改成按钮,点击走上游的六条 Toast(`nodeScoreRefreshStarted` → 重测延迟 →
+     `nodeScoreRefreshUnavailable` / 排队带宽后 `nodeScoreRefreshQueued` / `nodeScoreRefreshDone`,出错 `nodeScoreRefreshFailed`),
+     最后强刷一次评分表(`loadNodeScores(true)`)。浮层里的评分页签显示当前分 + `nodeTipScoreUnit`。
+     **与上游的差别**:上游那一页是 10 条评分历史(`GET /node-quality/scores/history?tag=`),main 只保留订阅级评分历史,
+     没有节点级评分历史,所以这一页只显示当前分;等节点级评分历史落库后再补。
+   - 解锁页签:`NodeUnlockPanel.vue` 两张表(流媒体 tiktok / primevideo / disneyplus / netflix / max / 4gtv,AI chatgpt / claude /
+     gemini / copilot / grok / dola),状态映射与上游逐条一致(`yes` + netflix 或 detail=full →「全部剧集」,`originals` /
+     `restricted`(detail=rate_limit)/ `banned`(detail=vpn)/ `no` / `failed`(detail=timeout));全部失败时保留上一次结果并提示
+     `nodeUnlockAllFailed`。
+   - 后端新增 `backend/internal/nodeunlock`:`POST /api/openbox/node-info/{tag}/unlock`(body `{refresh}`,55 秒预算,
+     30 分钟缓存、15 秒内重复刷新仍按缓存),经节点起临时 sing-box 一次并行探完,`probe.Result` 新增 `Status`/`Location` 字段供判定。
+     **判定是自己写的**:上游后端闭源,`source` 写的 `MediaUnlockTest` 那个同名开源项目没有 LICENSE,不能 import 也不能拷逻辑。
+     探测表与判定口径按 2026-12-10 真机对账(上游 511 @192.168.2.5 与 main @192.168.2.6,**同一节点、出口 IP 相同**)重写:
+     探的不是各家首页,而是上游实际用的端点——`tiktok.com/explore`、`primevideo.com`、`disneyplus.com`、
+     netflix 三个固定标题页(`81280792` / `70143836` / `80018499`)、`max.com`、4gtv 的 `api2.4gtv.tv//Vod/GetVodUrl3`(**只认 POST**)、
+     `chatgpt|claude|grok` 的 `/cdn-cgi/trace`、`gemini.google.com/?hl=en`、`copilot.microsoft.com/c/api/user`、`dola.com/chat/`。
+     判定要点:2xx → yes;301/302 到**同站带地区段**的路径(netflix 的 `/tw-en/title/…`)→ yes 且取地区;
+     302 到 `google.com/sorry`(gemini 的异常流量验证页)→ failed;
+     401/403 → banned;404/405 → no;429 → restricted;没响应 → failed。
+     `region` 从服务自报的字段取:trace 的 `loc=`、copilot 的 `regionCode`、netflix 跳转里的 `/tw-en/`(上游同源);
+     服务没报的,用同一次检测的出口地区补(上游 7 个地区都是这么显示的:有结论的项都带地区,唯独 4gtv 不带)。
+     探测统一带浏览器 UA:primevideo / netflix 对非浏览器 UA 直接断连(实测 EOF,Go 默认 UA 与 curl 都试过)。
+     **按上游逐家补齐(2026-12-11,三台真机 + 2.5 的 API 直接对账)**:原来那 5 项不一致的全部落地了,
+     做法都是先摸清上游到底问哪个接口,再照那个接口自己实现(仍然没有拷 MediaUnlockTest 的代码):
+     - `disneyplus`:首页在哪个地区都 200 且内容一致(TW 与 JP 的 HTML 只差一个脚本 hash 的 124 字节),
+       分不出来。改成走迪士尼自己的授权接口三步串行:设备注册(`/devices`,201 + assertion)→ 换令牌
+       (`/token`,token-exchange + `subject_token_type=urn:bamtech:params:oauth:token-type:device`)→
+       `refreshToken` 查询(`graph/v1/device/graphql`)。令牌端点回 400 `forbidden-location` 就是**该地区不能用**;
+       否则看 GraphQL 里的 `inSupportedLocation` / `countryCode`。客户端密钥用 disneyplus.com 页面里公开的
+       `clientApiKey`。响应 5KB / 13KB,截断长度单独放到 16KB(refresh_token 与 countryCode 都在后半段)。
+     - `max`:max.com 整站 301 到 hbomax.com(品牌合并),那条跳转把地区差异盖住了;改探 `hbomax.com` 本身:
+       2xx → yes,401/403 → banned(实测 SG 是 banned),连不上 → failed。
+     - `4gtv`:接口在哪个地区都回 `202 + {"Success":false,"ErrMessage":"失敗"}`(TW/KR/JP 响应逐字相同),
+       状态码和正文都分不出地区。上游只有 TW 判 yes,所以按同一次检测的出口地区判:TW → yes,其余 → no;
+       拿不到地区(所有 trace 都失败)时退回「接口可达即 yes」。
+     - `primevideo` / `claude` / `gemini` 那几项经复测是上游自己抖动(同一节点连查三次,结论会变),
+       不是判定口径不同,保持原样。
+     **2026-12-11 第二轮对账(用上游 511 @2.5 与 main @2.6 逐节点比,只取上游能给出结论的节点)**:
+     又发现三处「只看状态码就判 yes」的漏判,都已按上游口径补上:
+     - `tiktok`:不提供的地区(HK)把 `/explore` **302 到 `/hk/about`**,原来按「3xx=通」判了 yes;
+       现在跳到 `/about` 判 **no**(其余同站跳转仍算 yes)。
+     - `claude`:HK 首页 302 到 `claude.com/app-unavailable-in-region`,但该出口的 trace 仍是 200/`loc=HK`,
+       所以只看 trace 会误判 yes;现在按地区名单判 **no**(HK/MO/CN)。
+     - `chatgpt`:同上,OpenAI 不向 HK 提供服务,按地区名单判 **banned**(HK/MO/CN)。
+     - `grok`:TW/HK 之外,**SG 也判 banned**(这些地区首页回 403 + Cloudflare 挑战页);KR/JP/MY/US 判 yes。
+     **这一轮之后的差异**只剩两项,且两项都是上游 511 自己不稳,不是口径不同:
+     `gemini`(511 在 US/JP/HK/TW/KR/SG **全部** failed,MY 甚至报 `no/CN`,我们按实际页面判 yes);
+     `max`(511 同一地区不同节点会翻转:SG01/SG02 banned、SG03 yes;TW 一会 yes 一会 failed)。
+     其余 10 项在 HK/TW/JP/KR/SG/MY 上逐项一致(含 region),HK 已从 8/12 提到 11/12。
+   没有待补键:`verify-i18n.py --upstream` 退出码 0,三语各 2548 键(2026-12-10 按 B 类把 `chainProxyEmptyHintSuffix` 保留回来,只删引用)。
+   原剩的 **`customDnsAdd`(添加自定义 DNS / 备用 DNS)归入例外 G:整体不做**(2026-12-10 维护者定)。三语不补、
+   面板不做「添加 DNS」按钮、不支持同一处再加备用 DNS(上游存为 `fallbacks`,上限 4 条)、DNS 后端保持单条;
+   闸门按前缀表把它从「缺失」里剔除,`panel/scripts/i18n-pending.txt` 为空。上游以后新增同类的备用 DNS 键也不补。
+   原因与「以后要做」的前置(两内核分别实测、sing-box 的 `domain_resolver` 只能挂一台)见 `docs/ALIGNMENT.md` 第 3 节 G。
+   引用补齐(2026-12-10 晚,按 511 dist 的 `$t("键")` 字面量对账,非例外项清零):
+   `subscriptionPreviewLoading`(预览区第一帧文案,有进度后换阶段文案)、`unitSecond`(`formatUptime` 改成上游的三档:
+   按天 / 小时 / 分钟,不足一小时带秒,如 `3m20s`,不再是 `3m`)。
+   **4 个旧写法键已按 511 对齐(2026-12-10 晚,查清上游 dist 后改代码;键仍保留在三语里,只删引用)**:
+   原以为「上游用 `qualityExpand` / `qualityCollapse` 换名」,实际是上游把这些交互改了,不是换键。
+   - `qualityShowAllNodes` / `qualityShowFirstNodes`:上游 511 的 `NodeQualityCard` 没有任何分页(`.slice` 只用于分数历史),
+     展开一个订阅就把该组节点全画出来;main 原有的「默认只画前 10 个 + 显示全部」是 391~500 时代的写法,已删掉这段分页。
+   - `qualityBandwidthUnmeasured`:上游只用 `qualityBandwidthUnmeasuredTip`(tip 里),行内短标签对「没测过带宽」也写
+     `qualityProvisional`(暂估),与「暂估」同一档;main 已改成同一档,原键保留不引用。
+   - `trafficHourSelected`:上游 511 选中某小时后**图例整行 `invisible`**(`hover ? true : selected>=0 ? false : total>0`),
+     数值只跟「悬停 > 峰值」;main 原来写「已选」那行字并让数值跟选中,已按上游改。小时选中本身上游也有,不是 main 独有。
+   复核:`cmp-upstream-refs.py` 的「main 引用、上游没引用」从 6 降到 2(`manageHiddenGroup` / `customIcon` 两个 `v-if` 动态键误报),
+   这 4 个键落到「两侧都没引用」。
+   **2026-12-10 晚复核更正**(维护者独立核对 511 dist 后指出,数字以此为准):键集差 **64** = C 49 + D 14 + G 1,
+   A 类(activation / comingSoon / tutorial)的键 main 都保留着,**不算缺**;main 多出 **97** 全属 E(`dnsFakeIpFilter*` / `nodePort*`)。
+   引用差 **69** = A 19 + B 3 + C 32 + D 14 + G 1,**非例外 0**;B 的 3 个是 `marketName`、`subscriptionEmptyHintSuffix`、
+   `chainProxyEmptyHintSuffix`。值差异 **2**(`chainProxyEmptyHint`、`subscriptionEmptyHint`),不是「零差异」,
+   其余共用键逐字一致。`cmp-upstream-refs.py` 已改成按 A~G 打标签并单独打印「非例外 N 个」:上一版把 D 标成 `[例外C]`、
+   A 类完全不标,人工照抄标签才把 A 算进缺键、把 C 数成 46、漏掉 D。
+   **订阅空状态留在例外 B**(2026-12-10 定,不改回上游):与链式代理、概览顶栏同属「不显示安格超市」一条政策;
+   改回要恢复 `MarketLink.vue`、`constant/market.ts` 与两页引用,并把第三方商店链接塞回空状态、句子变长;
+   留着只需文档一条 + 白名单一项,且随时可逆。
+
 2. **待核对的上游差异**(2026-12-09 真机比对留下的;之后的提交可能已处理一部分,开工前先看 `git log`,处理完删掉):
    - core 金标准要不要按 509 重建:509 的 sing-box 产物比 main 多两条写死的路由规则(`reject` `198.18.0.0/16` + `2001:2:0:8000::/49`;ghfast 三个域名直连,DNS 侧对应 `dns-direct`),
      以及出站挂 `domain_resolver: dns-sub-<hash16>`;改它们会打翻 `core/testdata/route_golden.json` 与 dns 金标准(462 口径),需先定基线策略;
@@ -41,6 +126,17 @@
 以下在旧日志里标了「需真机」,真机验完后从这里删掉:
 
 - DNS 页「不进 FakeIP 的域名」(mihomo `fake-ip-filter`,例外 E)的后端部分。
+  2026-12-10 在测试机 192.168.2.6(自研 v1.1.523,linux/amd64)上跑了 `kernel/switch/preflight?kernel=mihomo`:
+  九项检查全 passed,其中 `config` 给出「mihomo 配置已通过自检(54970 字节)」——即 mihomo 侧配置能生成、能过自检。
+  **2026-12-11 运行时真切过一遍**(同一台机,先开 `nodePorts` + `fakeIpFilter` 再切,切完切回,档案已按备份还原):
+  - 开 `nodePorts`(台湾节点 → 127.0.0.1:8001)后部署:sing-box 侧 `netstat` 有 8001,经它出去的出口 IP = 该节点的
+    118.169.79.185;`dns.fakeIpFilter` 在 sing-box 侧不渲染(例外 E:只有 mihomo 有 `fake-ip-filter`),符合预期。
+  - `kernel/switch` 到 mihomo:回 `{ok:true,code:0}`,面板与 `/kernel/version` 都变 mihomo;8001 仍在监听且出口 IP 不变
+    (mihomo 的 `listeners` 渲染成 `name: <tag>_p`);`mihomo.yaml` 里 `fake-ip-filter-mode: blacklist` +
+    `fake-ip-filter: [www.baidu.com, "*.cn"]` 与档案一致;7891 出口、DNS 解析都正常。
+  - 切回 sing-box:进程回到 `sing-box run -c /opt/open-box/etc/config.json`,8001 / 7891 出口不变,面板 200。
+  - 还原档案后 `nodePorts` / `fakeIpFilter` 都回到关闭、条目回到原样,`deploy/state` = 已应用并正常运行。
+  结论:双内核下这两项都能正常渲染与工作,切换来回不需要手工修配置。
 - 路由页两列根因修复(`ip_is_private` 内建兜底、mihomo `no-resolve` 与 `AND` 端口规则、`preMatch` 的真实地址判定、`mihomo-dnsmasq` 标记与服务脚本 uci 全量接管)。
 - 部署「怎么判定失败」两条内核各一套(`internal/kernelwatch`:重启前日志标记、FATAL 提取、起 tun / auto_redirect 的重试、晚崩盯防、auto_redirect 降级)。
 - 站点集翻面 FlipSyncer 的 routingHash 闸与前两项正确性补齐(只覆盖 sing-box)。

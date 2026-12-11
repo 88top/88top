@@ -59,9 +59,11 @@ type Result struct {
 	Reason string `json:"reason,omitempty"` // invalid / not-found / timeout / refused / failed
 
 	// 以下两项只在取回正文的任务(Job.Capture > 0)成功时才有,不进 JSON:由调用方自己决定怎么交给前端。
-	URL   string `json:"-"` // 实际答话的地址(回退时可能不是 Job.URL)
-	Body  string `json:"-"` // 响应正文,最多 Job.Capture 字节,已规整成合法 UTF-8
-	Bytes int64  `json:"-"` // Discard 模式下实际读到的字节数
+	URL      string `json:"-"` // 实际答话的地址(回退时可能不是 Job.URL)
+	Body     string `json:"-"` // 响应正文,最多 Job.Capture 字节,已规整成合法 UTF-8
+	Bytes    int64  `json:"-"` // Discard 模式下实际读到的字节数
+	Status   int    `json:"-"` // 取正文时对方答的 HTTP 状态码(0 = 没拿到响应);解锁检测按它判可用 / 封禁 / 限流
+	Location string `json:"-"` // 3xx 的 Location 头;解锁检测靠它看「跳到了哪个地区 / 哪个域名」
 }
 
 // Job 是一次测速任务。
@@ -74,6 +76,15 @@ type Job struct {
 	// 每一次尝试各有一份完整的超时。用于「经这条线路看出口 IP」,不是测速,Ms 只是这次请求的耗时。
 	Capture  int
 	Fallback []string
+	// Method 留空按 GET;Body 只在非 GET 时用(解锁检测里 4gtv 的 API 只认 POST)。
+	Method string
+	Body   string
+	// UA 是这次请求的 User-Agent;留空用默认的 openbox-probe/1。
+	// 解锁检测要传浏览器 UA:primevideo / netflix 这类站点对非浏览器 UA 直接断连(实测 EOF)。
+	UA string
+	// Headers 是额外请求头。解锁检测里迪士尼的 OAuth 流程要带 Authorization / Content-Type,
+	// 不传就换不到令牌(实测 token 端点回 api-key.invalid)。
+	Headers map[string]string
 	// Discard > 0:带宽测速——最多读 Discard 字节后丢掉,记 Result.Bytes,不进 Body。
 	Discard int64
 	// Expected 是「可接受的 HTTP 状态码」,空表示不校验(与面板里组的 expectedStatus 同一个写法:
@@ -389,7 +400,7 @@ func runJob(ctx context.Context, proxyAddr, user string, j Job, timeout time.Dur
 		return fetchDiscard(ctx, proxyAddr, user, j.URL, timeout, j.Discard)
 	}
 	if j.Capture <= 0 {
-		return fetch(ctx, proxyAddr, user, j.URL, timeout, 0, j.Expected)
+		return fetch(ctx, proxyAddr, user, j.spec(j.URL), timeout, 0, j.Expected)
 	}
 	urls := []string{j.URL}
 	for _, f := range j.Fallback {
@@ -400,7 +411,7 @@ func runJob(ctx context.Context, proxyAddr, user string, j Job, timeout time.Dur
 	var fails []string
 	var last Result
 	for _, u := range urls {
-		r := fetch(ctx, proxyAddr, user, u, timeout, j.Capture, "")
+		r := fetch(ctx, proxyAddr, user, j.spec(u), timeout, j.Capture, "")
 		if r.OK {
 			r.URL = u
 			return r
@@ -492,18 +503,47 @@ type bufConn struct {
 
 func (b *bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
+// spec 把任务折成一次请求要的字段(target 可能是回退列表里的另一个地址)。
+func (j Job) spec(target string) reqSpec {
+	return reqSpec{target: target, method: j.Method, body: j.Body, ua: j.UA, headers: j.Headers}
+}
+
+// reqSpec 是一次 HTTP 请求的可变部分。
+type reqSpec struct {
+	target  string
+	method  string
+	body    string
+	ua      string
+	headers map[string]string
+}
+
 // fetch 经临时入站(用户名 = 任务)请求 target。
 // capture == 0:返回从发起请求到收到响应头的耗时,不看状态码(204 / 404 都算线路通)。
 // capture > 0:要求 2xx,并读回最多 capture 字节正文;耗时算到正文读完。
 // 证书不校验:测的是线路是否通,不是目标站点的证书(与节点出站的做法一致;路由器上常常没有根证书包)。
-func fetch(ctx context.Context, proxyAddr, user, target string, timeout time.Duration, capture int, expected string) Result {
+func fetch(ctx context.Context, proxyAddr, user string, spec reqSpec, timeout time.Duration, capture int, expected string) Result {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, target, nil)
+	method := spec.method
+	if method == "" {
+		method = http.MethodGet
+	}
+	var reqBody io.Reader
+	if spec.body != "" {
+		reqBody = strings.NewReader(spec.body)
+	}
+	req, err := http.NewRequestWithContext(cctx, method, spec.target, reqBody)
 	if err != nil {
 		return Result{Error: "测速地址不合法", Reason: "invalid"}
 	}
-	req.Header.Set("User-Agent", "openbox-probe/1")
+	ua := spec.ua
+	if ua == "" {
+		ua = "openbox-probe/1"
+	}
+	req.Header.Set("User-Agent", ua)
+	for k, v := range spec.headers {
+		req.Header.Set(k, v)
+	}
 	tr := &http.Transport{
 		DisableKeepAlives:     true,
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
@@ -529,16 +569,21 @@ func fetch(ctx context.Context, proxyAddr, user, target string, timeout time.Dur
 		return Result{OK: true, Ms: msOf(elapsed)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return Result{Error: fmt.Sprintf("HTTP %d", resp.StatusCode), Reason: "failed"}
+		// 非 2xx 也把正文带回去(最多 capture 字节):解锁检测要靠正文里的标记区分
+		// 「Cloudflare 人机验证」和「真的封了这个地区」。OK 仍为 false,调用方照旧按失败处理。
+		buf, _ := io.ReadAll(io.LimitReader(resp.Body, int64(capture)))
+		return Result{Error: fmt.Sprintf("HTTP %d", resp.StatusCode), Reason: "failed", Status: resp.StatusCode,
+			Location: resp.Header.Get("Location"), Body: strings.ToValidUTF8(string(buf), "\uFFFD")}
 	}
 	buf, err := io.ReadAll(io.LimitReader(resp.Body, int64(capture)))
 	if err != nil {
 		return classify(err, cctx)
 	}
 	if len(buf) == 0 {
-		return Result{Error: "响应是空的", Reason: "failed"}
+		return Result{Error: "响应是空的", Reason: "failed", Status: resp.StatusCode}
 	}
-	return Result{OK: true, Ms: msOf(time.Since(start)), Body: strings.ToValidUTF8(string(buf), "\uFFFD")}
+	return Result{OK: true, Ms: msOf(time.Since(start)), Body: strings.ToValidUTF8(string(buf), "\uFFFD"),
+		Status: resp.StatusCode, Location: resp.Header.Get("Location")}
 }
 
 func fetchDiscard(ctx context.Context, proxyAddr, user, target string, timeout time.Duration, maxBytes int64) Result {

@@ -66,6 +66,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/auth"
 	"github.com/timeflysoon/Open-Box/backend/internal/backup"
 	"github.com/timeflysoon/Open-Box/backend/internal/bandwidth"
+	"github.com/timeflysoon/Open-Box/backend/internal/cleanup"
 	"github.com/timeflysoon/Open-Box/backend/internal/clientapp"
 	"github.com/timeflysoon/Open-Box/backend/internal/clientbuild"
 	"github.com/timeflysoon/Open-Box/backend/internal/conntrack"
@@ -102,6 +103,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/nodeinfo"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodequality"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodesharing"
+	"github.com/timeflysoon/Open-Box/backend/internal/nodeunlock"
 	"github.com/timeflysoon/Open-Box/backend/internal/nsprobe"
 	"github.com/timeflysoon/Open-Box/backend/internal/panelseed"
 	"github.com/timeflysoon/Open-Box/backend/internal/penetration"
@@ -174,6 +176,12 @@ func run(args []string) int {
 	// 它不读配置、不碰数据目录,只发一次探测、打一份 JSON。
 	if len(args) >= 1 && args[0] == "ns-probe" {
 		return nsprobe.Main(args[1:], os.Stdout, os.Stderr)
+	}
+	// 隐藏子命令:卸载脚本先调它把后端对系统的改动收干净(撤销 DNS 接管、停内核、拆虚拟终端),
+	// 退出码非 0 就不继续删文件。不建目录、不读档案、不开端口——这时候这些东西可能正在被删。
+	// 有意例外(ALIGNMENT.md 的例外 F):上游没有虚拟终端网络,netns/veth 只能靠这一步拆。
+	if len(args) >= 1 && args[0] == "cleanup" {
+		return runCleanup(args[1:])
 	}
 	// serve:与上游面板同一个启动契约(/etc/init.d/openbox-panel 里是 `openbox-panel serve`)。
 	// 上游那份脚本用 PORT / HOST / OPENBOX_ROOT 三个环境变量传参,这里把它们翻成本程序自己的参数,
@@ -378,6 +386,16 @@ func recoverUpdate(ctx context.Context, cfg system.Config, ln net.Listener, log 
 	if err != nil {
 		log.Error("升级恢复失败", "err", err)
 	}
+}
+
+// dnsReverter 把 system.DNSTakeover 接到 cleanup 的接口上,错误文案与停内核那条路一致。
+type dnsReverter struct{ t *system.DNSTakeover }
+
+func (r dnsReverter) BeforeKernelStop(ctx context.Context) error {
+	if err := r.t.Revert(ctx); err != nil {
+		return fmt.Errorf("撤销 DNS 接管失败: %w", err)
+	}
+	return nil
 }
 
 // runDeployOnce 执行一次完整部署然后返回:给 `openbox-panel deploy` 用。
@@ -592,6 +610,57 @@ func serveArgs(getenv func(string) string) []string {
 		"-install-root", root,
 	)
 	return out
+}
+
+// runCleanup 是 `openbox-panel cleanup` 的实现。成功时往 stdout 打一行结果,失败时原因在 stderr 与日志里。
+//
+// ctx 跟着 SIGTERM / SIGINT 取消:卸载脚本是 `timeout 90`,面板退出时 procd 也发 SIGTERM。
+// 取消只用来让前几步(撤 DNS、等内核)别再干等;拆虚拟终端在 cleanup.Run 里另有一笔
+// 不受取消影响的预算,否则收到信号那一刻正好什么都不拆,卸载后再没人知道那两个网卡。
+func runCleanup(args []string) int {
+	cfg, err := system.LoadConfig(args, os.Getenv, os.Stderr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "参数错误:", err)
+		return 2
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	initKind := system.DetectInitHere()
+	svcCtl := &system.Services{Kind: initKind, Run: system.ExecRunner, ProcUptime: system.ReadProcUptime}
+	// 接管与虚拟终端的记账现在在库里:cleanup 要读它才知道上次改过什么
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "打开数据目录失败:", err)
+		return 1
+	}
+	defer st.Close()
+	takeover := &system.DNSTakeover{
+		StateFile: "dns-takeover",
+		Store:     st,
+		Exec:      svcCtl.Run,
+		Kind:      initKind,
+		DataDir:   cfg.DataDir,
+		QueryLog:  cfg.DNSQueryLog,
+	}
+	vterm := &system.VTermNet{Run: system.ExecRunner, StateFile: "terminal-net", Store: st}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := (&cleanup.Service{
+		Services:    svcCtl,
+		CoreService: cfg.CoreService,
+		DNS:         dnsReverter{takeover},
+		VTerm:       vterm,
+		Log:         log,
+	}).Run(ctx)
+	if err != nil {
+		log.Error("卸载前清理失败", "err", err)
+		fmt.Fprintln(os.Stderr, "清理失败:", err)
+		return 1
+	}
+	fmt.Printf("清理完成:撤销 DNS 接管 %v,内核 %v,虚拟终端 %v(服务管理器:%v)\n",
+		res.DNSReverted, res.KernelStopped, res.TerminalRemoved, res.Managed)
+	return 0
 }
 
 // deployHolder 让「服务接口的启动/重启走部署」这件事能跨过声明顺序:
@@ -1209,6 +1278,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Country:  entryDetector.LookupCountry,
 		IsPublic: regiondetect.Public,
 	}, Exit: &nodeexit.Service{Probe: nodeexit.ProbeVia(gen, probeRunner, 8*time.Second)},
+		Unlock:  &nodeunlock.Service{ProbesJobs: nodeunlock.ProbesJobsVia(gen, probeRunner, 8*time.Second)},
 		Sharing: &nodesharing.Service{IsPublic: regiondetect.Public}})
 
 	// 规则集链接服务共用一份(含 60 秒内存缓存):规则集预览和「域名穿透」都会拉同一批链接
@@ -1867,27 +1937,21 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	sysresapi.Register(srv.Mux(), sysresapi.Deps{Service: sysresSvc})
 
-	// route-test 判断「DNS 规则是不是旧的」要按档案的站点集认归属(core normalizeRouting 的 activePolicies / fallback)
-	var routePolicies func(ctx context.Context) ([]routetest.Policy, string, error)
-	if mihomoCompiler != nil {
-		routePolicies = func(ctx context.Context) ([]routetest.Policy, string, error) {
-			prof, err := profileSvc.Get(ctx)
-			if err != nil {
-				return nil, "", err
-			}
-			model, err := mihomoCompiler.NormalizeRouting(ctx, prof["routing"])
-			if err != nil {
-				return nil, "", err
-			}
-			out := make([]routetest.Policy, 0, len(model.ActivePolicies))
-			for _, p := range model.ActivePolicies {
-				if p.Name == "" {
-					continue
-				}
-				out = append(out, routetest.Policy{Name: p.Name, Rulesets: p.Rulesets, DomainSuffix: p.DomainSuffix})
-			}
-			return out, model.Fallback.Name, nil
+	// 内置直连 / 拒绝在配置里的名字(界面显示用):mihomo 的链路里这两个出站固定叫 DIRECT / REJECT,
+	// 而配置里(和 sing-box 那边)用的是用户给的名字(默认「直连」「拒绝」)。读不到时返回空,界面原样显示。
+	builtinNames := func(ctx context.Context) (string, string) {
+		if mihomoCompiler == nil {
+			return "", ""
 		}
+		groups, err := groupsSvc.Groups(ctx)
+		if err != nil {
+			return "", ""
+		}
+		b, err := mihomoCompiler.BuiltinTags(ctx, groups)
+		if err != nil {
+			return "", ""
+		}
+		return b.Direct, b.Block
 	}
 
 	// 站点延迟(概览页):请求经内核的面板入站走一遍路由,从内核连接列表认出线路;历史单独存 site-latency-history,不和节点历史混
@@ -1932,8 +1996,6 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Proxies: func(ctx context.Context) ([]singbox.KernelProxy, error) {
 			return kctl.Proxies(ctx)
 		},
-		// 启用中的站点集与兜底站点(判断 dns.stale 用);core 不可用时为 nil,就不判断
-		Policies: routePolicies,
 	}
 	routeSvc := &routetest.Service{
 		Snapshot: func(ctx context.Context) (singbox.KernelSnapshot, error) {
@@ -1952,6 +2014,13 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		// 档案 dns.fakeIpRange 还能改掉 v4 段。设备跑 mihomo 时固定按 sing-box 判会把 198.18.x.x 当成别处的池
 		// (2026-11-26 真机:fakeIpLocal 缺失、fakeIpFrom 补不上)。
 		Kernel: func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) },
+		// 链路里的 DIRECT / REJECT 换成配置里的「直连」「拒绝」(界面只该出现后者)
+		Builtin: builtinNames,
+		// 连接表里没认到时用内核记的最近拨号记录补规则与线路(只有 Open-Box 的 mihomo 补丁有这接口;
+		// 上游 v0.1.511 的「真实路由」就是这么拿到被拒绝 / 解析失败那两类连接的结果的)
+		RecentRoutes: func(ctx context.Context) ([]singbox.RecentRoute, error) {
+			return kctl.RecentRoutes(ctx)
+		},
 		FakeIPRange: func(ctx context.Context) string {
 			p, err := profileSvc.Get(ctx)
 			if err != nil {
@@ -2014,8 +2083,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			}
 			return ""
 		},
+		Builtin: builtinNames,
 		FirstLayer: terminaltestapi.NewFirstLayer(func() (map[string]any, error) {
-			return routetest.ReadDeployedConfigForWithGeo(context.Background(), cfg.ConfigDir, cfg.MihomoHome(), kernelOf, mrsDecoder, routetest.GeoSetResolver(geoLib))
+			// 入口层同样读 sing-box 的 config.json:上游 v0.1.462 的 api/terminal-test.mjs 就是读 paths.configPath
+			return routetest.ReadSingBoxConfig(cfg.ConfigDir)
 		}, deployedMode, dnsFwd.Plan),
 		Kernel: func(ctx context.Context) (singbox.KernelSnapshot, error) {
 			return kctl.Connections(ctx)
@@ -2061,8 +2132,12 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Log: log})
 
 	// 域名穿透:按已部署配置里的路由规则推算一个域名 / IP 会命中哪条规则、走哪条线路(DNS 判定和真实路由测试共用一个预测器)
+	//
+	// 读的是 sing-box 的 config.json,不看当前内核——上游 v0.1.462 / v0.1.511 的推算都只读这一份
+	// (2026-12-11 真机核过,见 routetest.ReadSingBoxConfig 的说明)。以前这里按内核切到 mihomo.yaml 的翻译形状,
+	// 同一台机上「规则路由」的下标、规则形状、规则集命中都和上游对不上。
 	penetrationConfig := func() (map[string]any, error) {
-		return routetest.ReadDeployedConfigForWithGeo(context.Background(), cfg.ConfigDir, cfg.MihomoHome(), kernelOf, mrsDecoder, routetest.GeoSetResolver(geoLib))
+		return routetest.ReadSingBoxConfig(cfg.ConfigDir)
 	}
 	// 入口默认走法(白名单 / 黑名单):和部署时同一份口径——core 的 entryPlan + 档案 + 内核此刻的选择。
 	// 拿不到(没有 core、读不到已部署配置 / 选择)就不带,firstLayer 退回黑名单。
@@ -2167,14 +2242,27 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Proxies: func(ctx context.Context) ([]singbox.KernelProxy, error) {
 			return kctl.Proxies(ctx)
 		},
-		// 配置改了、内核还没重启:界面上「规则路由」和「真实路由」对不上是正常的
+		// mihomo 把内置出站叫 DIRECT / REJECT,推算出来的链路要换成配置里的名字(上游就是这么显示的)
+		Mihomo: func(context.Context) bool {
+			k, err := kernelOf()
+			return err == nil && k == system.KernelMihomo
+		},
+		Builtin: builtinNames,
+		// 内核跑的还是不是当前这份分流设置(上游 api/penetration.mjs 的 routingStale):只比**分流**指纹——
+		// 部署元数据里的 routingHash 和 core 现算的 routingFingerprint(profile.routing)。只改节点 / 分组 /
+		// DNS 重写、分流没动时内核的路由规则仍是当前设置,这时不该说「规则路由和真实路由会对不上」。
+		// 以前这里用的是通用的「待重启」判定(节点、DNS、分流任何一项变了都为真),于是只改了节点也会
+		// 弹出「分流规则改过了,内核还在跑旧配置」。老部署没有这个键时按「没有记录」处理,不判。
 		Stale: func(ctx context.Context) bool {
-			info, err := svcCtl.Status(ctx, cfg.CoreService)
-			if err != nil || !info.Running {
+			deployed, ok := system.ReadRoutingHash(cfg.ConfigDir)
+			if !ok || routingHashNow == nil {
 				return false
 			}
-			p, err := applied.Pending(ctx)
-			return err == nil && p.Pending
+			now, err := routingHashNow(ctx)
+			if err != nil || now == "" {
+				return false
+			}
+			return now != deployed
 		},
 		// 入口这一层:两个内核都从已部署配置 + 档案推算,不再显示「没有部署记录」。
 		FirstLayer: penetrationFirstLayer,

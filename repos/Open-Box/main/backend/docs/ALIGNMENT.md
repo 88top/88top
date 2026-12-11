@@ -15,13 +15,15 @@
 
 ## 2. 对齐口径
 
-- 除 A~F 外,其余部分均须与上游对齐;main 没有其他自有键,也没有其他有意缺失的键。
+- 除 A~G 外,其余部分均须与上游对齐;main 没有其他自有键,也没有其他有意缺失的键。
 - 涉及前后端依赖的,前、后端分别对齐上游,确保依赖完整、兼容、协同运行正常。
-- A~F 优先于对齐规则:同步上游时不改回、不补回;核对键集和引用时不当作缺失、多余或错误。
+- A~G 优先于对齐规则:同步上游时不改回、不补回;核对键集和引用时不当作缺失、多余或错误。
 - 拿不准的地方不要停:按「对齐最新上游」定结论;反推不出就换方法继续反推(看 dist 的键与结构、跑上游基准面板观察实际行为、真机核对)。只有触碰红线才停。
 - 对账方法:`panel/scripts/cmp-upstream-i18n.py`(键集)、`panel/scripts/cmp-upstream-refs.py`(引用)。注意「main 引用、上游未引用」这个方向**不可采信**:dist 压缩后键名走短名映射,字面量 grep 不到。
 
-## 3. 有意例外 A~F
+## 3. 有意例外 A~G
+
+A~G 均为「与上游对齐」的例外,**优先于对齐规则**:同步上游时不要改回,也不要补回;核对键集时不得当作缺失、多余或错误。
 
 ### A. 键保留,main 有意不引用
 - 激活码类、comingSoon 的键。
@@ -29,12 +31,12 @@
 - marketPromo、aiRelayLabel、aiRelaySubscription、aiRelayOnDemand(上游已不引用,main 也不引用)。
 
 ### B. 键保留,但 main 的显示或代码有意不同
-- 链式代理空状态:不显示「安格超市」链接,文案「还没有链式代理。」(键 `chainProxyEmptyHint`);`ChainProxyManager.vue` 若出现 `chainProxyEmptyHintSuffix` 或该链接,删除引用,键保留。
-- 订阅空状态:同样不显示「安格超市」链接。订阅管理页与代理页「订阅」标签的空状态统一为「还没有订阅。」/「還沒有訂閱。」/「No subscriptions yet.」(键 `subscriptionEmptyHint`);`subscriptionEmptyHintSuffix` 不再引用。`MarketLink.vue` 与 `constant/market.ts` 已删除,`marketName` 键保留但不引用;同步上游时这几个文件或引用若又回来,删掉。
-- 概览页顶部文案:上游的两条市场外链(「机场、VPS 安格超市 | 原生住宅 IP TOPIP」「AI 中转站 · 订阅服务 SUPERDOOR | 按需付费 OPENDOOR」)不显示,换成本机版本:
-  - 左侧「Open-Box <本机安装版本>」,与后端设置内核卡片标题的版本号一致(不查线上发布,不带 Latest 字样);
-  - 右侧是当前运行内核的版本,与内核卡片完全一致(`sing-box-<版本>` / `mihomo-<版本>`,两处共用 `panel/src/helper/kernelVersionText.ts`),切换内核后跟着变。
-  - 后端侧:`overview-links` 有意不做;`internal/api/activation` 的 `defaults.left` / `defaults.right` 给这两个值。
+- 链式代理空状态:不显示「安格超市」链接。上游的「没有住宅 IP？去 安格超市 买一个」在 main 是「还没有链式代理。」(键 `chainProxyEmptyHint`);`ChainProxyManager.vue` 若出现 `chainProxyEmptyHintSuffix` 或该链接,删掉这处引用,**键保留**。
+  现状:`chainProxyEmptyHintSuffix` 三语都在、取值照上游(`en` 是空串、`zh` 买一个、`zh-tw` 買一個),但没有任何组件引用它。它的 `en` 就是空串,所以 `verify-i18n.py` 用 `EMPTY_OK` 只对它放行空值检查,别的键仍不许空。
+- 订阅空状态:与上一条同源,也是「不显示安格超市」。订阅管理页与代理页「订阅」标签的空状态统一为「还没有订阅。」/「還沒有訂閱。」/「No subscriptions yet.」(键 `subscriptionEmptyHint`);`subscriptionEmptyHintSuffix` 保留但不再引用。`MarketLink.vue` 与 `constant/market.ts` 已删除,`marketName` 键保留但不引用;同步上游时这几个文件或引用若又回来,删掉。
+  核对口径:上游引用而 main 不引用 `marketName` / `subscriptionEmptyHintSuffix` 属 B 类预期,`cmp-upstream-refs.py` 会打 `[例外B]`;`subscriptionEmptyHint` 的取值差异也已登记在 `verify-i18n.py` 的 `VALUE_DIFF_OK`。
+- 概览页顶部文案:「机场、VPS 安格超市 | 原生住宅 IP TOPIP」不显示,改为「Open-Box <本机安装版本>」,与后端设置内核卡片标题的版本号一致(不查线上发布,不带 Latest 字样);「AI 中转站 · 订阅服务 SUPERDOOR | 按需付费 OPENDOOR」不显示,改为当前运行内核的版本号,与内核卡片完全一致(`sing-box-<版本>` / `mihomo-<版本>`,两处共用 `panel/src/helper/kernelVersionText.ts`),切换内核后跟着变。
+  后端侧:`overview-links` 有意不做;`internal/api/activation` 的 `defaults.left` / `defaults.right` 给这两个值。
 
 ### C. 整体不做:键、面板、后端、core 全部没有
 - 「业务优选」一切都不要:设置页「业务优选」卡、概览页「业务优选」统计卡、内核按连接证据选路,以及对应的接口、档案字段和三语键。
@@ -56,19 +58,38 @@
 - 三语里另有一批自研键(`dnsFakeIpFilter*`、节点端口相关等),上游没有,保留。
 
 ### F. 虚拟终端卸载清理:`uninstall.sh` 多一步 `openbox-panel cleanup`
-- 位置:停面板之后、停内核之前(cleanup 自己会撤 DNS、停内核、拆 netns/veth);限时 90 秒,失败不挡卸载。调用行上方注释写明这是有意例外及原因。
-- 保留:后端 `cleanup` 子命令、`internal/cleanup` 包、vterm 落盘记账(`terminal-net` / Recover / Guard),不得当死代码删。
-- 原因:账存在 SQLite,卸载 `--purge` 删库后 Guard 无从清,残留 netns/veth 再没人知道。
-- 口径:`uninstall.sh` 与上游「只差这一处」,不算多余;其余仍须一致。同步上游时取上游版本,再把这一处加回去。核对脚本差异时,该行的命中视为预期。
-- 不属于本例外、仍与上游对齐的:内核不自启、不恢复 `--file` / `--version` / `--force` 离线安装。
-- 落地进度见 `backend/STATUS.md`。
+- **必须一起交**:这段只调 `openbox-panel cleanup`,所以 `cleanup` 子命令(`backend/cmd/openbox-backend/main.go` 的 `runCleanup`)和 `backend/internal/cleanup` 包必须同时存在。两者曾在 `32f445c` 被当死代码删掉,随后恢复;只改 `uninstall.sh` 不留实现,会每次都报「没跑成」。
+- 位置:停面板之后、停内核之前,即在 `if [ -x "$CORE_SVC" ]` 这一段之前插入下面这段。cleanup 依次撤 DNS 接管、停内核、拆 netns `openbox-probe` / veth `obprobe0`、`obprobe1`;前三步各有子超时(读服务状态 5s、撤 DNS 30s、停内核 30s,连同拆终端 15s 合计小于脚本的 90s),收到 SIGTERM 时 ctx 取消,未完成的步骤不再等、直接进拆终端;**拆终端无论前几步成败、无论是否被 timeout 杀掉都要执行**——它排在最容易失败的 DNS 之后,跳过它就正好留下这条例外要消灭的东西。上方注释写明这是有意例外及原因。
+- 没有 `timeout` 命令时不限时(cleanup 内部有自己的预算);失败只 warn,不中止卸载。
+```sh
+if [ -x "$INSTALL_ROOT/bin/openbox-panel" ]; then
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 90 "$INSTALL_ROOT/bin/openbox-panel" cleanup -data-dir "$INSTALL_ROOT/data" -install-root "$INSTALL_ROOT" || warn "openbox-panel cleanup 没跑成(退出码 $?),继续卸载"
+  else
+    "$INSTALL_ROOT/bin/openbox-panel" cleanup -data-dir "$INSTALL_ROOT/data" -install-root "$INSTALL_ROOT" || warn "openbox-panel cleanup 没跑成(退出码 $?),继续卸载"
+  fi
+fi
+```
+- 保留:`cleanup` 子命令、`internal/cleanup` 包、vterm 的落盘记账(`terminal-net`)与 `Recover` / `Guard`(运行时链,不属 cleanup),不得当死代码删。
+- 原因:面板 init 没设 `term_timeout`,procd 5 秒就 SIGKILL,后端退出时来不及拆,会留下 netns `openbox-probe` 和 veth `obprobe0`(重启前一直在)。账存在 SQLite,`--purge` 删库后账也没了,`Guard` 无从清。
+- 口径:`uninstall.sh` 与上游「只差这一处」,不算多余;其余仍须一致。同步上游时取上游版本,再把这一段加回去;核对脚本差异时,该段的命中视为预期。
+
+### G. 整体不做:添加自定义 DNS(备用 DNS)
+- `customDnsAdd` 键及三语文案 main 不补;面板不做「添加 DNS」按钮,不支持给同一处再加备用 DNS(上游存为 `fallbacks`,上限 4 条),也不改 DNS 相关后端;节点自定义 DNS 维持现有单条行为。
+- 核对键集和引用时,`customDnsAdd` 从「缺失」中剔除(`verify-i18n.py` 的 `MISSING_PREFIXES` 已含);上游以后新增同类的备用 DNS 键也不补,发现新的就加进那份前缀表。
+- `dnsUpstreamAdd`(上游 DNS / 地区组那套「添加 DNS 上游」,见 `DnsUpstreamCard.vue`、`ShareRegionDnsList.vue`)是**另一个键**,与本节无关,照常按上游保留、引用。
+- 原因:涉及 DNS 底层,mihomo 与 sing-box 都要实测;sing-box 的 `domain_resolver` 只能挂一台,**备用没有对应写法**;收益只是备用容灾,不值得。
+- 若以后要做,单独立项:先查清两种内核对备用 DNS 的支持,再在 mihomo 与 sing-box 下分别实测。
 
 ## 4. 跟进上游的流程
 
 1. 在 `catch-up-upstream` 拉取上游最新 release;从 `panel/dist` 提取键集与引用。
-2. 与 main 对比,先按 A~F 剔除例外,再处理差异。
+2. 与 main 对比,先按 A~G 剔除例外,再处理差异。
 3. 前、后端分别对齐;改动以 patch 交付,基于最新 `origin/main`。
-4. 合并后复核:A~F 没被改回(D 的 grep 为空;E 两项功能在,fake-ip-filter 在 sing-box 下仍置灰且没生成规则;F 那一行在 `uninstall.sh` 里)。
+4. 合并后复核:A~G 没被改回(D 的 grep 为空;E 两项功能在,fake-ip-filter 在 sing-box 下仍置灰且没生成规则;F 那一段在 `uninstall.sh` 里;G 的 `customDnsAdd` 三语里没有、`grep -rn "customDnsAdd" panel/src backend core` 为空,别拿 `customDns`(单条 DNS 的 helper,`helper/customDns.ts`)或 `fallbacks`(评分长文案里就有这个词)当关键字)。
+5. **三语取值**:简体、繁中、English 都取同一最新版本 `panel/dist` 里的对应语言包,三者互不相同(v0.1.511:`zh` md5 `1253d4ea`(简体)、`zh-tw` `b0c4e520`(繁体)、`en` `ca559c6c`)。解压时按 `zh-tw-` 优先匹配;用 `${f%%-*}` 这类截断会把 `zh-tw-*.js` 写成 `zh.js` 并覆盖简中,曾因此误判「511 的简中被繁体覆盖」,不要再用那种写法。
+6. **改完 i18n 必须跑闸门**:`python panel/scripts/verify-i18n.py --upstream <解压后的目录>`,退出码 0 才算对齐。它查三语键集一致、占位符逐语言对照上游、空值/重复键、繁简特征反串,并把「已知缺键」放在 `panel/scripts/i18n-pending.txt`——补完一个删一行,清空即完全对齐。
+   比对上游之前它先验上游那三份本身:zh 若命中繁体特征字、或 zh 与 zh-tw 解析结果完全相同,直接报错——喂错包会把两千多条文案误判成「不一致」,先挡住比事后排查省事。
 
 ## 5. 红线
 

@@ -91,11 +91,12 @@ main 的形态(egress.go 只在 DetectEgressCountry 里写 At)与之一致,**不
 `servers:[]` 并 `POST /deploy`(200 `{"ok":true,"stage":"running"}`,`pendingRestart` 回到 false)。
 **三语显示**由键集核对覆盖:share* 相关键三语与上游零差异。
 
-**三语键集重算(期望集 = 上游 − A/C/D + E)**:上游 2491 键 / main 2468 键 / 期望集 2414。
+**三语键集重算(期望集 = 上游 − A/C/D/G + E)**:上游 2491 键 / main 2468 键 / 期望集 2414。
 - 上游有 main 缺 **58**:`quality{Health,NodeDownload,Status,ColTime}`(4)、`nodeTip*`(9)、`nodeUnlock*`(16)、
-  `icon{Igoutu,Iconify,Custom}*` 等图标库 26、`customDnsAdd`、`unitSecond`、`chainProxyEmptyHintSuffix`(B 类,有意不引用)。
+  `icon{Igoutu,Iconify,Custom}*` 等图标库 26、`customDnsAdd`(G 类,多 DNS 列表整体不做)、`unitSecond`、`chainProxyEmptyHintSuffix`(B 类,有意不引用)。
 - main 有上游无 **1**:`uptimeUnderMinute`(上游只有 `kernelUptimeLabel`,不足 1 分钟没有专门文案)—— 这是 main 自有键。
 - 共有但值不同 **2**:`subscriptionEmptyHint`、`chainProxyEmptyHint`,**都是 B 类**(main 有意不显示「安格超市」链接)。
+（2026-12-10 之后:`chainProxyEmptyHintSuffix` 按 B 类保留、只是不引用,不再算缺;`customDnsAdd` 归入 G(添加自定义 DNS / 备用 DNS 整体不做),按前缀从缺失中剔除。当前差集以 `verify-i18n.py` 的输出为准。）
 除掉 B 类后**值差异为 0**。那 57 个缺失键对应**两整套上游功能**,不是接口小缺口:
 节点评分/解锁检测(`node-quality/scores` 与概览节点卡片的评分/解锁/风险 tab)、图标库在线搜索
 (`icons/custom` + igoutu/iconify)。**都不属 A/C/D/E,按口径该对齐;量级是两个子系统,待维护者拍板**。
@@ -493,3 +494,140 @@ GET  /api/openbox/client-app/info           → egressCountry = 同上（此后�
 `go test ./internal/egresscountry/` 覆盖：两家回显竞速（快的那家先回就用）、私网 / CGNAT / fake-ip 回显按失败算、
 临时配置内容（只有 direct 出站 + 一台直连 DNS + Linux 上 `default_mark=8228`）、国家顺序
 （地区分流国家 → Common → 目录其余）、坏掉的 geoip 跳过、查不到时返回空串。
+
+## 八·十二 「修改订阅」的节点表：倍率徽标与「名字 2」后缀（v0.1.462 / v0.1.511 真机）
+
+症状：同一张「修改订阅 → 节点」表，上游 `.5`（v0.1.511）与 `.7`（v0.1.462）都是「原名称 + `1×` 徽标 / 新名称 = 原名」；
+自研 `.6` 同一份订阅**没有徽标**，且新名称一栏整表都多一个后缀，变成「🇭🇰香港hkt2-原生 2」。
+
+两个根因，彼此无关：
+
+1. **倍率数据没进预览。** 倍率不是订阅内容里的东西，是登录站点的 `user/server/fetch`
+   （462 `panel/server/index.mjs` 里那份 `rates` Map：`name → rate`，同一个 name 出现第二次就 `set(name, null)`）。
+   预览的 `nodes[]` 每项带 `rate`，面板 `SubscriptionPreviewPanel.vue` 的 `rateMap` 按 `originalTag` 取值才画得出徽标——
+   面板代码一直在，缺的是后端不给这个字段。上游把 `rate` 也落盘：`.5` / `.7` 的 `openbox/nodes` 里每项都有 `"rate":1`、`regionCode`。
+2. **预览把库存节点名当占用了。** main 的 `Preview` 传的是 `takenTags(recs, nodes, "")`——库里所有节点名（含这份订阅自己的）
+   都算被占，`unique()` 于是给每一行补「 2」。上游预览（462 `engine/rename.mjs` 的 `previewRename`）**压根不传 taken**，
+   重名只在保存时才处理。所以这不是「上游也去重、只是序号不同」，是预览这一步根本不该去重。
+
+改法：
+
+- `internal/sub/node.go`：`Node.Rate *int64`（`json:"rate,omitempty"`，与上游落盘形态一致）。
+- `internal/subs/login.go`：`accountInfo` 把 `user/server/fetch` 解成 `accountData.Rates`（`parseRates`：name 非字符串跳过，
+  `rate` 走 `numOrNil`，同名第二次置空）；`loginResolved` 带上它；登录成功后的那次预览改走 `previewResolved`，
+  用同一份已解析来源 + 同一份倍率表（不再重复打一次账号接口）。
+- `internal/subs/subs.go`：`resolved.rates` + `attachRates`（按 `originalTag` 挂，没这张表就一个都不动）；
+  `Preview` / `PreviewNodes` 改为 `apply(..., nil)`，不再比库存节点名（`apply` 内部的 `used` 仍保证同一份订阅内不撞名）；
+  保存 / 重建路径的 `takenTags` **原样不动**。`NodeSummary` 补 `rate`、`regionCode`（上游 `nodes[]` 两个都有）。
+- 面板只补类型（`OpenboxNodeSummary.regionCode`），渲染逻辑本来就在。
+
+复验（三台机各 50 行，逐行文本比对，同时截图）：
+
+```
+.5  v0.1.511 : "🇭🇰香港hkt2-原生 1×  ==>  🇭🇰香港hkt2-原生" ...
+.7  v0.1.462 : 同上，50 行与 .5 完全一致
+.6  自研(新) : 同上，50 行与 .5 / .7 完全一致
+.6  自研(旧) : 每行 "…  ==>  … 2"、无徽标（改前的状态）
+```
+
+`.6` 上的对照用的是隔离实例（`/tmp/obdata` 复制一份库、`:3037`、`-config-dir /tmp/obetc`），没动在跑的那份安装；
+无头 Edge 走「设置 → 订阅管理 → 修改订阅 → 节点」原路点进去读表。
+
+注意（别「修正」）：预览不比名字是上游口径，保存仍按 `taken` 去重——跨订阅重名时「预览看到的新名」与「存下来的 tag」
+可能差一个序号，这是上游行为。`TestPreviewDoesNotSuffixNamesAlreadyInPool` 与 `TestPreviewCarriesNodeRate` 钉住这两点。
+
+## 八·十三、规则路由 / 真实路由(2026-12-11:baidu / google,双内核)
+
+三台机各打一遍 `POST /api/openbox/route-test` 与 `POST /api/openbox/terminal-test`(GET/HEAD/TCP/TLS ×
+域名/IP × 内网 IP × 被拒 IP × 查不到的域名),逐字段比对 `exit` / `kernel`。`.6` 用隔离实例(`:3037`,
+`-config-dir /tmp/ob7etc -data-dir /tmp/ob7data`,真实安装的 etc/data 复制一份),没动在跑的那份。
+
+**462 vs 511 在这一页不一致**,按规则取 511(511 是闭合的 Go 二进制,下列口径都是从它的实际响应反推的):
+
+- **端口默认值**:511 是 `TLS 一律 443;其余目标按 IP ? 80 : 443`。462 给 IP 目标的 TLS 也发 `:80`
+  (`tls://1.1.1.1:80`,真机上必然失败),511 改掉了。
+- **`exit.url` 的写法**:TCP / TLS 写 `tcp://host:端口` / `tls://host:端口`(462 就这样,511 未变);
+  GET / HEAD 在 80 口写 `http://host/`。我们过去 TCP 只写 `host:端口`、TLS 写成 `https://host/`。
+- **mihomo 的 `rule`**:内核只给类型名(`RuleSet` / `Domain` / `AND`),内容在 `rulePayload`。511 拼成
+  `类型(内容)`(如 `RuleSet(geosite-cn)`、`Domain(speed.cloudflare.com)`、`IPCIDR(198.19.0.0/16)`,
+  空内容只写类型如 `Match`),逻辑规则先把 `(NOT,(!(DomainRegex,^.+$)))` 这段「只管没有域名的连接」的前提
+  去掉再把剩下的那条条件拼上。462 在 mihomo 下只会回 `RuleSet` 这种类型名。
+- **mihomo 的 `exit.destinationIP`**:mihomo 走 fake-ip 时 `metadata.destinationIP` 是空的,真地址只在
+  `metadata.remoteDestination`(v1.19.34-openbox.29 实测)。511 用它补,我们原来直接漏了这个字段。
+- **mihomo 的线路名**:内核链路里的内置出站叫 `DIRECT` / `REJECT`,511 显示成配置里的名字(默认「直连」「拒绝」)。
+  上游的链路里 `["DIRECT","国内"]` 反转后显示 `["国内","直连"]`。
+- **sing-box 的 `exit.rule`**:511 把规则原文里两段实现细节摘掉再给界面看,与 462 的
+  `engine/routing-model.mjs` / `engine/client-routes.mjs` 一致:
+  ` && !(domain_regex=^[^:]*[a-z][^:]*$)`(摘掉后置 `noDomain:true`)与
+  ` && !(inbound=share-…)`(直接丢)。我们过去是「按规则里有没有 IP 条件猜」,结果
+  `ip_is_private=true => route(直连)` 这种**没有前提**的规则也被标成 `noDomain`(511 不标),
+  而带前提的 `rule_set=[geoip-…] && !(domain_regex=…) => route(…)` 反倒没摘、没标。
+
+改法:`routetest.Parse` 补默认端口;`ProbeURL(target,port,method)` 统一 URL 写法;
+`Service.Builtin` + `ViewConfig`(内核上下文)让 `ViewOf` 做「mihomo 规则拼装 / 内置出站改名 /
+`remoteDestination` 补位」;新增 `mihomo_rule.go`(`mihomoRuleText`)与
+`stripRuleGuards`(替换原来的 `noDomainRule` 猜测);`kernelconns.go` 解析 `metadata.remoteDestination`;
+terminal-test 与 nsprobe 的 URL 走同一个 `ProbeURL`,terminal-test 也接 `Deps.Builtin`。
+
+**顺带修掉的配置错**(面板上看得到的根因):`kernelgen.scanDeployedProviders` 原来只按规则集名猜 provider 行为
+(`geosite-*` → `domain`),而我们的 `.yaml` / `.txt` 载荷可能是 `classical`(规则集里含 `DOMAIN-REGEX` 时
+`BuildProvider` 就写 classical)。真机上 `geosite-google` 于是被声明成 `domain`,内核拿域名匹配法去比
+`DOMAIN-SUFFIX,google.com` 一条都对不上 —— `www.google.com` 掉进了 `geosite-gfw`,页面上的规则与线路
+(`国外` vs `Google`)因此和上游不同。现在明文载荷按内容判行为(`providerBehaviorOfPayload`),`.mrs`
+看不到内容才按名字判。**这项改动在下一次生成配置(切内核 / 部署)后生效。**
+拿 `.6` 上已部署的 `data/mihomo/rules`(84 个文件)直接喂 `scanDeployedProviders` 核对:认出的 26 个 provider 里
+`geosite-google` → `classical`、`geosite-cn` / `geosite-gfw` / `geosite-apple` → `domain`、`geoip-cn` → `ipcidr`,
+其余 58 个是 `ob-dns-*` 的 DNS 规则文件(不是 provider,本来就跳过)。
+
+复验(`.5` = v0.1.511,`.6` = 自研新构建;两台都在 sing-box 与 mihomo 下各跑一遍):
+
+```
+sing-box   GET/HEAD/TCP/TLS × (baidu, google, speed.cloudflare.com, 1.1.1.1, 192.168.2.1, 198.19.0.1,
+           nonexistent-xyz123abc.com):rule / rulePayload / noDomain / destinationIP / chains / url / port
+           逐字段一致(只剩节点名与延迟、解析出的答案 IP 这类状态差异)
+mihomo     同上;rule 拼装、destinationIP、直连 / 拒绝的名字一致
+terminal   tcp:// / tls:// / http:// / https:// 与端口一致;kernel 块里 rule、noDomain、chains、inbound 一致
+```
+
+仍不一致的一处(已确认不是显示层):mihomo 下探测「被拒绝的目标」与「解析不出来的域名」时,511 能给出
+`chains:["拒绝"]` / `chains:["其他","直连"]` 与命中的规则,我们回 `notSeen`。实测两台机的 mihomo
+`/connections` 在探测期间都查不到这类瞬时连接(高频轮询 400 帧全空),511 那份记录从哪来还没定位;
+sing-box 下两边都是 `notSeen`,不受影响。
+
+### 同页 DNS 段与「待重启」提示(同日上半场,462 = 511,按 462 对齐)
+
+这几项 462 与 511 一致,口径照上游 `api/route-test.mjs` / `engine/dns.mjs` / `system/dns-trace.mjs` /
+`api/penetration.mjs` 抄:
+
+- **解析走不走代理**(`dns.viaProxy`):按**解析器 tag** 判(`engine/dns.mjs` 的 `isProxyResolverTag`,
+  `/^dns-(proxy|policy-\d+|custom-\d+|client-\d+)(__alt\d+)?$/`),不按「detour 此刻落到节点还是直连」改。
+  以前运行时叶子是直连就把 `viaProxy` 改写成 `false`,同一份配置在两台机上会显示成两种。
+  运行时线路只用来填 `runtimeChain` / `runtimeLeaf`(界面那句「这条查询此刻经哪条线」)。
+- **「命中内核缓存」**:上游条件就是 `dns.server.detour && ms < 20 && answers.length`(route-test 第 353 行),
+  **不看**答案是不是占位地址,也**不看** `viaProxy`。我们过去是「走代理 + 真实地址 + ms ≤ 5」,
+  于是内核自己的 FakeIP 答案(同样进缓存)在 `.6` 上显示成「1.1.1.1 应答」,上游显示「命中内核缓存」。
+  阈值 5 → 20,判据换成 `Answers` 非空 + `Server.Detour` 非空。
+- **`fakeIpFrom`**(答案是别处截下的占位地址):仍然要求「走代理」,这一点上游也一样
+  (`route-test.mjs` 里 `fakeIp && !fakeIpLocal` 分支出节点名)——只有 `cached` 不看它。
+- **DNS 查询过程的来源地址**:上游 `system/dns-trace.mjs` 的 `hostOf` 把日志里的 `127.0.0.1:33763`
+  去掉端口再给界面(界面拿它和 DHCP 给终端的地址比,带端口永远比不上)。`kerneldns.hostOnly` 同此,
+  并保住裸 IPv6(`::1` 尾巴上的 `:1` 不能被当端口切掉)。
+- **dnsmasq 转发目标**:界面照抄接管文件里那一行(`server=/域名/127.0.0.1#7853`),上游 `to` 就是清单原文。
+  `dnsforward.kernelAddrText` 把 `host:port` 写成 `host#port`。
+- **热切换开关在规则判定里**:`obflip-<id>` / `obflip-fallback` 是「开 / 关」两种内容轮流落盘的规则集,
+  判断「这条域名命中不命中」得先知道它此刻开还是关。上游 `engine/flip.mjs` 的 `flipFlagOfRule` 在
+  `logical AND` 的子规则里找只写了 `rule_set: [obflip-*]` 的那条(入口旁路 `obflip-byp-*` 不算),
+  再用 `readFlipState` 读**文件**定开 / 关。`routedecide.flattenFlipRule` + 可选能力
+  `FlipFlags`(`*dnsdecide.Bound` 实现 `FlipFlagOn`:文件里只有 `network: [tcp, udp]` 是开、
+  只有 `obflip-off.invalid` 是关,其余形状回 `ok=false` 不猜)。以前这两条规则集被当成普通规则集,
+  开关关着也算命中。
+- **「分流规则改过了,内核还在跑旧配置」**:上游只比**分流**指纹(`meta.routingHash` vs
+  `routingFingerprint(profile.routing)`,`api/penetration.mjs` 第 673 行)。我们过去用通用的「待重启」
+  (节点 / DNS / 分流任一项变了都为真),只改个节点也会弹这条。现在比 `system.ReadRoutingHash` 与现算指纹,
+  老部署没这个键时不判。
+- **`exit.connectTo`**:终端拿到什么地址就连什么地址,内核发的 FakeIP 占位地址也照连(route-test 第 388 行
+  `connectTo = resolve.answers[0]`,不区分是不是占位)。以前的 `firstV4` 见占位地址就整组不用、退回按域名连,
+  于是 `connectTo` 空着,与上游不同。
+- 面板两处跟着改(纯显示条件):「真实路由」的规则详情在 `notSeen` 且非内核诊断模式下不展开、内核诊断那句
+  「不能用右列补齐左列」也只在该模式出现(上游同此);出口 IP 那句在 `resolve.fakeIp` 为真时不说
+  「节点拿到的是 IP」,改说 `routeTestExitByIp` / `routeTestExitByIpDirectDns`(既有键,三语齐)。

@@ -63,6 +63,12 @@ type Sets interface {
 	MatchIP(ctx context.Context, tag string, ip netip.Addr) (bool, error)
 }
 
+// FlipFlags 是可选能力:Sets 能回答热切换开关(obflip-<id> / obflip-fallback)此刻是开还是关时实现它
+// (*dnsdecide.Bound 实现)。没实现就按「每个开关都关着」处理——和上游 readFlipState 读不到时一样。
+type FlipFlags interface {
+	FlipFlagOn(ctx context.Context, tag string) (on, ok bool)
+}
+
 // View 是从配置里取出来的、判断要用的部分。
 type View struct {
 	Rules []any
@@ -215,15 +221,123 @@ func ruleMatchesNetwork(rule map[string]any) bool {
 	return false
 }
 
+// 热切换开关的命名(engine/flip.mjs 的 FLIP_TAG_PREFIX / FLIP_BYPASS_PREFIX)。
+const (
+	flipTagPrefix    = "obflip-"
+	flipBypassPrefix = "obflip-byp-"
+)
+
+func isFlipTag(tag string) bool       { return strings.HasPrefix(tag, flipTagPrefix) }
+func isFlipBypassTag(tag string) bool { return strings.HasPrefix(tag, flipBypassPrefix) }
+
+// ruleSetTags 取一条规则里的 rule_set(字符串或数组两种写法)。
+func ruleSetTags(rule map[string]any) []string {
+	return strs(rule["rule_set"])
+}
+
+// flipFlagOfRule 找「含热切换开关的 logical AND 规则」里的开关 tag(上游 engine/flip.mjs 的 flipFlagOfRule):
+// 子规则里恰好有一条只写了 rule_set: [obflip-*](入口旁路的 obflip-byp-* 不算)时,它就是开关。
+func flipFlagOfRule(rule map[string]any) string {
+	if t, _ := rule["type"].(string); t != "logical" {
+		return ""
+	}
+	if m, _ := rule["mode"].(string); m != "and" {
+		return ""
+	}
+	subs, _ := rule["rules"].([]any)
+	for _, s := range subs {
+		sub, _ := s.(map[string]any)
+		if sub == nil {
+			continue
+		}
+		tags := ruleSetTags(sub)
+		if len(tags) == 1 && isFlipTag(tags[0]) && !isFlipBypassTag(tags[0]) && len(sub) == 1 {
+			return tags[0]
+		}
+	}
+	return ""
+}
+
+// flattenFlipRule 按开关状态把一条规则展开成「按当前状态实际生效的样子」(上游 engine/flip.mjs 的 flattenFlipRule):
+//
+//	含开关的 logical AND 规则:开关关 → live=false(这条此刻不会命中,整条跳过);开 → 把除开关以外的子规则
+//	并成一条普通规则(每个子规则是一组条件,并起来与 AND 等价),动作 / 选项照抄;
+//	只写了开关的那条(兜底站点集的代理支 { rule_set: [开关], server }):关 → 跳过,开 → 去掉 rule_set 只剩动作;
+//	不含开关的规则原样返回。
+//
+// flags 为 nil(没有接入开关状态)时按「关着」处理,和上游 readFlipState 读不到时一致。
+func flattenFlipRule(ctx context.Context, rule map[string]any, flags FlipFlags) (map[string]any, bool) {
+	isOn := func(tag string) bool {
+		if flags == nil {
+			return false
+		}
+		on, ok := flags.FlipFlagOn(ctx, tag)
+		return ok && on
+	}
+	flag := flipFlagOfRule(rule)
+	if flag == "" {
+		t, _ := rule["type"].(string)
+		tags := ruleSetTags(rule)
+		if t != "logical" && len(tags) == 1 && isFlipTag(tags[0]) && !isFlipBypassTag(tags[0]) {
+			if !isOn(tags[0]) {
+				return nil, false
+			}
+			out := make(map[string]any, len(rule))
+			for k, v := range rule {
+				if k != "rule_set" {
+					out[k] = v
+				}
+			}
+			return out, true
+		}
+		return rule, true
+	}
+	if !isOn(flag) {
+		return nil, false
+	}
+	out := map[string]any{}
+	subs, _ := rule["rules"].([]any)
+	for _, s := range subs {
+		sub, _ := s.(map[string]any)
+		if sub == nil {
+			continue
+		}
+		tags := ruleSetTags(sub)
+		if len(tags) == 1 && tags[0] == flag && len(sub) == 1 {
+			continue // 开关自己不是条件
+		}
+		for k, v := range sub {
+			out[k] = v
+		}
+	}
+	for k, v := range rule {
+		switch k {
+		case "type", "mode", "rules":
+			continue
+		default:
+			out[k] = v // 动作 / 选项(server、action、outbound …)照抄
+		}
+	}
+	return out, true
+}
+
 // Decide 预测 t 的走向。
 func Decide(ctx context.Context, v *View, sets Sets, t Target) *Decision {
 	if !t.IsIP() {
 		t.Domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t.Domain), "."))
 	}
+	flags, _ := sets.(FlipFlags)
 	d := &Decision{}
 	for i, r := range v.Rules {
-		rule, _ := r.(map[string]any)
-		if rule == nil {
+		raw, _ := r.(map[string]any)
+		if raw == nil {
+			continue
+		}
+		// 热切换开关(engine/flip.mjs):含开关的规则先按开关状态展开——关着的整条跳过(它此刻不会命中),
+		// 开着的把其余子规则并成一条普通规则。以前不展开:开关那一条本来是「永不命中 / 匹配一切」的规则集,
+		// 并被当成普通集合去解,于是「同条件 + UDP 443 → 拒绝」那条会被说成「缺目标端口的前提」。
+		rule, live := flattenFlipRule(ctx, raw, flags)
+		if !live {
 			continue
 		}
 		action, _ := rule["action"].(string)
@@ -251,11 +365,11 @@ func Decide(ctx context.Context, v *View, sets Sets, t Target) *Decision {
 			d.MatchError = ec.err
 			return d
 		case unknown:
-			a := Assumption{Index: i, Rule: publicRule(rule), Needs: ec.sortedNeeds(), Outbound: outbound}
+			a := Assumption{Index: i, Rule: assumptionRule(rule), Needs: ec.sortedNeeds(), Outbound: outbound}
+			// action 只在规则自己写了 action 时才给:上游 v0.1.462 的 api/penetration.mjs 是
+			// `if (rule.action !== undefined) a.action = rule.action`,v0.1.511 同一口径(真机上
+			// 规则没写 action 的前提条目里没有 action 键),不自己补一个 "route"。
 			a.Action = action
-			if a.Action == "" {
-				a.Action = "route"
-			}
 			d.Assumed = append(d.Assumed, a)
 		case yes:
 			idx := i
@@ -266,7 +380,9 @@ func Decide(ctx context.Context, v *View, sets Sets, t Target) *Decision {
 			if action == "reject" {
 				d.Action = "reject"
 			} else {
-				d.Outbound, d.Action = outbound, "route"
+				// 同上:规则没写 action 就不给 action(上游 v0.1.511 的 matched 里没有这个键;
+				// 规则自己写了 action:"route" 才照抄)。
+				d.Outbound, d.Action = outbound, action
 			}
 			return d
 		}
@@ -276,6 +392,49 @@ func Decide(ctx context.Context, v *View, sets Sets, t Target) *Decision {
 }
 
 // publicRule 去掉推算用的内部标记(含子规则里的),给响应用。
+// assumptionRule 是前提里给前端的那份规则形状。
+//
+// 逻辑规则(and / or)把条件放在子规则里(例如「openspeedtest 集合 + udp + 443 端口 → 拒绝」),
+// 而前端读的是顶层的 port / source_ip_cidr / rule_set …(RouteComparison.vue 的 assumptionLine),
+// 顶层没有就显示成「目标端口为  时拒绝」——2026-12-11 真机上 main 就是这样,上游 v0.1.511 能显示出端口。
+// 这里把子规则里的这几类条件提到顶层(原来的 rules 原样保留,信息不丢;只影响显示,不影响判定)。
+var hoistKeys = []string{
+	"port", "port_range", "source_ip_cidr", "source_mac_address",
+	"rule_set", "ip_cidr", "ip_is_private", "ip_version",
+}
+
+func assumptionRule(rule map[string]any) map[string]any {
+	out := publicRule(rule)
+	subs, _ := rule["rules"].([]any)
+	if len(subs) == 0 {
+		return out
+	}
+	for _, s := range subs {
+		m, _ := s.(map[string]any)
+		if m == nil {
+			continue
+		}
+		for _, k := range hoistKeys {
+			v, ok := m[k]
+			if !ok {
+				continue
+			}
+			cur, has := out[k]
+			if !has {
+				out[k] = v
+				continue
+			}
+			// 顶层已有同名键:两边都是列表就合并(例如两个子规则各带一个 rule_set),否则以顶层为准。
+			a, aok := cur.([]any)
+			b, bok := v.([]any)
+			if aok && bok {
+				out[k] = append(append([]any{}, a...), b...)
+			}
+		}
+	}
+	return out
+}
+
 func publicRule(rule map[string]any) map[string]any {
 	out := make(map[string]any, len(rule))
 	for k, v := range rule {
@@ -299,6 +458,14 @@ func publicRule(rule map[string]any) map[string]any {
 }
 
 func (e *evalCtx) evalRule(rule map[string]any) tri {
+	// 只管 UDP 的条件放在逻辑规则的子规则里时(例如「openspeedtest 集合 + udp + 443 端口 → 拒绝」),
+	// 和推算的这条 TCP 连接无关,这一项就算不满足——顶层规则是这么整条跳过的,子规则也该一样。
+	// 以前子规则里的 network 被当成「已满足」,于是整条逻辑规则因为「缺端口」变成前提:
+	// 真机上表现为徽标变「按前提推算」、还多一行「目标端口为  时拒绝」(端口在子规则里,前端读不到)。
+	// 上游 v0.1.511 同一条查询的前提是 0 条(2026-12-11 真机对照)。
+	if !ruleMatchesNetwork(rule) {
+		return no
+	}
 	var res tri
 	if t, _ := rule["type"].(string); t == "logical" {
 		res = e.evalLogical(rule)
@@ -389,11 +556,11 @@ func (e *evalCtx) evalDefault(rule map[string]any) tri {
 			want, _ := val.(bool)
 			if a := e.dest(); a.IsValid() {
 				add(e.viaDest(boolTri(nonPublic(a) == want)))
-			} else if e.noAddr || e.fakeOnly {
-				add(no)
 			} else {
-				e.need(NeedDestIP)
-				add(unknown)
+				// 手写的 ip_is_private 和一个解析不出地址的域名撞上的机会极小:按「不命中」算,不记成
+				// 「缺目标 IP」的前提(上游 v0.1.462 的 api/penetration.mjs 就是这么写的,v0.1.511 同口径:
+				// 真机上查不出来的域名,上游的前提是 0 条)。
+				add(no)
 			}
 		case "ip_version":
 			if a := e.dest(); a.IsValid() {
@@ -431,11 +598,8 @@ func (e *evalCtx) evalDefault(rule map[string]any) tri {
 func (e *evalCtx) evalCIDR(val any) tri {
 	ip := e.dest()
 	if !ip.IsValid() {
-		if e.noAddr || e.fakeOnly {
-			return no
-		}
-		e.need(NeedDestIP)
-		return unknown
+		// 手写的 ip_cidr 同 ip_is_private:没有目的地址就按「不命中」算,不记前提(见上面的说明)。
+		return no
 	}
 	for _, s := range strs(val) {
 		if pf, err := parseCIDROrAddr(s); err == nil && pf.Contains(ip) {

@@ -182,6 +182,9 @@ type resolved struct {
 	// loginID / account 只在登录来源有值:预览要把账号信息带给前端,保存要把它记进记录。
 	loginID string
 	account *Account
+	// rates 是站点给的节点倍率表(name → 倍率),只有登录来源有值(user/server/fetch);
+	// 拉下来的节点按原名对上它,面板在原名称后面显示「2×」。链接订阅没有这张表。
+	rates map[string]*int64
 }
 
 // resolveSource 把来源规整成能拉取的形态。只有 loginId 时走登录来源:凭据在服务端,
@@ -244,13 +247,19 @@ func normalizeSource(s Source) (*resolved, error) {
 // load 拉取 / 解析原始节点(改名之前)。
 func (s *Service) load(ctx context.Context, r *resolved) (*sub.Result, *sub.Usage, error) {
 	if r.content != "" {
+		report(ctx, Progress{Stage: "parsing"})
 		res, err := sub.Parse([]byte(r.content))
+		if err == nil {
+			attachRates(res, r.rates)
+		}
 		return res, nil, err
 	}
 	merged := &sub.Result{Nodes: []sub.Node{}, Skipped: []sub.Skipped{}}
 	var usage *sub.Usage
 	var formats []string
+	total := len(r.urls)
 	for i, u := range r.urls {
+		report(ctx, Progress{Stage: "fetching", Host: hostOf(u), Total: total, Completed: i})
 		f, err := s.fetch(ctx, u, r.ua)
 		if err != nil {
 			if len(r.urls) > 1 {
@@ -274,12 +283,33 @@ func (s *Service) load(ctx context.Context, r *resolved) (*sub.Result, *sub.Usag
 		for _, h := range res.DNSHints {
 			merged.DNSHints = appendUnique(merged.DNSHints, h)
 		}
+		report(ctx, Progress{Stage: "fetching", Host: hostOf(u), Total: total, Completed: i + 1})
 	}
 	merged.Format = strings.Join(formats, "+")
 	if len(merged.Nodes) == 0 {
 		return nil, nil, sub.ErrNoNodes
 	}
+	report(ctx, Progress{Stage: "parsing"})
+	attachRates(merged, r.rates)
 	return merged, usage, nil
+}
+
+// attachRates 把站点的节点倍率按原名挂到节点上(上游 MS 里 `rates.get(originalTag || tag)`
+// 那一步)。没这张表(链接订阅)或表里没有这个原名时不动,节点上留空,面板也就不显示「×」。
+func attachRates(res *sub.Result, rates map[string]*int64) {
+	if res == nil || len(rates) == 0 {
+		return
+	}
+	for i := range res.Nodes {
+		n := &res.Nodes[i]
+		key := n.OriginalTag
+		if key == "" {
+			key = n.Tag
+		}
+		if r, ok := rates[key]; ok {
+			n.Rate = r
+		}
+	}
 }
 
 func appendUnique(a []string, v string) []string {
@@ -487,6 +517,9 @@ type NodeSummary struct {
 	OriginalTag string `json:"originalTag"`
 	Type        string `json:"type"`
 	Server      string `json:"server"`
+	RegionCode  string `json:"regionCode,omitempty"`
+	// Rate 是机场给的节点倍率(登录来源才有,见 attachRates);面板在原名称后面显示「2×」。
+	Rate *int64 `json:"rate,omitempty"`
 }
 
 // Preview 对应前端 OpenboxSubscriptionPreview。
@@ -518,26 +551,38 @@ func names(list []string) []map[string]any {
 func summaries(nodes []sub.Node) []NodeSummary {
 	out := make([]NodeSummary, 0, len(nodes))
 	for _, n := range nodes {
-		out = append(out, NodeSummary{Tag: n.Tag, OriginalTag: n.OriginalTag, Type: n.Type, Server: n.Server})
+		out = append(out, NodeSummary{
+			Tag: n.Tag, OriginalTag: n.OriginalTag, Type: n.Type, Server: n.Server,
+			RegionCode: n.RegionCode, Rate: n.Rate,
+		})
 	}
 	return out
 }
 
-// Preview 不落盘:拉取 → 解析 → 改名过滤,与已有订阅的节点重名也按保存时的规则处理。
+// Preview 不落盘:拉取 → 解析 → 改名过滤。**不跟已有订阅的节点比名字**:上游预览(462
+// engine/rename.mjs 的 previewRename)压根不传 taken,界面上「新名称」就是规则算出来的原名 /
+// 模板名。main 早先拿全库节点名当占用,「修改订阅」里每个名字都会变成「名字 2」——那是保存时
+// 的规则,不该显示在这里。真正的重名处理仍在保存路径(apply 的 taken)。
 func (s *Service) Preview(ctx context.Context, src Source, name string, rename map[string]any) (*Preview, error) {
+	if src.LoginID != "" {
+		report(ctx, Progress{Stage: "login", Host: hostOf(src.URL)})
+	}
 	r, err := s.resolveSource(ctx, src)
 	if err != nil {
 		return nil, err
 	}
+	return s.previewResolved(ctx, r, name, rename)
+}
+
+// previewResolved 是 Preview 的内核:来源已经解析好时直接用它(登录成功后紧接着的那次预览
+// 就是这么来的,省掉一次重复的账号接口调用,也能把倍率表一起带上)。
+func (s *Service) previewResolved(ctx context.Context, r *resolved, name string, rename map[string]any) (*Preview, error) {
 	res, usage, err := s.load(ctx, r)
 	if err != nil {
 		return nil, err
 	}
-	recs, nodes, err := s.loadAll()
-	if err != nil {
-		return nil, err
-	}
-	ap := apply(res.Nodes, parseRenameOpts(rename), name, takenTags(recs, nodes, ""))
+	ap := apply(res.Nodes, parseRenameOpts(rename), name, nil)
+	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
 	return &Preview{
 		Format: res.Format, Nodes: summaries(ap.Nodes), Skipped: nonNilSkipped(res.Skipped),
 		Excluded: names(ap.Excluded), Disabled: names(ap.Disabled), Preview: ap.Preview,
@@ -556,11 +601,8 @@ func (s *Service) PreviewNodes(ctx context.Context, src Source, name string, ren
 	if err != nil {
 		return nil, err
 	}
-	recs, nodes, err := s.loadAll()
-	if err != nil {
-		return nil, err
-	}
-	return apply(res.Nodes, parseRenameOpts(rename), name, takenTags(recs, nodes, "")).Nodes, nil
+	// 与预览同一个口径:不比已有节点名(上游预览也不比),否则测速名的和界面上看到的对不上。
+	return apply(res.Nodes, parseRenameOpts(rename), name, nil).Nodes, nil
 }
 
 func nonNilSkipped(s []sub.Skipped) []sub.Skipped {
@@ -757,6 +799,9 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	if in.UserAgent != nil {
 		src.UserAgent = *in.UserAgent
 	}
+	if src.LoginID != "" {
+		report(ctx, Progress{Stage: "login", Host: hostOf(src.URL)})
+	}
 	r, err := s.resolveSource(ctx, src)
 	if err != nil {
 		return nil, err
@@ -784,6 +829,7 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	if len(ap.Nodes) == 0 {
 		return nil, bad("过滤和禁用之后没有剩下可导入的节点")
 	}
+	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
 	ts := s.now().UnixMilli()
 	rec := Record{
 		ID: newID(), Name: name, Enabled: true, Format: res.Format, NodeCount: len(ap.Nodes),
@@ -801,9 +847,11 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	rec.setSource(r)
 	nodes[rec.ID] = ap.Nodes
 	recs = append(recs, rec)
+	report(ctx, Progress{Stage: "saving"})
 	if err := s.persist(recs, nodes); err != nil {
 		return nil, err
 	}
+	report(ctx, Progress{Stage: "applying"})
 	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(res.Skipped), Changed: rec.Enabled}, nil
 }
 
@@ -1014,9 +1062,11 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (*SaveResult,
 	rec.UpdatedAt = s.now().UnixMilli()
 	recs[i] = rec
 	nodes[id] = after
+	report(ctx, Progress{Stage: "saving"})
 	if err := s.persist(recs, nodes); err != nil {
 		return nil, err
 	}
+	report(ctx, Progress{Stage: "applying"})
 	// 直连开关、启用的链接主机变了,生成的配置就变了(即使节点没变)
 	changed := rec.Enabled != wasEnabled || (rec.Enabled && (!reflect.DeepEqual(before, after) || rec.directKey() != wasDirect))
 	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(rec.Skipped), Changed: changed}, nil
@@ -1047,6 +1097,7 @@ func (s *Service) rebuild(ctx context.Context, rec *Record, recs []Record, nodes
 	src := rec.source()
 	// 登录来源:订阅地址每次都向站点重新要(token 会变),不能只用记录里的快照。
 	if id := rec.loginIDOf(); id != "" {
+		report(ctx, Progress{Stage: "login"})
 		r, err := s.loginResolved(ctx, id)
 		if err != nil {
 			return nil, err
@@ -1063,6 +1114,7 @@ func (s *Service) rebuild(ctx context.Context, rec *Record, recs []Record, nodes
 	if len(ap.Nodes) == 0 {
 		return nil, bad("过滤和禁用之后没有剩下可导入的节点")
 	}
+	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
 	rec.Format = res.Format
 	rec.NodeCount = len(ap.Nodes)
 	rec.Skipped = res.Skipped
@@ -1102,9 +1154,11 @@ func (s *Service) Refresh(ctx context.Context, id string, rename map[string]any)
 	rec.UpdatedAt = s.now().UnixMilli()
 	recs[i] = rec
 	nodes[id] = after
+	report(ctx, Progress{Stage: "saving"})
 	if err := s.persist(recs, nodes); err != nil {
 		return nil, err
 	}
+	report(ctx, Progress{Stage: "applying"})
 	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(rec.Skipped),
 		Changed: rec.Enabled && !reflect.DeepEqual(before, after)}, nil
 }

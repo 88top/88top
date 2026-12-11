@@ -11,6 +11,7 @@ import eu.darken.sdmse.automation.core.specs.AutomationExplorer
 import eu.darken.sdmse.automation.core.specs.AutomationSpec
 import eu.darken.sdmse.common.debug.Bugs
 import eu.darken.sdmse.common.device.DeviceDetective
+import eu.darken.sdmse.common.device.RomType
 import eu.darken.sdmse.common.funnel.IPCFunnel
 import eu.darken.sdmse.common.pkgs.features.InstallId
 import eu.darken.sdmse.common.pkgs.features.Installed
@@ -35,6 +36,7 @@ import testhelpers.BaseTest
 import testhelpers.TestACSNodeInfo
 import testhelpers.TestApplication
 import testhelpers.automation.TestAutomationHost
+import testhelpers.mockDataStoreValue
 
 /**
  * Regression coverage for the ColorOS force-stop confirmation dialog, whose positive button
@@ -56,11 +58,15 @@ class ColorOSSpecsTest : BaseTest() {
     private var dialogTitleLabels = setOf("Paksa berhenti")
     private var okLabels = setOf("Oke")
     private var cancelLabels = setOf("Batal")
+    private var confirmLabels = emptySet<String>()
     private val labels: AOSPLabels = mockk {
         every { getForceStopButtonDynamic(any()) } answers { forceStopLabels }
         every { getForceStopDialogTitleDynamic(any()) } answers { dialogTitleLabels }
         every { getForceStopDialogOkDynamic(any()) } answers { okLabels }
         every { getForceStopDialogCancelDynamic(any()) } answers { cancelLabels }
+    }
+    private val colorOSLabels: ColorOSLabels = mockk {
+        every { getForceStopDialogConfirmDynamic(any()) } answers { confirmLabels }
     }
 
     /** English labels, with a dialog title that differs from the force-stop verb. */
@@ -80,6 +86,7 @@ class ColorOSSpecsTest : BaseTest() {
         ipcFunnel = ipcFunnel,
         deviceDetective = deviceDetective,
         aospLabels = labels,
+        colorOSLabels = colorOSLabels,
         aospSpecs = aospSpecs,
         generalSettings = generalSettings,
         stepper = stepper,
@@ -276,6 +283,30 @@ class ColorOSSpecsTest : BaseTest() {
     }
 
     @Test
+    fun `titleless dialog whose button1 carries oplus_force_stop is recognized and clicked`() = runTest {
+        // OxygenOS 16 (CPH2621) de: App info shows `force_stop`, the dialog's button1 `oplus_force_stop`.
+        forceStopLabels = setOf("Stoppen")
+        dialogTitleLabels = setOf("Stoppen erzwingen?")
+        okLabels = setOf("OK")
+        cancelLabels = setOf("Abbrechen")
+        confirmLabels = setOf("Anhalten erzwingen")
+        val (appInfoRoot, _) = appInfoScreen()
+
+        val dialogRoot = settingsRoot()
+        val message = dialogMessage("Beim erzwungenen Stoppen einer Apps können Ausnahmen auftreten.")
+        val confirm = dialogButton1("Anhalten erzwingen")
+        val cancel = dialogButton2()
+        dialogRoot.addChildren(message, confirm, cancel)
+
+        val run = runForceStopPlan(this, appInfoRoot, dialogRoot, createTestPkg())
+
+        run.confirmWindowCheckPassed shouldBe true
+        run.confirmActionResult shouldBe true
+        confirm.performedActions shouldBe listOf(ACSNodeInfo.ACTION_CLICK)
+        cancel.performedActions shouldBe emptyList()
+    }
+
+    @Test
     fun `the app info screen is not mistaken for the confirmation dialog`() = runTest {
         useEnglishLabels()
         val (appInfoRoot, _) = appInfoScreen()
@@ -426,5 +457,53 @@ class ColorOSSpecsTest : BaseTest() {
         run.confirmWindowCheckPassed shouldBe true
         cancel.performedActions shouldBe listOf(ACSNodeInfo.ACTION_CLICK)
         confirm.performedActions shouldBe emptyList()
+    }
+
+    @Test
+    fun `responsibility follows the rom type override`() = runTest {
+        val pkg = createTestPkg()
+
+        every { generalSettings.romTypeDetection } returns mockDataStoreValue(RomType.COLOROS)
+        createSpec().isResponsible(pkg) shouldBe true
+
+        every { generalSettings.romTypeDetection } returns mockDataStoreValue(RomType.REALMEUI)
+        createSpec().isResponsible(pkg) shouldBe true
+
+        every { generalSettings.romTypeDetection } returns mockDataStoreValue(RomType.OXYGENOS)
+        createSpec().isResponsible(pkg) shouldBe false
+
+        every { generalSettings.romTypeDetection } returns mockDataStoreValue(RomType.AOSP)
+        createSpec().isResponsible(pkg) shouldBe false
+    }
+
+    @Test
+    fun `responsibility falls back to device detection when set to auto`() = runTest {
+        val pkg = createTestPkg()
+        every { generalSettings.romTypeDetection } returns mockDataStoreValue(RomType.AUTO)
+
+        every { deviceDetective.getROMType() } returns RomType.COLOROS
+        createSpec().isResponsible(pkg) shouldBe true
+
+        every { deviceDetective.getROMType() } returns RomType.REALMEUI
+        createSpec().isResponsible(pkg) shouldBe true
+
+        every { deviceDetective.getROMType() } returns RomType.OXYGENOS
+        createSpec().isResponsible(pkg) shouldBe false
+
+        every { deviceDetective.getROMType() } returns RomType.AOSP
+        createSpec().isResponsible(pkg) shouldBe false
+    }
+
+    @Test
+    fun `rom type override takes precedence over device detection`() = runTest {
+        val pkg = createTestPkg()
+
+        every { generalSettings.romTypeDetection } returns mockDataStoreValue(RomType.REALMEUI)
+        every { deviceDetective.getROMType() } returns RomType.AOSP
+        createSpec().isResponsible(pkg) shouldBe true
+
+        every { generalSettings.romTypeDetection } returns mockDataStoreValue(RomType.AOSP)
+        every { deviceDetective.getROMType() } returns RomType.REALMEUI
+        createSpec().isResponsible(pkg) shouldBe false
     }
 }

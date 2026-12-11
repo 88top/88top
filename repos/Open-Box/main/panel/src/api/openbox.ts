@@ -487,6 +487,8 @@ export interface OpenboxNodeSummary {
   originalTag: string
   type: string
   server: string
+  // 节点的国家代码(ISO 3166-1 alpha-2),上游预览的 nodes[] 也带这一项
+  regionCode?: string
   // 机场给的节点倍率(登录来源才有)
   rate?: number | null
 }
@@ -623,6 +625,91 @@ const requestJson = async <T>(input: string, init?: RequestInit): Promise<T> => 
   return data as T
 }
 
+// 订阅导入的进度(与后端 ndjson 的 progress 行同形)。stage 决定文案,completed/total 算百分比。
+export interface SubscriptionProgress {
+  stage: 'login' | 'bridge' | 'fetching' | 'parsing' | 'vetting' | 'saving' | 'applying' | (string & {})
+  host?: string
+  method?: string
+  total?: number
+  completed?: number
+  failed?: number
+  nodes?: number
+}
+
+export type OnSubscriptionProgress = (progress: SubscriptionProgress) => void
+
+interface StreamOptions {
+  signal?: AbortSignal
+  onProgress?: OnSubscriptionProgress
+}
+
+// 订阅的预览 / 登录 / 保存 / 修改走这条:服务端会逐行推进度,最后一行是 result。
+// 服务端没按流回(老后端、代理缓冲掉了 content-type)就退回普通 JSON,与上游的回落一致。
+const requestNdjson = async <T>(input: string, init: RequestInit, opts?: StreamOptions): Promise<T> => {
+  const response = await fetchServerApi(input, {
+    ...init,
+    signal: opts?.signal,
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/x-ndjson',
+      ...init.headers,
+    },
+  })
+
+  const isStream =
+    (response.headers.get('content-type') ?? '').toLowerCase().includes('application/x-ndjson') &&
+    response.body !== null
+
+  if (!isStream) {
+    const data = await response.json().catch(() => null)
+    if (!response.ok) {
+      throw Object.assign(new Error(extractErrorMessage(data) || `request failed: ${response.status}`), {
+        status: response.status,
+      })
+    }
+    return data as T
+  }
+
+  const reader = response.body!.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let result: T | undefined
+
+  const handle = (line: string) => {
+    const text = line.trim()
+    if (!text) return
+    const chunk = JSON.parse(text) as { progress?: SubscriptionProgress; result?: T; error?: string; status?: number }
+    if (chunk.progress !== undefined) {
+      opts?.onProgress?.(chunk.progress)
+      return
+    }
+    if (typeof chunk.error === 'string' && chunk.error) {
+      throw Object.assign(new Error(chunk.error), { status: typeof chunk.status === 'number' ? chunk.status : 400 })
+    }
+    if ('result' in chunk) result = chunk.result
+  }
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) {
+        buffer += decoder.decode()
+        break
+      }
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+      lines.forEach(handle)
+    }
+    handle(buffer)
+  } finally {
+    reader.releaseLock()
+  }
+
+  if (result === undefined) throw new Error('订阅流结束但没有结果')
+  return result
+}
+
 export const fetchProfile = async (): Promise<OpenboxProfile> => {
   const data = await requestJson<{ profile: OpenboxProfile }>('/api/openbox/profile')
   return data.profile
@@ -711,11 +798,12 @@ export const previewSubscription = async (payload: {
   // 只在 renameOptions.usePrefix 打开时有意义:服务端拿它当节点名前缀。
   name?: string
   renameOptions?: OpenboxRenameOptions
-}): Promise<OpenboxSubscriptionPreview> => {
-  return requestJson<OpenboxSubscriptionPreview>('/api/openbox/subscriptions/preview', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  })
+}, opts?: StreamOptions): Promise<OpenboxSubscriptionPreview> => {
+  return requestNdjson<OpenboxSubscriptionPreview>(
+    '/api/openbox/subscriptions/preview',
+    { method: 'POST', body: JSON.stringify(payload) },
+    opts,
+  )
 }
 
 // url 与 content 二选一(见 server/api/subscriptions.mjs 的 normalizeSource):
@@ -733,11 +821,12 @@ export const loginSubscription = async (payload: {
   directWebsite?: boolean
   name?: string
   renameOptions?: OpenboxRenameOptions
-}): Promise<OpenboxSubscriptionLoginResult> => {
-  return requestJson<OpenboxSubscriptionLoginResult>('/api/openbox/subscriptions/login', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  })
+}, opts?: StreamOptions): Promise<OpenboxSubscriptionLoginResult> => {
+  return requestNdjson<OpenboxSubscriptionLoginResult>(
+    '/api/openbox/subscriptions/login',
+    { method: 'POST', body: JSON.stringify(payload) },
+    opts,
+  )
 }
 
 export const createSubscription = async (payload: {
@@ -756,11 +845,12 @@ export const createSubscription = async (payload: {
   nodeDns?: OpenboxSubscriptionNodeDns | null
   // true = 这个 nodeDns 是预览时自动填的(上游 nodeDnsAuto);不传 = 用户手填
   nodeDnsAuto?: boolean
-}): Promise<OpenboxSubscriptionSaveResult> => {
-  return requestJson('/api/openbox/subscriptions', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  })
+}, opts?: StreamOptions): Promise<OpenboxSubscriptionSaveResult> => {
+  return requestNdjson<OpenboxSubscriptionSaveResult>(
+    '/api/openbox/subscriptions',
+    { method: 'POST', body: JSON.stringify(payload) },
+    opts,
+  )
 }
 
 // Edits an existing subscription. Only the fields you pass are changed; omitted fields keep
@@ -769,11 +859,13 @@ export const createSubscription = async (payload: {
 export const updateSubscription = async (
   id: string,
   payload: { name?: string; url?: string; urls?: string[]; urlEntries?: OpenboxSubscriptionUrlEntry[]; directWebsite?: boolean; directSubscription?: boolean; directNodes?: boolean; content?: string; userAgent?: string; loginId?: string; renameOptions?: OpenboxRenameOptions; autoUpdate?: OpenboxSubscriptionAutoUpdate; nodeDns?: OpenboxSubscriptionNodeDns | null; nodeDnsAuto?: boolean; enabled?: boolean },
+  opts?: StreamOptions,
 ): Promise<OpenboxSubscriptionSaveResult> => {
-  return requestJson(`/api/openbox/subscriptions/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(payload),
-  })
+  return requestNdjson(
+    `/api/openbox/subscriptions/${encodeURIComponent(id)}`,
+    { method: 'PATCH', body: JSON.stringify(payload) },
+    opts,
+  )
 }
 
 export interface OpenboxLatencyResult {
@@ -2337,6 +2429,34 @@ export const fetchNodeExit = (tag: string, refresh = false) =>
     method: 'POST',
     body: JSON.stringify({ refresh }),
     signal: AbortSignal.timeout(60_000),
+  })
+
+// ===== 解锁检测(节点标签浮层的「解锁」页签,对齐上游 v0.1.511) =====
+// 服务端经这个节点逐一探 12 个服务的首页,按 HTTP 状态判:yes / originals / restricted / banned / no / failed;
+// detail 细分成 full / rate_limit / vpn / timeout。刷新跳过 30 分钟缓存(15 秒内的重复刷新仍按缓存答)。
+export type OpenboxNodeUnlockStatus = 'yes' | 'originals' | 'restricted' | 'banned' | 'no' | 'failed'
+export interface OpenboxNodeUnlockItem {
+  id: string
+  // 上游 v0.1.511 每条都带 name(固定英文品牌名)与 region(服务自己报的地区);
+  // 面板显示用的是自己的 NAMES 表,这两个字段只为形状一致
+  name?: string
+  status: OpenboxNodeUnlockStatus
+  detail?: 'full' | 'rate_limit' | 'vpn' | 'timeout'
+  region?: string
+}
+export interface OpenboxNodeUnlock {
+  ok: boolean
+  at: number
+  cached?: boolean
+  source: string
+  streaming: OpenboxNodeUnlockItem[]
+  ai: OpenboxNodeUnlockItem[]
+}
+export const fetchNodeUnlock = (tag: string, refresh = false, signal?: AbortSignal) =>
+  requestJson<OpenboxNodeUnlock>(`/api/openbox/node-info/${encodeURIComponent(tag)}/unlock`, {
+    method: 'POST',
+    body: JSON.stringify({ refresh }),
+    signal: signal ?? AbortSignal.timeout(55_000),
   })
 
 // ===== 节点质量(概览页「节点质量」卡,对齐上游 v0.1.391) =====

@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "ac93ddc1b2e4cdbf8a81d64f33a63df23245a413"
+      "remote_sha": "809773f69d616a419ee6a391e616e672894c3b27"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "858485288e9d4e19d6a4f85a10dccb8a04862476"
+      "remote_sha": "3c58abc8530448ebddc074e3c2aa1588d71e5341"
     }
   },
   "timeflysoon/dae": {
@@ -223,7 +223,7 @@
   },
   "timeflysoon/gopeed": {
     "main": {
-      "remote_sha": "6722e128fc8115cca29dee9d92dfbb32020fb8a2"
+      "remote_sha": "18da820130f40c0d11c5eb4a8ffe44ffc0981f1c"
     }
   },
   "timeflysoon/img-installer": {
@@ -233,7 +233,7 @@
   },
   "timeflysoon/immortalwrt": {
     "master": {
-      "remote_sha": "aea2f22457dddef7af401bf81397af40d66d53fa"
+      "remote_sha": "fd1d588c866204832bd7dbefd1c22add17128454"
     },
     "openwrt-18.06": {
       "remote_sha": "f7bc84bd30a038b0fd251ce59b6619e5eae94848"
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "cdac667b7cfcc8bf8242f0508cd0db2dc9946d16"
+      "remote_sha": "ab97b93068f5a6fac282311e95ff6b14823022e8"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -304,13 +304,13 @@
       "remote_sha": "4178770badecb1b349fbcd62c737e0d7a2079729"
     },
     "meta": {
-      "remote_sha": "8461da715c5570fd691cd5467cc3b19718ff2cae"
+      "remote_sha": "3acd6e891eec507cd083bcc0753b16fb78f130c7"
     },
     "release": {
-      "remote_sha": "993893eadac30eff36f70c6f63951d02c2c1028a"
+      "remote_sha": "f4c7558424a9d09d75542f3cb856ef2306a5c9f6"
     },
     "sing": {
-      "remote_sha": "da831ff5626d7659b9eed3b94226ced6b0eb1ee7"
+      "remote_sha": "5a33a19c4c5dacb40b1251ba4eb28f0f830b1439"
     }
   },
   "timeflysoon/quickstart": {
@@ -345,7 +345,7 @@
       "remote_sha": "d1ffe2b87a9c57b53088ab9aee1f4f679096b640"
     },
     "main": {
-      "remote_sha": "4a30574e50c47c8ab7e5bde31995a38bf68af0c0"
+      "remote_sha": "38c233e87a91d4ad13938b9f30288d3a43688169"
     },
     "translations-deadend": {
       "remote_sha": "e483486dff5deef147fed8605b5dfaa1010649f6"
@@ -353,7 +353,7 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "671e989f7d2faf418453b5e3212fac569b552d80"
+      "remote_sha": "03987201596d56e3ee95a8398795f0b158473be3"
     }
   },
   "timeflysoon/store": {
@@ -376,10 +376,10 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "8461da715c5570fd691cd5467cc3b19718ff2cae"
+      "remote_sha": "3acd6e891eec507cd083bcc0753b16fb78f130c7"
     },
     "release": {
-      "remote_sha": "993893eadac30eff36f70c6f63951d02c2c1028a"
+      "remote_sha": "f4c7558424a9d09d75542f3cb856ef2306a5c9f6"
     }
   },
   "timeflysoon/turboacc": {
@@ -392,7 +392,7 @@
   },
   "timeflysoon/v2rayN": {
     "master": {
-      "remote_sha": "29185acb256a5025529a5e277a797223bac56361"
+      "remote_sha": "8c0a1875769eaaddb74dcbf8da72a95938f0c865"
     },
     "v7_16": {
       "remote_sha": "654d7d83d09d1683c60501c9fa853a19c3dd9d6b"
@@ -400,7 +400,7 @@
   },
   "timeflysoon/v2rayNG": {
     "master": {
-      "remote_sha": "010ae031efc896399deb227d0c1b2e6c9aee31f1"
+      "remote_sha": "b2fa66601d556339c56cabee483a63b1aa344bf9"
     },
     "v1_10_32": {
       "remote_sha": "bd6b67cbfc71caa7ed94d2c64e8ac7756af61276"
@@ -408,7 +408,7 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "bb647c0a2f0b5ebafd46f2ec1acdb15c183990ae"
+      "remote_sha": "c54c279562245b612ddda4cf7d09c5b3b51d5ebf"
     }
   },
   "timeflysoon/weasel": {
@@ -467,7 +467,7 @@
       "remote_sha": "737dbc4cee53c5cd1cf734a5bb8f3c539d7cf7ba"
     },
     "main": {
-      "remote_sha": "b2be561fceb0d01fbd48b7f9f2281141568e4fbf"
+      "remote_sha": "dcd1472ce5b8a11924e599f31f2de5060d8fb59c"
     },
     "backup": {
       "remote_sha": "83156abbbd46f6572d1a93d7798341993d576c9c"
