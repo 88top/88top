@@ -31,13 +31,16 @@ import (
 
 // Mihomo 配置里的固定项(上游 di / 常量)。
 const (
-	mihomoMixedPort         = 7891
-	mihomoRoutingMark       = 8236 // Number("0x2024")
-	mihomoAdmitDNSPort      = 7855 // Ia
-	mihomoHealthHost        = "openbox-health.invalid"
-	mihomoTrafficHealthHost = "openbox-traffic-health.invalid"
-	mihomoHealthAddr        = "192.0.2.1"
-	mihomoTrafficHealthAddr = "127.0.0.1"
+	mihomoMixedPort   = 7891
+	mihomoRoutingMark = 8236 // Number("0x2024")
+	// mihomoAutoRedirectOutputMark 是 511 在 auto-redirect 下写的 auto-redirect-output-mark
+	// (0x02000024,与 sing-box 的 auto_redirect_output_mark 同一个值)。
+	mihomoAutoRedirectOutputMark = 0x02000024
+	mihomoAdmitDNSPort           = 7855 // Ia
+	mihomoHealthHost             = "openbox-health.invalid"
+	mihomoTrafficHealthHost      = "openbox-traffic-health.invalid"
+	mihomoHealthAddr             = "192.0.2.1"
+	mihomoTrafficHealthAddr      = "127.0.0.1"
 	// Mihomo 自己的两个假 IP 池(与 sing-box 的 198.19.0.0/16 不同,别混)。
 	mihomoPoolV4      = "198.18.0.0/16"
 	mihomoPoolV6      = "2001:2:0:8000::/49"
@@ -117,6 +120,8 @@ type BuildResult struct {
 	Monitoring           json.RawMessage
 	NodeDirectResolution any
 	Providers            map[string]Provider
+	// FirstLayer 是这次部署时第一层的判定,写进 config.meta.json 的 firstLayer(规则路由原样回传)。
+	FirstLayer map[string]any
 	// Selections 是装配后各组此刻的第一选择({组名: 节点名}),切换成功后存成选中项快照。
 	Selections map[string]string
 	// Warnings 是装配时「跳过了什么」的说明(不让内核起不来,但也不能让用户以为全部生效)。
@@ -274,8 +279,9 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 	if d.ResolveDirectHosts && d.LookupHost != nil && len(hosts.Domains) > 0 {
 		sorted := append([]string(nil), hosts.Domains...)
 		sortStrings(sorted)
-		key := StableJSON([]any{sorted, upstreamServersForLookup(profile, in.SystemDNS)})
-		cidrs, err := d.LookupHost(ctx, sorted, in.SystemDNS)
+		servers := upstreamServersForLookup(ctx, d.Compiler, profile, in.SystemDNS)
+		key := StableJSON([]any{sorted, servers})
+		cidrs, err := d.LookupHost(ctx, sorted, servers)
 		if err != nil {
 			return nil, err
 		}
@@ -301,33 +307,53 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 	needLanIfaces := (bypassPorts.Mode == "whitelist" && NormalizePorts(bypassPorts.Ports) != "") ||
 		len(admitList.IPs) > 0
 	var entryDirect EntryDirect
-	reuseBypass := in.DeployedBypass != nil
-	if reuseBypass {
-		entryDirect = EntryDirect{FallbackKeepIPv4: []string{}}
-	} else if autoRedirect && directBypassOn(profile) {
-		emitted, err := d.Compiler.PublicTags(ctx, in.Groups, in.Nodes)
-		if err != nil {
-			return nil, err
-		}
-		plan, err := d.Compiler.RoutePlan(ctx, RoutePlanInput{
-			Profile: profile, Builtin: builtin, Members: membersOf(emitted.PublicTags, builtin),
+	emitted, err := d.Compiler.PublicTags(ctx, in.Groups, in.Nodes)
+	if err != nil {
+		return nil, err
+	}
+	members := membersOf(emitted.PublicTags, builtin)
+	// 旁路计划不管入口 nft 这份要不要复用已部署的都要算:config.meta.json 的 firstLayer.nativeBypass 用它。
+	var routePlan RoutePlan
+	havePlan := autoRedirect && directBypassOn(profile)
+	if havePlan {
+		routePlan, err = d.Compiler.RoutePlan(ctx, RoutePlanInput{
+			Profile: profile, Builtin: builtin, Members: members,
 			Selections: in.Selections, Model: model,
 		})
 		if err != nil {
 			return nil, err
 		}
-		entryDirect, err = BuildEntryDirect(ctx, plan, EntryDirectDeps{
-			FS: d.FS, RulesDir: rulesDir, MihomoDir: mihomoDir,
-			Bypass: d.Bypass, Deployed: in.DeployedProviders,
-		}, d.EntryCache)
+	}
+	entryDeps := EntryDirectDeps{
+		FS: d.FS, RulesDir: rulesDir, MihomoDir: mihomoDir,
+		Bypass: d.Bypass, Deployed: in.DeployedProviders,
+		MRS: converterMRS(d),
+	}
+	reuseBypass := in.DeployedBypass != nil
+	if reuseBypass || !havePlan {
+		entryDirect = EntryDirect{FallbackKeepIPv4: []string{}}
+	} else {
+		entryDirect, err = BuildEntryDirect(ctx, routePlan, entryDeps, d.EntryCache)
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		entryDirect = EntryDirect{FallbackKeepIPv4: []string{}}
 	}
 
 	entry := ""
+	// 511 的 mihomo 入口改成「用入口 nft 排除集合按来源放行直连地址」后,即使没有终端分流
+	// 也要算这份兜底(真机 .5 在 clientRoutes 为空时仍写 fallback_keep4 + entry_bypass_in);
+	// 462 只在有终端走代理时才算。这里只补 mihomo 路径(单独立计划,不改 sing-box 的 RoutePlan)。
+	if !reuseBypass && havePlan && len(entryDirect.FallbackKeepIPv4) == 0 && autoRedirect {
+		variant, err := d.Compiler.EntryPlanOf(ctx, profile["routing"], PlanOptions{
+			Members: members, Builtin: builtin, Selections: in.Selections,
+			ClientRoutes: NormalizeClientRoutes(profile["clientRoutes"], builtin.Direct),
+			FakeIP:       FakeIPForProxy(profile), DNSMode: dnsMode,
+		})
+		if err == nil && variant.Mode == entryModeWhitelist {
+			entryDirect.FallbackKeepIPv4 = FallbackKeepIPv4(ctx, entryDeps.bypassDeps().Shape,
+				variant.NeedSets, variant.NeedCidrs, entryDirectReserved())
+		}
+	}
 	if reuseBypass {
 		entry = in.DeployedBypass.Entry
 		entryDirect.Provider = in.DeployedBypass.Provider
@@ -358,6 +384,8 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 			FakeIPCidrs:  FakeIPCidrs{V4: []string{mihomoPoolV4, mihomoRejectV4}, V6: []string{mihomoPoolV6, mihomoRejectV6}},
 			AdmitDNSPort: pickInt(admitDNS, mihomoAdmitDNSPort), ProxyTerminals: proxyTerminals,
 			TunDNSAddresses: defaultTunDNS, ProtectTunDNS: true,
+			// 511 的 dnsmasq 兜底:局域网终端的对外 53 改回本机 53。hijack 模式不写(实测 511 同样)。
+			LANRedirectDNS: dnsMode == "dnsmasq",
 		})
 	}
 
@@ -372,6 +400,7 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 		TerminalDNS: terminalDNS, EndTerminal: rules.EndTerminal, DirectTerminal: rules.DirectTerminal,
 		FirstPolicy: rules.FirstPolicy, IPv6Mode: ipv6Mode, Platform: platform,
 		DeployedProviders: in.DeployedProviders, ProxyHosts: proxyHosts,
+		MRS: converterMRS(d),
 	})
 	if err != nil {
 		return nil, err
@@ -382,7 +411,7 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 
 	// rules:三条健康 / 假 IP 兜底,加共享入口的 IN-NAME,再逐条补 IPv4-only 与 QUIC 的拒绝。
 	finalRules := []string{
-		"DOMAIN," + mihomoHealthHost + "," + directTag,
+		"DOMAIN," + mihomoTrafficHealthHost + "," + directTag,
 		"IP-CIDR," + mihomoRejectV4 + "," + blockTag + ",no-resolve",
 		"IP-CIDR6," + mihomoRejectV6 + "," + blockTag + ",no-resolve",
 	}
@@ -470,7 +499,10 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 	tunSection.Set("stack", tun.Stack)
 	tunSection.Set("auto-route", true)
 	tunSection.Set("auto-redirect", autoRedirect)
-	tunSection.Set("auto-detect-interface", true)
+	if autoRedirect {
+		tunSection.Set("auto-redirect-output-mark", mihomoAutoRedirectOutputMark)
+	}
+	tunSection.Set("auto-detect-interface", false)
 	if ipv6Mode == "bypass" {
 		tunSection.Set("inet6-address", []any{})
 	}
@@ -526,26 +558,74 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 	}
 	cfg.Set("proxy-groups", toAnyList2(model.Groups))
 	rp := NewOrdered()
-	for _, tag := range sortedKeysOf(providers) {
-		p := providers[tag]
+	setProvider := func(tag string, p Provider) {
 		item := NewOrdered()
+		if p.Type == "inline" {
+			// inline:只有 type / behavior / payload,没有 format 与 path(511 的 ob-dns-*)。
+			item.Set("type", p.Type)
+			item.Set("behavior", p.Behavior)
+			item.Set("payload", toAnyList(p.Payload))
+			rp.Set(tag, item)
+			return
+		}
 		item.Set("type", p.Type)
 		item.Set("behavior", p.Behavior)
 		item.Set("format", p.Format)
 		item.Set("path", p.Path)
 		rp.Set(tag, item)
 	}
+	for _, tag := range sortedKeysOf(providers) {
+		setProvider(tag, providers[tag])
+	}
 	if entryDirect.Provider != nil {
-		p := entryDirect.Provider
-		item := NewOrdered()
-		item.Set("type", p.Type)
-		item.Set("behavior", p.Behavior)
-		item.Set("format", p.Format)
-		item.Set("path", p.Path)
-		rp.Set(mihomoEntryDirect, item)
+		setProvider(mihomoEntryDirect, *entryDirect.Provider)
 	}
 	cfg.Set("rule-providers", rp)
 	cfg.Set("rules", toAnyList(finalRules))
+
+	// 部署时写进 config.meta.json 的 firstLayer(规则路由原样回传它,见 penetration.MetaFirstLayer)。
+	// 键集按上游 v0.1.511 的 mihomo 部署在真机 .5 上写下的那一份(2026-12-11 逐键核过):
+	// dnsMode、dnsForward*(由 DNS 接管写)、nativeBypass、entryMode、policyClasses、directIpBypassCount、
+	// sourceScopedFallback、fakeIp、ipv6、rejectQuic、dnsSourceRules。
+	classes, err := d.Compiler.Classes(ctx, profile["routing"], members, builtin, RouteSelections(model, nil, builtin, in.Selections))
+	if err != nil {
+		return nil, err
+	}
+	via := "nft"
+	if !autoRedirect {
+		via = "route"
+	}
+	nativeBypass := map[string]any{"enabled": false, "sets": []any{}, "reason": "", "via": via}
+	if havePlan {
+		bypass := BuildEntryBypass(ctx, &routePlan.Plan, entryDeps.bypassDeps())
+		nativeBypass = map[string]any{"enabled": bypass.Enabled, "sets": toAnyList(bypass.Sets), "reason": bypass.Reason, "via": via}
+	} else if !directBypassOn(profile) {
+		nativeBypass["reason"] = "设置里关闭了直连不进内核"
+	}
+	entryMode := map[string]any{"mode": "blacklist", "needSets": []any{}, "needCidrs": 0, "directAnswer": false}
+	if autoRedirect {
+		entryMode["reason"] = "Mihomo 使用入口 nft 排除集合按来源放行直连地址"
+	}
+	dnsSourceRules := len(routes) > 0
+	if dnsMode != "hijack" {
+		dnsSourceRules = len(terminalDNS) > 0
+	}
+	policyClasses := map[string]any{}
+	for k, v := range classes {
+		policyClasses[k] = v
+	}
+	firstLayer := map[string]any{
+		"dnsMode":              dnsMode,
+		"nativeBypass":         nativeBypass,
+		"entryMode":            entryMode,
+		"policyClasses":        policyClasses,
+		"directIpBypassCount":  0, // mihomo 的入口旁路走 provider 集合,没有独立的直连 IP 段集合(真机 .5 也是 0)
+		"sourceScopedFallback": len(entryDirect.FallbackKeepIPv4) > 0,
+		"fakeIp":               FakeIPForProxy(profile),
+		"ipv6":                 ipv6Mode,
+		"rejectQuic":           isTrue(profile["rejectQuic"]),
+		"dnsSourceRules":       dnsSourceRules,
+	}
 
 	return &BuildResult{
 		Config: cfg, Entry: entry, Failover: nonEmptyJSON(model.Failover),
@@ -553,6 +633,7 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 		Selections: cloneSelections(model.First),
 		Warnings:   warnings,
 		Nodes:      in.Nodes, Subscriptions: in.Subscriptions,
+		FirstLayer: firstLayer,
 	}, nil
 }
 
@@ -907,11 +988,80 @@ func nonEmptyJSON(raw json.RawMessage) json.RawMessage {
 }
 
 // upstreamServersForLookup 是上游 `Bn(d,c)`:直连侧的上游 DNS(只给解析器用)。
-func upstreamServersForLookup(profile map[string]any, systemDNS []any) []any {
-	if v, ok := nestedValue(profile, "dns", "direct").(string); ok && v != "" {
-		return []any{v}
+// 取法与生成 mihomo.yaml 的 DNS 上游同源(core 的 mihomoDnsUpstreams),不另抄一份档案解析,
+// 免得「部署用的上游」和「内核直连解析用的上游」对不上。取不到(老 core / core 不可用)时退回系统 DNS。
+func upstreamServersForLookup(ctx context.Context, c *Compiler, profile map[string]any, systemDNS []any) []any {
+	set, err := c.DNSUpstreams(ctx, profile, systemDNS)
+	if err != nil {
+		return systemDNS
 	}
-	return systemDNS
+	out := []any{}
+	for _, u := range append([]DNSUpstreamServer{set.Direct}, set.DirectExtras...) {
+		s := lookupServerText(u, systemDNS)
+		if s == "" {
+			continue
+		}
+		dup := false
+		for _, x := range out {
+			if x == s {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return systemDNS
+	}
+	return out
+}
+
+// lookupServerText 把一台上游 DNS 写成 node:dns 那种 host:port(IPv6 加方括号),和上游 Bn 一致:
+// wan 上游用系统 DNS;DoH / DoT 用它的 bootstrap(没有就用系统 DNS 的第一台);端口省略时是 53。
+func lookupServerText(u DNSUpstreamServer, systemDNS []any) string {
+	server, port := u.Server, u.Port
+	if u.Wan && len(systemDNS) > 0 {
+		if s, ok := systemDNS[0].(string); ok && s != "" {
+			return joinLookupHost(s, 53)
+		}
+	}
+	if u.Protocol == "https" || u.Protocol == "tls" {
+		port = 53
+		if u.Bootstrap != nil && u.Bootstrap.Server != "" {
+			server = u.Bootstrap.Server
+		} else if len(systemDNS) > 0 {
+			if s, ok := systemDNS[0].(string); ok {
+				server = s
+			}
+		}
+	}
+	if server == "" {
+		return ""
+	}
+	if port == 0 {
+		port = 53
+	}
+	return joinLookupHost(server, port)
+}
+
+func joinLookupHost(host string, port int) string {
+	if port == 53 {
+		return host
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return "[" + host + "]:" + strconv.Itoa(port)
+	}
+	return host + ":" + strconv.Itoa(port)
+}
+
+// converterMRS 取出规则集转换器上的 .mrs 编码器(nil = 没有内核文件,退回 yaml)。
+func converterMRS(d BuildDeps) MRSEncoder {
+	if d.Converter == nil {
+		return nil
+	}
+	return d.Converter.MRS
 }
 
 func filterDirectCIDRs(in []string) []string {

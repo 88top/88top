@@ -97,7 +97,13 @@ type Deployer struct {
 	// AfterWrite 在配置与入口规则落盘之后、防火墙与重启之前调用 —— 上游 v0.1.462 system/deploy.mjs
 	// 就固定在这个位置接管 dnsmasq(第 5 步)。返回 error = 接管失败,这次部署回滚到直连。
 	// nil = 不处理 DNS。
-	AfterWrite func(ctx context.Context) error
+	// RecordFirstLayer 在 DNS 接管之后把这次部署的第一层判定写进 config.meta.json 的 firstLayer;
+	// nil = 不写(老调用方)。
+	RecordFirstLayer func(firstLayer map[string]any) error
+	AfterWrite       func(ctx context.Context) error
+	// AfterBuild 在配置生成之后、落盘之前调用一次(部署后处理:按目标分流给 dns-proxy 写 detour)。
+	// 返回 error = 这次部署失败(main 里接的是 FixProxyDetour)。
+	AfterBuild func(ctx context.Context, cfg map[string]any) error
 	// Firewall 在重启之前把 fw4 规则(面板 / DNS / tun forward / tun input / v6 拦截 / 共享网络)
 	// 对齐到这份配置(上游第 6 步),参数是这份配置的 tun 设备名(空 = 没有 tun)。
 	// 返回 error = 防火墙没对齐,回滚到直连。nil = 不碰防火墙。
@@ -235,9 +241,13 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	// 入口旁路:先用随包规则库把计划核对成「哪些集合真能放行」,再据此写 obflip-byp-* 动态集。
 	// 这一步以前没有,于是所有候选集合一律写满网段(包括此刻走代理的、以及被 FakeIP 占位段覆盖的),
 	// 真机上表现为 sing-box 的入口把占位地址放走、终端连不上(「真实路由」超时、没有连接信息)。
-	bypass, berr := d.Files.ResolveBypass(ctx, built.BypassPlan, built.FakeIPPools)
-	if berr != nil {
-		return fail(StageValidate, "核对入口旁路集合失败,未应用:"+berr.Error(), nil)
+	bypass := built.Bypass // 生成阶段(kernelgen)已经核对过就复用,不重复解码规则库
+	if bypass == nil {
+		var berr error
+		bypass, berr = d.Files.ResolveBypass(ctx, built.BypassPlan, built.FakeIPPools)
+		if berr != nil {
+			return fail(StageValidate, "核对入口旁路集合失败,未应用:"+berr.Error(), nil)
+		}
 	}
 	d.Files.Bypass = bypass
 	built.Bypass = bypass
@@ -257,6 +267,15 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 			why = append(why, m.Tag+"("+reason+")")
 		}
 		return fail(StageValidate, "配置引用的规则集还没准备好,未应用:"+strings.Join(why, "、"), bad)
+	}
+	// 部署后处理:规则集路径落盘之后再按目标分流给 dns-proxy 的上游写 detour
+	// (上游 v0.1.511 的 applyProxyUpstreamRoutes 也在配置成形之后做)。
+	if d.AfterBuild != nil {
+		if werr := d.AfterBuild(ctx, built.Config); werr != nil {
+			return fail(StageError, "dns 上游分流判定失败:"+werr.Error(), nil)
+		}
+		// 改过 Config 之后丢掉 core 的原始字节,否则写盘仍用旧内容
+		built.InvalidateRaw()
 	}
 	data, err := built.JSON()
 	if err != nil {
@@ -327,6 +346,12 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		}
 	}
 
+	// 第一层判定写进 config.meta.json(上游在 DNS 接管之后重写元数据,规则路由原样回传它)。
+	if d.RecordFirstLayer != nil && built.FirstLayer != nil {
+		if err := d.RecordFirstLayer(built.FirstLayer); err != nil {
+			return fail(StageError, "写入第一层判定失败:"+err.Error(), nil)
+		}
+	}
 	// 3c. 防火墙(上游第 6 步):六类规则各自对齐,全部改完只 commit + reload 一次。
 	if d.Firewall != nil {
 		if err := d.Firewall(actx, tunDeviceOf(built.Config)); err != nil {

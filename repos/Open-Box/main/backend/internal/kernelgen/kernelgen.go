@@ -73,25 +73,29 @@ type Deps struct {
 	// LiveSelections 问正在运行的内核要各组此刻的选择(Mihomo 的 GET /proxies);读不到返回 error,退到快照。
 	LiveSelections func(ctx context.Context) (map[string]string, error)
 	FS             mihomo.FS
+	// LookupHost 注入「装配时现查节点域名」的解析器(测试用);nil 且 FS 是真实文件系统时用默认实现
+	// (直接问直连侧上游 DNS,见 lookupDirectHosts)。假 FS 的测试不联网,不会隐式开解析。
+	LookupHost func(ctx context.Context, hosts []string, servers []any) ([]string, error)
 }
 
 // selections 取装配用的选中项(对齐上游:实时选择优先,读不到用上次切换存下的快照,都没有就是空)。
 // Mihomo 的实时选择里内置出站叫 DIRECT / REJECT,要换成我们自己配置里的内置组名字。
 func (g *Generator) selections(ctx context.Context, groups []any) map[string]any {
+	builtin := mihomo.BuiltinNames{}
+	if g.d.Compiler != nil {
+		if b, err := g.d.Compiler.BuiltinTags(ctx, groups); err == nil {
+			builtin = b
+		}
+	}
 	if g.d.LiveSelections != nil {
 		if now, err := g.d.LiveSelections(ctx); err == nil && len(now) > 0 {
-			builtin := mihomo.BuiltinNames{}
-			if g.d.Compiler != nil {
-				if b, err := g.d.Compiler.BuiltinTags(ctx, groups); err == nil {
-					builtin = b
-				}
-			}
 			return mihomo.SelectionsToTags(now, builtin)
 		}
 	}
 	if g.d.Selections != nil {
 		if sel := g.d.Selections(ctx); len(sel) > 0 {
-			return sel
+			// 快照可能是 mihomo 时代的写法(DIRECT / REJECT),换成配置里的内置组名再用
+			return mihomo.SelectionsAnyToTags(sel, builtin)
 		}
 	}
 	return map[string]any{}
@@ -125,6 +129,7 @@ func New(d Deps) *Generator {
 			RulesDir:  filepath.Join(mihomoDir, "rules"),
 			SrsPath:   srs,
 			Decompile: mihomo.SingBoxDecompiler(d.SingBox),
+			MRS:       mihomo.MihomoMRSEncoder(d.Mihomo),
 		}
 		g.deployed = mihomo.NewDeployedReader(d.FS, mihomoDir)
 		g.shapes = &mihomo.ShapeReader{
@@ -146,7 +151,15 @@ func (g *Generator) SingboxBuild(ctx context.Context, gen *singbox.Generator) (*
 	if gen == nil {
 		return nil, fmt.Errorf("没有 sing-box 配置生成器")
 	}
-	return gen.Build(ctx)
+	built, err := gen.Build(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// 部署时写进 config.meta.json 的 firstLayer(规则路由原样回传它,见 penetration.MetaFirstLayer)。
+	if err := g.fillSingboxFirstLayer(ctx, built); err != nil {
+		return nil, err
+	}
+	return built, nil
 }
 
 // SingboxRulesets 核对配置引用的本地规则集是否就位。不写文件(部署时才写):
@@ -494,6 +507,14 @@ func (g *Generator) mihomoBuild(ctx context.Context, profilePatch map[string]any
 			FS:        g.d.FS,
 		},
 	}
+	// 解析直接问直连 DNS(和内核自己直连解析用的是同一批:档案里的直连 DNS,否则系统的上游 DNS),
+	// 不走路由器的系统 resolver(内核刚停掉时 dnsmasq 的上游已还原成原来的那台,经它解析会超时);
+	// 没有上游时才退回系统 resolver。单个域名解析失败 / 超时一律跳过,不能让部署失败。
+	deps.ResolveDirectHosts = true
+	deps.LookupHost = g.d.LookupHost
+	if deps.LookupHost == nil {
+		deps.LookupHost = lookupDirectHosts
+	}
 	return mihomo.BuildConfig(ctx, in, deps)
 }
 
@@ -699,4 +720,10 @@ func toMap(v any) (map[string]any, error) {
 	}
 	var m map[string]any
 	return m, json.Unmarshal(b, &m)
+}
+
+// FillSingboxFirstLayer 给已经生成好的 sing-box 配置补上 firstLayer(部署流程在 DNS 接管之后写盘)。
+// 部署用的是 singbox.ListedBuilder(带规则集链接问题的版本),不经过 SingboxBuild,所以单独导出。
+func (g *Generator) FillSingboxFirstLayer(ctx context.Context, built *singbox.Built) error {
+	return g.fillSingboxFirstLayer(ctx, built)
 }

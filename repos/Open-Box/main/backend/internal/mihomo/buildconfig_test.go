@@ -33,6 +33,8 @@ func minimalCall(t *testing.T) stubCall {
 			`"proxy":{"protocol":"tcp","server":"1.1.1.1","port":53},"directExtras":[],"proxyExtras":[]}`,
 		"mihomoTargetRules": `{"rules":["DOMAIN-SUFFIX,example.com,PROXY","MATCH,PROXY"],` +
 			`"firstTerminal":0,"endTerminal":0,"directTerminal":0,"firstPolicy":0}`,
+		"emitGroups": `{"publicTags":["direct","block","PROXY","n1"],"outbounds":[]}`,
+		"classes":    `{"PROXY":"proxy","其他":"direct"}`,
 	}
 }
 
@@ -100,7 +102,7 @@ func TestBuildConfigMinimal(t *testing.T) {
 		t.Fatalf("规则条数 = %d:%v", len(rulesList), rulesList)
 	}
 	// 代理出口的规则在 ipv6 关的时候不加 ::/0 的拒绝,但 rejectQuic 没开也不加 QUIC 拒绝。
-	if rulesList[0] != "DOMAIN,openbox-health.invalid,DIRECT" ||
+	if rulesList[0] != "DOMAIN,openbox-traffic-health.invalid,DIRECT" ||
 		rulesList[1] != "IP-CIDR,198.19.0.0/16,REJECT,no-resolve" ||
 		rulesList[2] != "IP-CIDR6,2001:2::/49,REJECT,no-resolve" ||
 		rulesList[3] != "DOMAIN-SUFFIX,example.com,PROXY" || rulesList[4] != "MATCH,PROXY" {

@@ -284,6 +284,8 @@ func (f *FileSets) cachePut(path string, size, mod int64, m *setMatcher) {
 
 // setMatcher 是一个规则集里「只含域名类条件」的规则合在一起的匹配器;partial 为真表示还有判断不了的规则。
 type setMatcher struct {
+	// raw 是规则集源码里的规则原文(内联规则集就是配置里写的那几条),ListEntries 拿它列全部条目。
+	raw     []any
 	exact   map[string]struct{}
 	suffix  []string
 	keyword []string
@@ -309,7 +311,8 @@ type Entry struct {
 	Value string `json:"value"`
 }
 
-// Entries 返回规则集里命中这个目标的具体条目(域名目标比域名条目,IP 目标比 ip_cidr 条目),按「精确、后缀、关键词、正则、网段」排。
+// Entries 返回规则集里命中这个目标的具体条目:域名非空时比域名条目,ip 有效时比 ip_cidr 条目,两个都给就都列
+// (上游 v0.1.511 按「域名、解析出的地址」两个目标逐个列)。
 // 读不出规则集返回 error;只返回确实命中的条目,判断不了的规则不影响这里(是否命中由 Match / MatchIP 说了算)。
 func (b *Bound) Entries(ctx context.Context, tag, domain string, ip netip.Addr) ([]Entry, error) {
 	def, ok := b.defs[tag]
@@ -323,32 +326,83 @@ func (b *Bound) Entries(ctx context.Context, tag, domain string, ip netip.Addr) 
 	return m.entries(domain, ip), nil
 }
 
+// ListEntries 列出规则集里的全部地址条目(按规则在文件里的顺序、规则内按 domain / domain_suffix /
+// domain_keyword / domain_regex / ip_cidr 的顺序)。给 InlineNodeDirect 把节点直连规则集内联成规则条件用。
+// 规则集读不出来、或里面有不是纯地址条件的规则(logical、取反、带端口等)时返回 error:调用方原样保留规则集引用,不猜。
+func (b *Bound) ListEntries(ctx context.Context, tag string) ([]Entry, error) {
+	def, ok := b.defs[tag]
+	if !ok {
+		return nil, fmt.Errorf("%w: 配置里没有规则集 %s", ErrUnknownSet, tag)
+	}
+	m, err := b.f.load(ctx, tag, def)
+	if err != nil {
+		return nil, err
+	}
+	return m.listEntries()
+}
+
+func (m *setMatcher) listEntries() ([]Entry, error) {
+	var out []Entry
+	for _, r := range m.raw {
+		rule, _ := r.(map[string]any)
+		if rule == nil {
+			continue
+		}
+		if t, _ := rule["type"].(string); t == "logical" {
+			return nil, fmt.Errorf("规则集里有 logical 规则")
+		}
+		if inv, _ := rule["invert"].(bool); inv {
+			return nil, fmt.Errorf("规则集里有取反的规则")
+		}
+		for k, v := range rule {
+			if k == "type" || empty(v) {
+				continue
+			}
+			switch k {
+			case "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr":
+			default:
+				return nil, fmt.Errorf("规则集里有 %s 条件", k)
+			}
+		}
+		for _, k := range []string{"domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr"} {
+			for _, s := range strs(rule[k]) {
+				out = append(out, Entry{Type: k, Value: s})
+			}
+		}
+	}
+	return out, nil
+}
+
+// entries 列出命中的条目:域名非空时比域名条目,ip 有效时比网段条目,两个都给就都列
+// (上游 v0.1.511 的 entries 按「域名、解析出的地址」两个目标逐个列)。
+// 顺序:精确、后缀、关键词、正则,最后网段。
 func (m *setMatcher) entries(d string, ip netip.Addr) []Entry {
 	var out []Entry
+	if d != "" {
+		if _, ok := m.exact[d]; ok {
+			out = append(out, Entry{"domain", d})
+		}
+		for _, s := range m.suffix {
+			if SuffixMatch(s, d) {
+				out = append(out, Entry{"domain_suffix", s})
+			}
+		}
+		for _, k := range m.keyword {
+			if strings.Contains(d, k) {
+				out = append(out, Entry{"domain_keyword", k})
+			}
+		}
+		for _, re := range m.regex {
+			if re.MatchString(d) {
+				out = append(out, Entry{"domain_regex", re.String()})
+			}
+		}
+	}
 	if ip.IsValid() {
 		for _, p := range m.cidrs {
 			if p.Contains(ip.Unmap()) {
 				out = append(out, Entry{"ip_cidr", p.String()})
 			}
-		}
-		return out
-	}
-	if _, ok := m.exact[d]; ok {
-		out = append(out, Entry{"domain", d})
-	}
-	for _, s := range m.suffix {
-		if SuffixMatch(s, d) {
-			out = append(out, Entry{"domain_suffix", s})
-		}
-	}
-	for _, k := range m.keyword {
-		if strings.Contains(d, k) {
-			out = append(out, Entry{"domain_keyword", k})
-		}
-	}
-	for _, re := range m.regex {
-		if re.MatchString(d) {
-			out = append(out, Entry{"domain_regex", re.String()})
 		}
 	}
 	return out
@@ -356,12 +410,20 @@ func (m *setMatcher) entries(d string, ip netip.Addr) []Entry {
 
 // RuleEntries 返回一条规则自己写的条件里命中这个目标的条目(只看 domain / domain_suffix / domain_keyword / domain_regex / ip_cidr,
 // 不展开规则集)。
+//
+// 域名条件按域名比、ip_cidr 按目的地址比,两边都列(上游 v0.1.511 的 entries 就是把「域名」和「解析出的地址」
+// 两个目标各自对上的条件都列出来):真机上查节点域名,内联的节点直连规则同时列出 domain 和 ip_cidr 两条。
+// 顺序与上游一致:domain / domain_suffix / domain_keyword / domain_regex 在前,ip_cidr 在后。
 func RuleEntries(rule map[string]any, domain string, ip netip.Addr) []Entry {
-	m := compile([]any{
+	byDomain := compile([]any{
 		map[string]any{"domain": rule["domain"], "domain_suffix": rule["domain_suffix"], "domain_keyword": rule["domain_keyword"], "domain_regex": rule["domain_regex"]},
-		map[string]any{"ip_cidr": rule["ip_cidr"]},
 	})
-	return m.entries(domain, ip)
+	out := byDomain.entries(domain, netip.Addr{})
+	if ip.IsValid() {
+		byIP := compile([]any{map[string]any{"ip_cidr": rule["ip_cidr"]}})
+		out = append(out, byIP.entries("", ip)...)
+	}
+	return out
 }
 
 // 规则集规则里属于「域名这一组」的键;其余键(ip_cidr、port、process_name 等)出现就判断不了。
@@ -440,7 +502,7 @@ func nonPublic(ip netip.Addr) bool {
 }
 
 func compile(rules []any) *setMatcher {
-	m := &setMatcher{exact: map[string]struct{}{}}
+	m := &setMatcher{raw: rules, exact: map[string]struct{}{}}
 	for _, r := range rules {
 		rule, _ := r.(map[string]any)
 		if rule == nil {

@@ -41,6 +41,8 @@ type EntryDirectDeps struct {
 	Bypass EntryBypassDeps
 	// Deployed 是已部署配置里的 rule-providers(tag → provider),用来直接读回 geoip 的网段。
 	Deployed map[string]Provider
+	// MRS 把 yaml 载荷转成 .mrs;nil = 退回 yaml(测试)。
+	MRS MRSEncoder
 }
 
 // EntryDirect 是 SC 的结果。Provider 为 nil 表示没有网段可写(上游 provider:null);
@@ -138,6 +140,18 @@ func entryShapeFunc(next ShapeFunc, deployed map[string]Provider, reader *Deploy
 	}
 }
 
+// bypassDeps 是算入口旁路(集合解码、重叠核对)要的那份依赖:形状取法优先用已部署的 provider。
+// 只算旁路结论、不写 provider 文件时也用它(部署时写 config.meta.json 的 firstLayer.nativeBypass)。
+func (d EntryDirectDeps) bypassDeps() EntryBypassDeps {
+	var reader *DeployedReader
+	if d.FS != nil && d.MihomoDir != "" {
+		reader = NewDeployedReader(d.FS, d.MihomoDir)
+	}
+	deps := d.Bypass
+	deps.Shape = entryShapeFunc(d.Bypass.Shape, d.Deployed, reader)
+	return deps
+}
+
 // BuildEntryDirect 对应上游 SC。plan 用 3e-4b-3 的 RoutePlan(旁路计划 + 直连 IP 计划 + 兜底 + scoped),
 // cache 可以是 nil(不缓存);上游的缓存键是 re(sha256 的 dataDir / 指纹 / 直连 IP 计划),由调用方算好放进 plan.Key。
 func BuildEntryDirect(ctx context.Context, plan RoutePlan, d EntryDirectDeps, cache *EntryDirectCache) (EntryDirect, error) {
@@ -151,13 +165,7 @@ func BuildEntryDirect(ctx context.Context, plan RoutePlan, d EntryDirectDeps, ca
 		}
 	}
 
-	var reader *DeployedReader
-	if d.FS != nil && d.MihomoDir != "" {
-		reader = NewDeployedReader(d.FS, d.MihomoDir)
-	}
-	deps := d.Bypass
-	deps.Shape = entryShapeFunc(d.Bypass.Shape, d.Deployed, reader)
-
+	deps := d.bypassDeps()
 	bypass := BuildEntryBypass(ctx, &plan.Plan, deps)
 
 	// Object.values(u.cidrs).flat() + 直连 IP 计划的网段:合并后扣掉保留地址。
@@ -189,7 +197,7 @@ func BuildEntryDirect(ctx context.Context, plan RoutePlan, d EntryDirectDeps, ca
 	if plan.Scoped {
 		out.DirectIPCidrs = cidrs
 	} else if len(cidrs) > 0 {
-		p, err := WriteProvider(d.FS, d.RulesDir, entryDirectTag, NewSource(3, Rule{Strs("ip_cidr", cidrs...)}), "ipcidr")
+		p, err := WriteProviderEncoded(d.FS, d.RulesDir, entryDirectTag, NewSource(3, Rule{Strs("ip_cidr", cidrs...)}), "ipcidr", d.MRS)
 		if err != nil {
 			return EntryDirect{}, err
 		}

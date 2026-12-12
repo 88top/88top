@@ -158,6 +158,13 @@ type Built struct {
 	// 校验失败时 describeConfigError 用它们把内核的编号报错说成「节点「X」，订阅「Y」」。
 	Nodes         []any `json:"-"`
 	Subscriptions []any `json:"-"`
+	// Profile / Groups / Selections 是这次生成用的输入:部署时算 config.meta.json 的 firstLayer 用,不落盘。
+	Profile    map[string]any `json:"-"`
+	Groups     []any          `json:"-"`
+	Selections map[string]any `json:"-"`
+	// FirstLayer 是这次部署要写进 config.meta.json 的 firstLayer(除 DNS 转发那 7 个键之外的部分),
+	// 由 kernelgen 生成后算好;部署流程在 DNS 接管之后合并写盘。nil = 不算。
+	FirstLayer map[string]any `json:"-"`
 	// ListIssues:规则集链接没处理好的(tag → 原因),只有 ListedBuilder 会填;部署据此把原因写给用户。
 	ListIssues     map[string]string `json:"-"`
 	rawConfigBytes []byte
@@ -170,6 +177,10 @@ func (b *Built) JSON() ([]byte, error) {
 	}
 	return json.Marshal(b.Config)
 }
+
+// InvalidateRaw 让下次 JSON() 按 Config 重新序列化。部署后处理改过 Config 之后必须调用,
+// 否则会写出 core 的原始字节(rawConfigBytes),改动静默丢失。
+func (b *Built) InvalidateRaw() { b.rawConfigBytes = nil }
 
 // ClashSecret 取(没有就生成并保存)内核控制接口的密钥。双内核切换的预检与装配也要用它。
 func (g *Generator) ClashSecret() (string, error) { return g.clashSecret() }
@@ -401,7 +412,9 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 		"profile":       p,
 		"systemDns":     strs(resolvers),
 		"localSubnets":  strs(subnets),
-		"chainNodes":    chains,
+		// 订阅加速域名(上游 v0.1.509 写死的三条):route 直连 + dns 直连解析。462 没有,511 有。
+		"ghfastDirect": true,
+		"chainNodes":   chains,
 	}
 	if o != nil && o.RuleLists != nil {
 		args["ruleLists"] = o.RuleLists
@@ -425,7 +438,8 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 	b := &Built{DNSRuleOwners: res.DNSRuleOwners, DirectHosts: res.DirectHosts, Failover: res.Failover, FlipFlags: res.FlipFlags,
 		BypassPlan: res.BypassPlan, FakeIPPools: res.FakeIPPools, Builtin: res.Builtin,
 		NodeCount: len(nodes), ProfileSecret: secret, rawConfigBytes: []byte(res.Config),
-		Nodes: nodes, Subscriptions: subList}
+		Nodes: nodes, Subscriptions: subList,
+		Profile: prof, Groups: groups, Selections: selections}
 	if err := json.Unmarshal(res.Config, &b.Config); err != nil {
 		return nil, fmt.Errorf("核心返回的配置不是 JSON 对象: %w", err)
 	}

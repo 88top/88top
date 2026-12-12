@@ -631,3 +631,309 @@ sing-box 下两边都是 `notSeen`,不受影响。
 - 面板两处跟着改(纯显示条件):「真实路由」的规则详情在 `notSeen` 且非内核诊断模式下不展开、内核诊断那句
   「不能用右列补齐左列」也只在该模式出现(上游同此);出口 IP 那句在 `resolve.fakeIp` 为真时不说
   「节点拿到的是 IP」,改说 `routeTestExitByIp` / `routeTestExitByIpDirectDns`(既有键,三语齐)。
+
+### 2026-12-11 下半场：mihomo 回归 + 节点直连内联 + firstLayer（对齐 511）
+
+三台都在 mihomo（`.5` = v0.1.511、`.6` = 自研 main、`.7` = v0.1.462），用 `/e/tmp/sb.sh`（19 个规则路由目标 +
+7 个真实路由目标）与 `extra.sh`（172.19.0.1 / 198.18.0.1 / 不存在域名）逐字段比对。
+
+**1. 规则路由的数据来源与形状（`.5` 对 `.6`，mihomo）**
+
+- `dns.server` 五键 `tag/type/server/port/detour` 恒有；`.6` 除 `www.google.cn`（`.5` 档案开了 DNS 重写、
+  `.6` 档案 `rewrite.enabled=false`）外与 `.5` 完全一致。`www.google.cn` 那处 `.5` 多一个 `server_port:7854`
+  （重写服务器显式端口），是环境差异；`fakeIpRule` 的下标差异也只是两份 `fake-ip-filter` 长度不同
+  （逐条比对文本一致：`geosite-google` 81 vs 77、`geosite-youtube` 76 vs 72……）。
+- 规则路由不再带 `runtimeChain` / `runtimeLeaf` / `stale`；`resolve` 不带 `cached` / `status`；
+  真实路由仍按需带 `runtimeChain` / `runtimeLeaf`（mihomo 下 `detour` 恒空，所以样例里都不出现）。
+- 真实路由的 `exit.debug`（v0.1.462 `api/route-test.mjs` 的 `{connections,sample}`）在 v0.1.511 的 mihomo 下
+  **不再出现**：`.5` 对 198.19.0.1 / 不存在域名都是 `chains` 有值、没有 `debug`。main 已按 511 去掉。
+- `IP-CIDR,198.19.0.0/16,REJECT,no-resolve` / `IP-CIDR6,2001:2::/49,REJECT,no-resolve` 两台都在。
+- `/openbox/recent-routes`（mihomo 补丁接口）正常：被拒目标 `chains:["REJECT"]`、`dialState:"rejected"`；
+  解析失败目标 `chains:["DIRECT","其他"]` + `dialError:"dns resolve failed: couldn't find ip"`。
+
+**2. 节点直连地址内联（511 按当前设置重新生成规则表）**
+
+`.5` 查节点服务器域名 `kttwo.client.nexkt.cloud`：`matched.rule` 是内联的 `{domain:[…], ip_cidr:[…]}`、
+`owner` 是 `{kind:"builtin",name:"nodes"}`；main 原来引用规则集 `obnode-direct`，解析失败的域名还多一条
+「缺目标 IP」前提。现在 main 的推算把规则集引用内联掉（`dnsdecide.InlineNodeDirect`），并且：
+
+- mihomo 部署时按上游 `resolve-hosts.mjs` 的口径现查节点域名（直连上游 DNS 取 core 的
+  `mihomoDnsUpstreams`），解析结果写进 `config.meta.json.nodeDirectResolution`，内联时优先用它；
+  `.5` 的 `config.json` 里 `obnode-direct-ip` 还是切内核之前解析的旧地址，只看文件会漏掉新 IP。
+- 规则里多个「目的」条件（domain 组 / `ip_cidr` / `ip_is_private` / `rule_set`）按**或**算，其余条件仍是**且**
+  （上游 `api/penetration.mjs` 的 `destMatch`）。真机 `.5` 查 IP 目标 `42.200.177.31`——内联规则里只有
+  `ip_cidr` 能对上——照样命中；main 原来按「且」算，查节点域名解析出的地址不在旧名单里就不命中。
+  域名自己命中时不再带 `viaIp`（只有靠地址命中才带）。
+- `entries` 按「域名 + 解析出的地址」两个目标列（节点域名同时列出 `domain` 与 `ip_cidr` 两条）；
+  规则里有多份规则集时只列**命中的那一份**（上游 `onlyTags`；真机 `www.tiktok.com` 只列 `geosite-tiktok`）。
+- mihomo 翻译里 `AND` 规则含两个以上目的条件时不再压平成一条普通规则（压平会把「且」变成「或」）。
+
+**3. 第一层（firstLayer）：原样回传部署记录**
+
+- v0.1.511 的响应 `firstLayer` 与 `config.meta.json.firstLayer` 逐字段相等（真机 `.5` 核过）。main 现在
+  原样回传元数据里的这一份，不再自己按已部署配置 / 档案推算 9 个键；老部署缺键时原样返回、不报错。
+- 部署侧（mihomo）补齐到与 511 相同的键集（`.5` 实测 16 键）：`dnsMode`、`dnsForward*`（7 个，DNS 接管后写）、
+  `nativeBypass`、`entryMode`、`policyClasses`、`directIpBypassCount`、`sourceScopedFallback`、`fakeIp`、
+  `ipv6`、`rejectQuic`、`dnsSourceRules`。`.6` 重新部署后键集与 `.5` **完全一致**，响应与 meta 逐字段相等。
+- 取值差异只剩档案差异：`.5` 的兜底站点集「其他」是直连（`dnsForward:"domains"`、5683 个域名、
+  `sourceScopedFallback:true`），`.6` 的「其他」走代理（`dnsForward:"all"`、`sourceScopedFallback:false`）。
+- **sing-box 部署的 22 键（2026-12-11 晚补齐，`ff723387`）**：三台切到 sing-box 后按协议先比 462 与 511：
+  两边 `config.meta.json.firstLayer` 都是 22 键、键集一致，取值逐键一致，**只有「直连 IP 计划为空」时
+  `directIpPlanKey` 不同——462 给 `"[]"`、511 给 `"null"`**，按 511 写。其余差异只是规则库 / geo 数据版本
+  （462 的 `dnsForwardExpanded` 计数、`nativeBypass.cidrs` 的 `geoip-private` 段数与 511 不同）。
+  main 现在在 sing-box 生成阶段补算这 15 个键（DNS 转发那 7 个由接管流程写），部署时合并进
+  `config.meta.json`；写盘时保留 DNS 转发键、其余整份替换，切内核后不会留下另一个内核的键。
+  `.6` 重新部署后 22 键与 `.5` **键集一致**，除 `nativeBypass` 里 `geoip-private` 的段数
+  （`.5` 200 段 / `.6` 175 段，随包 geo 数据版本不同）外逐键一致；响应与 meta 逐字段相等。
+  页面实际只读 `directIpBypassCount` / `entryMode` / `nativeBypass`，其余是给「待重启 / 热切换」判断用的。
+- 前端 `panel/src/api/openbox.ts` 的 `firstLayer` 类型已补全到 22 键（全部可选）。页面实际只读
+  `directIpBypassCount`、`entryMode`、`nativeBypass`（`distscan` 扫 `.5` 的 1197 个 dist 文件确认）。
+
+**4. baidu 的 DNS 步骤（7.4）与截图里其余三处（7.5）——都是数据 / 环境差异**
+
+- baidu：`.5` / `.6` 的 `/etc/config/dhcp` 只有 dnsmasq 的 `list server` 不同（`.5` 是运营商上游
+  `223.5.5.5` / `119.29.29.29`，`.6` 是内核 `127.0.0.1#7853`），`/tmp/dnsmasq.d` 两边都没有。baidu 的
+  DNS 判定两台一致（`ruleKey:rule-set:geosite-cn`、`dns-direct` 223.5.5.5 udp、`viaProxy:false`），
+  只有 `ruleIndex` 差（两份 `nameserver-policy` 长度不同）。文案不用改。
+- 徽标「按前提推算 / 已推算」：前端与 511 dist 同一段代码（`assumed` 里有没有会改变出口的前提）；
+  22 个目标的 `assumed` 现在两台都为空。
+- 「目标端口为 时拒绝」：511 的模板与 main 相同（`[...rule.port, ...rule.port_range]`），端口在子规则里时
+  读不到；这条前提来自逻辑子规则里 `network:udp` 的端口，已在上一轮按 511 修掉（现在不产生这条前提）。
+- DNS 步骤标题「直连 DNS / 代理 DNS」：两边都按 `dns.viaProxy` 判，22 个目标里除 `www.google.cn`
+  （档案重写差异）外 `viaProxy` 一致。
+- FakeIP 地址上误报「节点拿到的是 IP…」：main 的 `exitNodeNote` 已带 `resolve.fakeIp` 这个闸
+  （与 511 dist 的 `Mn` 同一条件），截图是修复前的。
+
+**5. dnsmasq 转发清单：内核停着部署时不能退回空选择（2026-12-11 晚修，`13030517`）**
+
+真机现象：`.6` 的 baidu「真实路由」右列显示「dnsmasq 把全部查询交给内核 DNS / 内核规则第 N 条命中」，
+`.5`（511）/`.7`（462）都是「LAN DNS / 转发清单里没有它 / 查询没有进内核」。`.5`/`.7` 一致，按上游行为对齐。
+
+- 真因不在「直连不进内核」：两台的入口取证都是 `kernelConn=false`、`route … dev br-lan`、
+  命中 tun 的 `inet4_route_exclude_address_set`，`nativeBypass` 的 `enabled/sets/via` 逐字段相同——
+  baidu 的 TCP 连接都没进内核。进内核的只是 DNS 查询。
+- `.7` 的明文口径：`io(live, snapshot)`——实时选择非空就用实时，否则退回保存的选择快照；`Pr` 把
+  `DIRECT/REJECT` 翻成配置里的内置组名。`system/dns-forward.mjs`：走代理的规则集里出现
+  `domain_keyword` → 整个计划降 `all`，`dnsForwardReason` 写「站点集「X」的规则集「tag」含域名关键词（…）,dnsmasq 展不开」。
+- main 的 `dnsSync` 转发计划在内核停着（部署一开始就停 / 刚升级）时传了**空选择**，于是按档案默认把
+  Microsoft 算成走代理（`.6` 的档案该字段是 proxy，`.5`/`.7` 是 direct），它的 `geosite-microsoft`
+  含 `1drv/onedrive/skydrive` → 整机转发降 `all`。
+- 修复：`dnsSync.Plan` 与 sing-box 装配的 selections 都按 `io(live, snapshot)` 退回快照并翻译内置名。
+  用 `.6` 同一份档案本地跑 core 验证：快照翻译后 expand 11 份（不含 geosite-microsoft）→ `domains`；
+  旧逻辑空选择 expand 12 份 → 关键词 → `all`。修后在「停内核再部署」场景复验：
+  `dnsForward=domains`、`dnsForwardDomains=5686`、`reason=""`，baidu 的模拟终端为
+  `LAN DNS / answeredBy=192.168.2.6 / hijacked=false / forward=upstream / kernelConn=false`，与 `.5` 逐字段一致。
+- 备注：`.6` 与 `.5` 的档案仍有一处不同（Microsoft 站点集默认出口 proxy vs direct），所以部署不能依赖
+  「默认值一样」；按上游「实时选择优先、其次快照」取就与档案差异无关。
+
+**6. 档案对齐后的部署产物差异（第 1 步，2026-12-11 夜取样，只记录不修）**
+
+先按用户指令把 `.6` 档案对齐（`dns.rewrite.enabled=true`、Microsoft `default=direct`，备份
+`/root/profile-before-align.json`），第 0 步复验只剩订阅名、main 独有字段、例外 C 的 511 独有字段，
+以及已记录待查的 `default` 写法（`所有-手动` vs `proxy`）。同一档案下的产物差异：
+
+| 项目 | 511（`.5`） | main（`.6`） | 归类 |
+|---|---|---|---|
+| `dns-rewrite` server 与 2 条默认规则 | 有 | 无（`dns.rules` 43 对 45） | 代码：core `normalizeRule` 用 `NormalizeDomain(domain,false)`，目标 `*.googleapis.com` / `*.google.com` 被判非法，整条丢 |
+| ghfast 直连（route + dns 各 1 条） | 有 | 无（`route.rules` 44 对 45） | 代码：`ghfastDirectHosts` 只接了 mihomo，sing-box 路径没接（511 两条都有） |
+| 节点 DNS 解析器 `dns-sub-<id>` + 50 个节点出站的 `domain_resolver` | 有 | 无（0 个） | 代码：main 把 `nodeDns` 直给 core，`udp://223.5.5.5` 不生成解析器（core 只认 https/tls），`nodedns.go` 知道但不补偿；462 也没有，属 511 新增 |
+| `dns-proxy` 的 `detour` | `国外`（1.1.1.1 命中 `geoip-cloudflare` 规则） | `其他`（选择器的 `default` 是 `直连`） | 代码：上游部署后跑 `applyProxyUpstreamRoutes`（`predictRoute` 按 DNS 上游地址判出口），main 没有这步，留在 core 的兜底 |
+| tun 入站 `auto_redirect_output_mark`（33554468）+ `ip rule fwmark 0x2000024 lookup main` | 有 | 无 | 代码：511 显式写，462 也没有，属 511 新增 |
+| `dnsForwardDomains` 5686 对 5683；`dnsForwardExpanded` 的 `geosite-category-ai-!cn` 230 对 228 | 3 条：`buygpt.pro`、`qwen.ai`、`qwenlm.ai` | — | 规则库版本：`.5` = `da831ff5626d7659b9eed3b94226ced6b0eb1ee7`（2026-12-10）；`.6` = `c23902cd520da6af2ae0a4edb8e9ae19e1058a21`（2026-12-11）。`geosite-cn/google/netflix` 两边 md5 相同，只有 ai / gfw 两份不同 |
+| `nativeBypass.cidrs` | `geoip-cn` 5572、`geoip-private` 200 | `geoip-cn` 5594、`geoip-private` 175 | 同上，规则库版本；`planKey` 两边都是 `null` |
+| 入站其余 14 键、`firstLayer` 其余 21 键、dnsmasq 计划（都 `domains`）与 `/tmp/dnsmasq.cfg01411c.d/open-box.conf` 路径 | 一致 | 一致 | — |
+
+**7. 462 与 511 对照（sing-box，2026-12-11 夜，只读 + 临时改 DNS 上游后恢复）**
+
+`.7`（462）同一档案下的产物：`dns servers = [dns-direct 223.5.5.5/udp, dns-rewrite 127.0.0.1/udp,
+dns-proxy 1.1.1.1/tcp detour=国外, dns-fakeip]`，`dns.rules=44`、`route.rules=43`、`domain_resolver` 0 个、
+无 `auto_redirect_output_mark`。与 511 的差别只有三处：`dns-sub-*` + `domain_resolver`（462 无）、
+ghfast 两条（462 无）、fake-ip 段 `reject 198.18.0.0/16 + 2001:2:0:8000::/49`（462 无）。`dns-rewrite`
+和 `dns-proxy detour=国外` 462 都有，说明 main 缺这两项是对齐问题，不是「上游本来没有」。
+
+detour 算法实测（改 `dns.proxy` → 部署 → 读 `config.json` → 恢复，两台都复原到 `1.1.1.1`/`国外`）：
+
+| 上游 | 462 predictRoute | 462 detour | 511 predictRoute | 511 detour |
+|---|---|---|---|---|
+| 1.1.1.1 | 国外（`geoip-cloudflare`） | 国外 | 国外（`geoip-cloudflare`） | 国外 |
+| 223.5.5.5 | 国内 → 直连 | 国内 | 国内 → 直连 | 国内 |
+| 198.18.0.1 | 国内（`geoip-private`） | 国内 | **reject**（fake-ip 段规则） | **拒绝** |
+
+结论：detour 口径两台上游一致（写命中规则的出口选择器，兜底直连不写、拒绝写内置拒绝），
+`198.18.0.1` 的差异来自 511 新增的 fake-ip 段 reject 规则（main 已有这条规则）。所以 main 缺的只是
+「部署后按上游地址跑一遍目标分流并写 detour」这一步，不是算法版本差异。
+
+511 二进制字符串旁证（只作推断）：`ghfast` 3 处（`ghfast.top`、`gh.llkk.cc`、`https://ghfast.top`）、
+`auto_redirect_output_mark` + `auto-redirect-output-mark` 各 1、`dns-sub-` 21、`dns-rewrite` 9
+（含 `[dns-rewrite]` 日志）、`openbox-panel/server/internal/dnsdiag.NormalizeDomain` 1；
+`routeProxyDnsUpstreams` / `predictRoute` 0（打包后符号被裁）。`.5` 的 `panel/server/` 只有 `defaults`、
+`resources`，没有 `.mjs`、没有 `package.json`，前端只有 `dist/assets/*.js.gz`（压缩打包），无明文后后端。
+
+三语对账（511 dist 语言包 2527 键 / main 2560 键，en、zh、zh-tw 三份键集一致）：缺 64 = 48 个
+`business*`（C）+ `bandwidthHelpCurrentBusiness`（C）+ `customDnsAdd`（G）+ 14 个 `clientDownload*`（D），
+全部属例外，不计待对齐；多 97 = 38 个 `nodePort*` + 59 个 `dnsFakeIpFilter*`（均 E）；值不同 2 处：
+`chainProxyEmptyHint`（B）、`subscriptionEmptyHint`（上游「还没有订阅，去」vs main「还没有订阅。」，
+不属已列 B，待定）。共有键顺序与上游不同（不参与对账）。
+
+例外残留：`clientDownload*`、`customDnsAdd` 在 `panel/src`、`backend` 源码中已无引用（仅文档提及）；
+`business*` 只剩 GeoIP 目录文案、`ipTypeBusiness`（C 明确保留）、`removedProfileKeys`/注释。
+`uninstall.sh` 与上游（`origin/catch-up-upstream:scripts/uninstall.sh`）只差例外 F 那一段；
+`.6` 的 `openbox-panel cleanup -h` 正常打印用法、退出码 0，`internal/cleanup` 在二进制里
+（`internal/cleanup.(*Service).Run`）。
+
+**8. 补证：整份 config 结构化 diff + nft/ip rule + 二进制归属（2026-12-11 深夜）**
+
+- 整份 diff（扣订阅字段、去节点 `domain_resolver` 后）：outbounds 只剩 `所有-自动` 的
+  `interrupt_exist_connections`（511 为 true，main 缺该键）与选择项差异（`所有-手动` 默认
+  美国05/美国02、462 的 Github 默认 `所有-自动`）；`route.rules` 与 `dns.rules` 去掉 ghfast /
+  rewrite 后**逐条同序一致**（LCS = 44/44 与 43/43）；`rule_set` 只有 path 前缀不同；
+  `route.auto_detect_interface` 511=false、main/462=true（新差异，待查）；
+  `dns.final/strategy/reverse_mapping` 一致。
+- nft：`.5`/`.7` 的 `inet openbox` 都有 `entry_bypass_out`、`terminal_dns_forward`、
+  `terminal_dns_egress`，`.6` 只有 `entry_bypass_in`。根因在
+  `backend/internal/mihomo/entrynftprofile.go`：`BuildEntryNftFromProfile` 没传
+  `DNSUpstreamIPs`（→ 路由器自身到直连 DNS 不记号）、`TunDNSAddresses` / `ProtectTunDNS`
+  （→ 不拦终端直打 TUN DNS / fakeip 池）。512 的 `auto_redirect_output_mark` 在
+  `inet sing-box` 里被 `prerouting_prematch`、`output_prematch`、`output` 等 9 条
+  `meta mark 0x02000024 … return` 用到；`.6` 无这些规则。
+- `ip rule`：`.5` 多 `8997 fwmark 0x2000024 lookup main`、`9000 … goto 9002`、
+  `32768 not from all fwmark 0x2000024 lookup 2022`；`ip route show table all` 除表号与
+  链路本地 IPv6 外一致。
+- `inet4_route_address_set`：`.5` 1253 条枚举，`.6` 只有 `0.0.0.0/0`（exclude 1415 条）。
+  语义差异待查，未验证。
+- 二进制：`sing-box` `.5`/`.6` 同 sha `5e2944b9…`（1.14.4-openbox-68），`.7` 为
+  `1.14.4-openbox-59`；`dns-sub-`(21)/`dns-rewrite`(9) 只在 511 的 `openbox-panel` 里，
+  sing-box 二进制 0；`auto_redirect_output_mark` 在 sing-box 有、`openbox-core` 0 →
+  修复 1/3/5 落在 core 的配置生成。`.6` 的 `sing-box check -c` 退出 0。
+- dns-rewrite 已复现：`NormalizeDomain("*.googleapis.com",false)=""`、`(…,true)` 原样；
+  `.5` 用 busybox nslookup：`www.googleapis.cn → canonical name = www.googleapis.com`
+  （198.19.0.13）；`.6` 无 CNAME（198.19.0.20）。511 的 server 是
+  `{"type":"udp","server":"127.0.0.1","server_port":7854}`，规则按 `source` 展开成
+  `domain_suffix`，`domain` 是改写目标、`addresses=[]` 时答 CNAME。
+- detour 补测（改上游后恢复）：`9.9.9.9`（无规则命中 → final 其他）detour=`其他`；
+  `192.168.2.1`（`ip_is_private` → 直连）**不写 detour**；DoT `dns.google:853` →
+  detour=`Google` + `domain_resolver: dns-proxy-bootstrap`（bootstrap = 223.5.5.5/udp）；
+  DoH `https://1.1.1.1/dns-query` → detour=`国外` + `path`。`.7` 四项逐字相同。
+  `tcp://`/`udp://` 的域名上游被档案校验拒绝（只接受 IP、DoT host、DoH URL、wan）。
+- 节点 DNS（`.5`）：udp/tcp/tls/https 各生成 `dns-sub-<12hex>`，类型随协议；50/50 个节点
+  出站带 `domain_resolver`（全部是域名型节点，IP 直写节点 0 个）；`nodeDns=null` 时不生成
+  `dns-sub`，但 50 个节点仍带 `domain_resolver: {server: dns-direct, strategy: prefer_ipv4}`。
+  12hex 随 nodeDns 变化，但与 id/url/name 的单串/组合 sha1/sha256/md5 前 12 位都不匹配，算法未定。
+- 档案字段：`domainUpstreams`/`fakeIpRange`/`filter` 在 `.5`/`.7` 都不存在（main 自增，
+  默认关闭/空，产物无差异）；`nodeDnsAuto` 只有 main 有；`updates` `.5` 无通道、`.7` 有
+  channel+checkChannel、main 有 channel+days（面板侧，不影响内核产物）。`.6` 的
+  `fakeIpRange=""` → fakeip 池仍 198.19.0.0/16，reject 198.18.0.0/16 是写死（511 无该字段）。
+  `.7` 的订阅 `nodeDns=null`、`.5` 是 `udp://223.5.5.5`，是真实档案差异。
+- `uninstall.sh` 与 `.5` 实际安装版逐行 diff 只多例外 F 那一段（438 行 vs 450 行）。
+- B 概览顶栏：`OverviewCtrl.vue` 左=`activation.defaults.left`、右=`kernelVersionText()`
+  （与 `KernelServiceCard.vue` 同一函数）；`.5` 左 `Open-Box v0.1.511`、`.6` 左
+  `Open-Box v1.1.534`，两边右都是 `sing-box 1.14.4-openbox-68` → 一致。
+- default 写法：sing-box 的 Clash API 对 selector `DELETE /proxies/<组>` 返回 405，
+  设备级清空实验未执行（未改库）。代码级复现 `core/internal/routing/outbound.go`
+  `effectiveOutbound`：`proxy` → `所有-自动`（第一个非内置成员），`所有-手动` → `所有-手动`，
+  空 → `直连` ⇒ **选择缺失时语义不同**（组不同），不是单纯写法差异。
+
+**9. `default` 写法：代码问题，高优先级（2026-12-11，设备级实验已复现）**
+
+- 现象：`.5`/`.7` 的 9 个代理策略 `routing.policies[].default` 写具体组 `所有-手动`；main 的种子与老库写哨兵 `proxy`。
+- 设备级实验（`.6`，备份 `/root/bak-1342/openbox-before-default2.sqlite`）：停内核后清掉
+  `Google`/`国外` 的选择再部署 → 两个 selector 的 `default` 变成 `所有-自动`；恢复数据库后
+  `config.json` sha256 回到 `a281958b…`，selections/profile/groups/subscriptions/nodes 逐键一致。
+- 代码：`core/internal/routing/outbound.go` 的 `effectiveOutbound`——`proxy` = 第一个非内置成员
+  （这里是 `所有-自动`），`所有-手动` = 该组，空 = `直连`。所以两种写法在“选择缺失”时**语义不同**：
+  main 落到自动组，511 落到手动组。
+- 判定：代码问题（高优先级），与 3/4/5/6 一起排计划，本轮不修。
+
+**10. 第 0 步关闭（2026-12-11 深夜）**
+
+- 三台重新导出后唯一真实选择差异：`.7` 的 Github 策略 default 与当前选中都是 `所有-自动`，
+  `.5`/`.6` 是 `所有-手动`。用户确认登记为**已知档案差异**，不再修正，第 0 步按此关闭。
+- `.7` 的订阅 `nodeDns=null`（`.5`/`.6` 为 `udp://223.5.5.5`）同样只登记。
+
+**11. `8997` legacy `0x2024` 规则（main 兼容规则，511 无）**
+
+- 511 的 ip rule 有两条 `8997`：`fwmark 0x2000024 lookup main`（tun 的 auto_redirect_output_mark）
+  与 `fwmark 0x2024 lookup main`（旧版输出标记）。
+- main 的 initd 原先只装 `0x2024`（pref 8999）。对齐后装 `0x02000024`（pref 8997），并**额外保留**
+  一条 `fwmark 0x2024 lookup main`（pref 8997）——升级前部署的旧配置仍用 0x2024，保留这条让它们
+  继续走 main 表；它不影响新配置（新配置带的是 0x2000024）。因此 `.6` 与 `.5` 的 ip rule 逐条一致，
+  内部多出来的只是「旧 pref 8999 的清理逻辑」。
+
+**12. 节点 DNS（dns-sub）已对齐（2026-12-11 深夜，`2c6383ca`）**
+
+- 根因：core 的 `ValidateNodeDNS` 只认 https/tls，`udp://223.5.5.5` 被判非法 → 不生成解析器、
+  节点也不带 `domain_resolver`。
+- 修复：协议按 url scheme 推断（udp/tcp/tls/https），udp/tcp 只收 IP、不带路径/bootstrap；
+  tag 改为 `dns-sub-<sha256(proto://host:port[/path]|bootstrap) 前 12 位>`（订阅 id 是随机 8 字节、
+  恢复时还会重建，不能用作稳定键）；同 nodeDns 只生成一台（同 tag 去重）；订阅没配 nodeDns 时
+  节点 resolver 指 `dns-direct`；resolver 写成 `{server, strategy: prefer_ipv4}`。
+- `.6` 实测（49 个节点，全为域名型）：
+  udp/tcp/tls/https 各生成对应 type 的 dns-sub，49 个出站带 resolver；`nodeDns=null` 时不生成
+  dns-sub，49 个 resolver 指 dns-direct；tag 在多次部署间稳定。
+- 与 `.5` 对照：`dns.servers` 现在逐项相同（`dns-sub` 的 tag 除外，类型/服务器一致），
+  只差 `dns-proxy.detour`（`其他` 对 `国外`，属最后一项修复）。
+
+**13. dns-proxy detour 已对齐（2026-12-12 凌晨，`ad7cfdd1`）**
+
+- 部署装配后按目标分流给每个 `dns-proxy*` 上游判一次：内置直连删 detour、拒绝写内置拒绝、其余写
+  命中出口；判不出来保留兜底并记 warning。**detour 指向选择器**，组内换节点不影响它；改规则需重新部署。
+- 实现坑：`Built.JSON()` 在 `rawConfigBytes` 非空时直接返回 core 的原始字节，改 map 会被静默丢掉；
+  加 `InvalidateRaw()` 并在钩子之后调用才写出新内容。
+- 钩子放在规则集路径落盘之后（否则 FileSets 读不到路径，判定退化成兜底）。
+- DoH 显式写 `path: /dns-query`（core `dnsServerEntry`），与 511 逐字一致。
+- `.6` 实测六种上游与 `.5` 相同：1.1.1.1→国外、223.5.5.5→国内、198.18.0.1→拒绝、192.168.2.1 不写、
+  DoT `dns.google`→Google + `dns-proxy-bootstrap`、DoH→国外 + path；内核停止后部署仍为国外。
+- 至此 `.6` 的 dns 段与 `.5` 逐项一致（`dns-sub` 的 tag 除外），route 45/45。
+
+**14. domains 模式补 noresolv=1（2026-12-12，与 462/511 一致）**
+
+- 真机：`.5`(511)/`.7`(462) 的 `/etc/config/dhcp` 都有 `option noresolv '1'`，`dnsmasq-takeover.txt`
+  也记 `noresolv=1`；`.6` 没有。462 与 511 一致 → main 必须补。
+- 修复：domains 分支的 uci 目标里强制 `noresolv=1`（备份仍记用户原值，切回 none 时还原）。
+- 实测：`.6` 的 `/etc/config/dhcp` 与 `.5` 逐行一致；内核停止后部署仍为 1，转发 5689 行、
+  dnsForward=domains/5686。
+
+**15. terminal-test 取证字段：旁路补 `via=forward`（2026-12-12）**
+
+- `.5` 的旁路结果带 `entry.via="forward"`，main 只写 kind/device/masquerade；已补。
+- 复测 `.6` `www.baidu.com`：`kind=bypass, via=forward, device=br-lan`，与 `.5` 一致。
+- `kernel.seen=false`（github/youtube/netflix）：现场抓证——探测期间 Clash `/connections` 里抓到
+  `sourceIP=192.168.2.160, sourcePort=45264`（与该次 `exit.localPort` 相同）且 host=github.com；
+  conntrack 同为 `sport=45264` 的 TIME_WAIT、回包被改写（sport=36923）；`entry=redirect`、GET 200。
+  说明连接确实进了内核，`seen=false` 是读取瞬间连接已从内核连接表消失的时序（读表窗口 1.5s×150ms
+  与 462/511 的 0/150/250/350/450ms 同量级），不是分流差异，归「与 511 一致」。
+
+**16. 入口 need 集合按 462/511 的 flip-files 生成（2026-12-12，`9dd02437`）**
+
+- 462 明文 `system/flip-files.mjs`：whitelist 时 `need-all=["::/0"]`（blacklist 才 0/0+::/0）；
+  `need-<geoip>` = 该集合此刻走代理/拒绝 ? full : placeholder；`need-fakeip` = 198.18.0.0/15 + 2001:2::/49。
+- `.5` 反编译佐证：`need-all.srs` 只有 `::/0`，`need-fakeip` = 198.18.0.0/15 + 2001:2::/49，
+  `need-cidr` = 74.125.250.0/24 + 142.251.215.0/24（与 geoip-google 重叠，占位不影响并集）。
+- main 改为同一规则；用 `.5` 的 5 份 geoip 做同库对照：`.5=2024`、`.6=2024`，逐元素差异 0；
+  各自规则库下 `.6=2069`，差异只来自 geoip-cloudflare/google/tor/cn/facebook 的版本（md5 不同）。
+- `kttwo.client.nexkt.cloud`：`entry=bypass, via=forward`，与 `.5` 一致。
+- 例外 E：`nodePorts` 仍在（档案与渲染未动），sing-box 配置里 fake-ip-filter 规则数 0（仅 mihomo）。
+
+**17. 入口 nft 按 511 对齐（2026-12-12）**
+
+- 462/511 逐项实测：`directBypass` 关、规则为空时，511 **不写** `entry_bypass_in`（推翻「无条件写」的推断），
+  但仍写一条 dnsmasq 兜底 `terminal_dns`（`iifname br-lan` + 非私网目标 + `redirect to :53`）；切到 hijack 后这条消失。
+  462 没有这条兜底。`entry_bypass_in` 的 fallback_keep4 在 511 下即使 clientRoutes 为空也生成
+  （`firstLayer.sourceScopedFallback=true`，reason「Mihomo 使用入口 nft 排除集合按来源放行直连地址」）。
+- 511 的 `terminal_dns_forward/egress` 顺序固定为 `172.19.0.2 → 198.18.0.0/15 → 198.18.0.2 → 2001:2::/48 → fdfe`，
+  且 `direct_ip4/6`、`fallback_keep4` 的 elements 按字符串排序；`entry_bypass_out` 单条地址也带花括号
+  `{ 223.5.5.5 }`。main 已按此改 `entrynft.go`，mihomo 入口 nft 与 `.5` **md5 相同**（29 行 86891 字节）。
+- `DirectIPCidrs` 实测（在 `.5` 加一条终端分流触发 scoped）：direct_ip4/6 = 入口旁路集合 + 直连 IP 计划，
+  扣 fakeip / benchmark 保留段后的 4311/1459 条；非 scoped 不写（provider 走 mihomo.yaml）。
+  与 `.6` scoped 逐元素一致，来源是计划合并结果，不是读 `ob-entry-direct` provider。
+- `ob-entry-direct` 第三处依据：`.5` 的 rule-provider 为 `format: "mrs"`、path `*.mrs`，
+  `.5` 全部 22 个 provider 都是 mrs（4 个 text、0 个 yaml）；`.7`（462）与 `.6`（main）仍是 yaml。
+  本轮只记录依据，未改导出格式。
+- 双内核验收：切「后端设置 → 切换内核」后，
+  mihomo 开/关 directBypass 两台 md5 分别 `43b0dc44…` / `612a9d42…`；
+  sing-box 开/关两台 md5 均 `8c5c02f4…`（32 行 1941 字节）。
+- 节点端口（例外 E）`.6` 两内核都监听 `127.0.0.1:8001`，经它访问 `ip.net.coffee` 出口
+  `209.9.202.239` / `loc=HK`；fake-ip-filter 仍只在 mihomo 配置里（sing-box 0 条，预期）。
+- 回归：baidu/google/kttwo 的规则路由 matched/owner/chain 两内核一致；kttwo 真实拨号在 mihomo 下两台都
+  `connection refused`（目标侧），sing-box 下 `.5` 成功、`.6` `connection closed`，另见 `route.auto_detect_interface`
+  的既有 true/false 差异（未在本轮改）。

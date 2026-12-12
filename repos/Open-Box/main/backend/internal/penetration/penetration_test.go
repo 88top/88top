@@ -171,6 +171,32 @@ func TestQueryAssumedLeafAndSameOutcome(t *testing.T) {
 	}
 }
 
+// 内联后的节点直连规则(规则里直接写 domain / ip_cidr、出站是内置直连)仍算「订阅和节点站点直连」
+// (上游 engine/rule-owner.mjs 同一口径;2026-12-11 真机:节点服务器域名 → {kind:"builtin", name:"nodes"})。
+func TestQueryInlinedNodeDirectOwner(t *testing.T) {
+	s := svc(t, proxies, nil)
+	s.Config = func() (map[string]any, error) {
+		var m map[string]any
+		return m, json.Unmarshal([]byte(`{"route":{"final":"其他","rules":[
+		  {"domain":["hk.node.test"],"ip_cidr":["1.2.3.4/32"],"outbound":"direct"}]},
+		 "outbounds":[{"tag":"direct","type":"direct"},{"tag":"其他","type":"selector"}]}`), &m)
+	}
+	// 内联后 domain 和 ip_cidr 是「且」(上游内联出来的规则就是这个形状):域名和解析出的目的地址都命中才算
+	s.Resolver = &fakeResolver{addrs: []string{"1.2.3.4"}}
+	r, err := s.Query(context.Background(), "hk.node.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Matched == nil || r.Owner == nil || r.Owner.Kind != "builtin" || r.Owner.Name != "nodes" {
+		t.Fatalf("%+v %+v", r.Matched, r.Owner)
+	}
+	// 解析不出来的域名:手写的 domain / ip_cidr 条件按不命中算,不再记「缺目标 IP」的前提
+	s.Resolver = &fakeResolver{err: "没有解析出地址"}
+	if r, _ = s.Query(context.Background(), "gone.example"); r.Matched != nil || len(r.Assumed) != 0 {
+		t.Fatalf("%+v %+v", r.Matched, r.Assumed)
+	}
+}
+
 func TestQueryFallthroughToFinal(t *testing.T) {
 	r, err := svc(t, proxies, nil).Query(context.Background(), "unknown.example")
 	if err != nil {
@@ -370,5 +396,43 @@ func TestEntriesCappedAtTwenty(t *testing.T) {
 	r, err := s.Query(context.Background(), "a.com")
 	if err != nil || len(r.Matched.Entries) != maxEntries || r.Matched.EntriesTotal != 45 {
 		t.Fatalf("%v %+v", err, r.Matched)
+	}
+}
+
+// 规则里有多份规则集时,entries 只列「让这条规则命中的那一份」(上游 v0.1.511 的 onlyTags:[命中的 tag]):
+// 真机 www.tiktok.com 命中 {rule_set:["geosite-tiktok","geosite-tiktok@!cn"]} 只列 geosite-tiktok。
+type tagEntries struct{ sets }
+
+func (s tagEntries) Entries(_ context.Context, tag, domain string, _ netip.Addr) ([]dnsdecide.Entry, error) {
+	l, ok := s.sets[tag]
+	if !ok {
+		return nil, errors.New("规则集读不到")
+	}
+	var out []dnsdecide.Entry
+	for _, x := range l {
+		if dnsdecide.SuffixMatch(x, domain) {
+			out = append(out, dnsdecide.Entry{Type: "domain_suffix", Value: x})
+		}
+	}
+	return out, nil
+}
+
+func TestEntriesOnlyFromHittingSet(t *testing.T) {
+	s := svc(t, proxies, nil)
+	s.Config = func() (map[string]any, error) {
+		var m map[string]any
+		return m, json.Unmarshal([]byte(`{"route":{"final":"其他","rules":[
+		  {"outbound":"TikTok","rule_set":["geosite-tiktok","geosite-tiktok@!cn"]}]},
+		 "outbounds":[{"tag":"TikTok","type":"selector"},{"tag":"其他","type":"selector"}]}`), &m)
+	}
+	es := tagEntries{sets{"geosite-tiktok": {"tiktok.com"}, "geosite-tiktok@!cn": {"tiktok.com"}}}
+	s.Sets = func(map[string]any) routedecide.Sets { return es }
+	s.Resolver = &fakeResolver{addrs: []string{"1.2.3.4"}}
+	r, err := s.Query(context.Background(), "www.tiktok.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Matched == nil || r.Matched.EntriesTotal != 1 || len(r.Matched.Entries) != 1 || r.Matched.Entries[0].Source != "geosite-tiktok" {
+		t.Fatalf("%+v", r.Matched)
 	}
 }

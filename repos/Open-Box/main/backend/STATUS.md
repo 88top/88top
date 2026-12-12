@@ -23,6 +23,40 @@
   (前者全域 failed、后者同地区换节点就翻转),main 按真实响应判定,不照抄其错误结果。详见下方待办 1 的解锁段。
 - 工作流:`origin/main` 上 `backend.yml` 与 `release-backend.yml` 都在(同步脚本删过它们多次,开工先确认)。
 
+### QUIC 对齐（2026-12-12，已关闭）
+
+- **v0.1.462 证据**：`$OPENBOX_REF_462/engine/routing.mjs:195-223`（`QUIC_MATCH={udp,443}`、`canQuic` 跳过自带 port/port_range/network 的规则、`noDomain` 守卫、flip 开关、兜底 `:343`）；`$OPENBOX_REF_462/engine/config.mjs:180-181`（`rejectQuicFor = profile.rejectQuic === true ? isProxyOutbound : null`）；`$OPENBOX_REF_462/engine/dns.mjs:136-138`（IPv6 分层）。
+- **v0.1.511 实测**：
+  - 设备状态：mihomo/sing-box 规则比对时，`.5`(192.168.2.5) 与 `.6`(192.168.2.6) 都是 `ipv6=false`、`rejectQuic` 开/关各一次、自定义分流关闭；自定义端口/v6 对照时两台都是 `ipv6=true`、`ipv6Proxy=ipv4`。
+  - mihomo `rejectQuic=true`：`.5`/`.6` 各 **81 条** QUIC 拒绝，逐条相同；`false`：各 **0 条**。
+  - sing-box `rejectQuic=true`：`.5`/`.6` 各 **18 条** logical reject，逐条相同；`false`：各 **0 条**。
+  - 853：两端开/关均 **0 条**；v0.1.462 也只处理 UDP/443 → **上游既有行为，不是未对齐**，列入最终差异清单。
+  - 真实 QUIC（quic-go HTTP/3，虚拟终端）：`.5` mihomo 开=`timeout`、关=`200`；`.6` mihomo 开=`timeout`、关=`200`；`.6` sing-box 开=`timeout`、关=`204`。
+- **DNS 泄露**：`.5`/`.6` 同查 `www.google.com TXT`，均为 `rule-set:geosite-google → tcp://1.1.1.1:53 → viaProxy:true → 国外/所有-手动/美国05`（NOERROR）。
+  直连域名同查 `q9z2.baidu.com TXT`（内核 DNS `:7853`），`.5`/`.6` 均为 `rule-set:geosite-cn → udp://223.5.5.5:53`（NXDOMAIN）；trace 没有 `viaProxy` 字段（只有 true 才写），即不经代理，与 511 一致。
+- **比对**：QUIC 规则、真实握手、DNS 泄露三项一致；v0.1.462 与 v0.1.511 在 QUIC 上无差异；853 为两者共同缺口。
+- **CI**：`28109f6c` 的 Backend `Test`、`Build (amd64)`、`Build (arm64)` 均 **success**；`7b859238` 没有独立 run（同一次 push 只跑 head），它已包含在 `28109f6c` 里，由后者覆盖。
+- **设备状态交接**：旁路由收尾还原为 `ipv6=false`；`.6` 现在 `ipv6=false`、mode `node`、`rejectQuic=true`、mihomo；`.5` 同样 `ipv6=false`、mode `node`、`rejectQuic=true`、mihomo。临时 QUIC 客户端在 `/tmp/quicprobe`，netns `qtest` 已拆除。
+
+### 恢复出厂目录（2026-12-12，已用 `.5` 实测对齐）
+
+- v0.1.462 明文 `panel/server/api/reset.mjs:41-86` + `panel/server/index.mjs:371` 的 `wipeAll`：清整张 KV、按随包默认播种、停内核，**不删任何目录**。
+- v0.1.511 在 `.5` 上的实测（先 `tar` 备份 `data`+`etc`，在各目录放 `__fr_probe__` 哨兵，再 `POST /api/openbox/factory-reset`，随后从 tar 原样还原）：
+  ```
+  {"kernelStopped":true,"ok":true,"profileSeeded":true,"seeded":81}
+  rulesets files=3        sentinel-kept
+  geo-cache files=27      sentinel-kept
+  dns-filter files=0      sentinel-gone
+  content-filter files=0  sentinel-gone
+  RESTORE: http=200, router-kernel=mihomo, openbox-panel+mihomo 3 进程
+  ```
+- 结论：511 与 462 在 `rulesets`、`geo-cache` 上一致（都保留）；511 额外清空 `dns-filter`、`content-filter` 两个目录里的文件。main 已按 511 改为 `ClearDirs("过滤名单和内容过滤文本", data/dns-filter, data/content-filter)`，**不再清 `rulesets`，也不清 `geo-cache`**；`TestAppFactoryReset` 同步断言 `rulesets/geo-cache` 文件保留、`dns-filter/content-filter` 文件删除且目录本身保留。
+- 依据：`.5` 实测输出（上框）+ `ref-v0.1.462/...` 行号；`.5` 已从 `/tmp/fr-bak.tar` 还原，`http://127.0.0.1:3036/` 200、内核 `mihomo`。
+
+### 面板服务（2026-12-12）
+
+- `.5`：`/etc/init.d/openbox-panel enabled` 退出码 0，进程 `openbox-panel serve` 在跑；`http://127.0.0.1:3036/` 返回 200，浏览器打开标题 `Open-Box`，跳转 `#/login` 显示“密码登录”。
+
 ## 待办(按顺序做)
 
 1. **对齐 v0.1.511:已完成,差集只剩例外 A~G**(2026-12-10 比对结论:462 与 511 **不一致**,main 对齐 511;462 的 Node 明文只作理解参考。节点标签 25 键已于 2026-12-10 晚随代码补齐)。

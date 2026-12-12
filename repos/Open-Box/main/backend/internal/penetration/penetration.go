@@ -63,8 +63,8 @@ type Service struct {
 	// CustomName 返回前置自定义分流(固定置顶那一条)的名字。只在命中的规则落在自定义分流那一段时才调用;
 	// nil 或返回空 = 不知道名字,这时不给 owner(不猜)。
 	CustomName func(ctx context.Context) string
-	// FirstLayer 返回「进内核之前」那一层的配置状态(NewFirstLayer 接出来的);nil = 响应不带这个字段。
-	FirstLayer func(ctx context.Context) *FirstLayer
+	// FirstLayer 返回部署时写下的那一层判定(config.meta.json 的 firstLayer,原样回传,见 MetaFirstLayer);nil = 响应不带这个字段。
+	FirstLayer func(ctx context.Context) map[string]any
 	// PreMatch 给这次查询的入口预判;nil = 响应不带这个字段,前端按 firstLayer 显示。
 	// 只有已部署配置里真有「首包预判放行」规则(不带出口的 bypass)时才会被调用——上游同样如此,
 	// 没有这类规则时入口那一步交给 firstLayer 的入口模式说。
@@ -123,7 +123,7 @@ type Result struct {
 	ChainError    string                   `json:"chainError,omitempty"`
 	MatchError    string                   `json:"matchError,omitempty"`
 	RoutingStale  bool                     `json:"routingStale,omitempty"`
-	FirstLayer    *FirstLayer              `json:"firstLayer,omitempty"`
+	FirstLayer    map[string]any           `json:"firstLayer,omitempty"`
 	PreMatch      *PreMatch                `json:"preMatch,omitempty"`
 }
 
@@ -224,7 +224,12 @@ func (s *Service) Query(ctx context.Context, raw string) (*Result, error) {
 		et := t
 		if d.ViaIP.IsValid() {
 			res.Matched.ViaIP = d.ViaIP.String()
-			et.IP = d.ViaIP // 靠地址命中的:条目里把 IP 条目也列出来
+		}
+		// 条目要把「域名」和「它解析出的地址」两个目标各自对上的条件都列出来(上游 v0.1.511 的 entries
+		// 就是这么列的):真机上查节点域名,内联的节点直连规则同时列出 domain 和 ip_cidr 两条。
+		// 拿到的只是占位地址(FakeIP)时不按地址列(上游同样只按域名)。
+		if !et.IP.IsValid() && t.DestIP.IsValid() {
+			et.IP = t.DestIP
 		}
 		if es, ok := sets.(EntrySets); ok {
 			all := collectEntries(ctx, es, d.Rule, et)
@@ -420,6 +425,11 @@ func ownerOf(d *routedecide.Decision, v *routedecide.View, customName func() str
 		return &Owner{Kind: "builtin", Name: "clients"}
 	case d.Action == "reject" && hasKey(r, "ip_cidr"):
 		return &Owner{Kind: "builtin", Name: "kernel"}
+	// 内联后的节点直连(上游 v0.1.511 的推算规则表把节点地址直接写进规则,见 dnsdecide.InlineNodeDirect):
+	// 出站是内置直连、规则带 domain / domain_suffix / ip_cidr 的算「订阅和节点站点直连」
+	// (上游 engine/rule-owner.mjs 同一口径;真机:节点服务器域名 → {kind:"builtin", name:"nodes"})。
+	case v.Types[d.Outbound] == "direct" && (hasKey(r, "domain") || hasKey(r, "domain_suffix") || hasKey(r, "ip_cidr")):
+		return &Owner{Kind: "builtin", Name: "nodes"}
 	}
 	switch v.Types[d.Outbound] {
 	case "selector", "urltest", "loadbalance":
@@ -543,14 +553,18 @@ func collectEntries(ctx context.Context, es EntrySets, rule map[string]any, t ro
 		}
 	}
 	walk(rule)
+	// 规则集只列「让这条规则命中的那一份」:上游 v0.1.511 在命中后按 onlyTags:[命中的 tag] 展开,
+	// 真机上 www.tiktok.com 命中 {rule_set:["geosite-tiktok","geosite-tiktok@!cn"]} 只列 geosite-tiktok 一条
+	// (main 原来两份都列,多出一条)。
 	for _, tag := range tags {
 		es2, err := es.Entries(ctx, tag, t.Domain, t.IP)
-		if err != nil {
+		if err != nil || len(es2) == 0 {
 			continue
 		}
 		for _, e := range es2 {
 			add(Entry{Type: e.Type, Value: e.Value, Source: tag})
 		}
+		break
 	}
 	return out
 }
