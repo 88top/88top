@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -271,9 +272,15 @@ func run(args []string) int {
 	// 面板每次启动顺手注销一次,免得日志被刷满、白烧 CPU。只动 procd 注册,不删任何文件,见 internal/system/procd.go。
 	go reapProcdLeftovers(ctx, cfg, log)
 	// 内核被强杀时可能留下悬空的策略路由(goto 的目标优先级已经不存在)。OpenWrt 的 init 脚本在
-	// 启动前 / 停止后各清一次;systemd、容器这些没有那段脚本的部署靠这里补上。内核正在用的规则不会被
-	// 认成悬空,所以内核在跑也安全。失败只记一条日志,不影响服务启动。
-	go sweepStaleIPRules(ctx, log)
+	// 启动前 / 停止后各清一次;systemd、容器这些没有那段脚本的部署靠这里补上。
+	// 注意:内核正在跑时不能扫。随包 sing-box 自己就会装一条 `fwmark 0x2000000 goto 9010`(9010 有时
+	// 还没建出来,ip 会显示 [unresolved]),按 [unresolved] 判会把它当成残留删掉 —— 真机 2026-12-13
+	// 复现:只重启面板,内核所有出站握手开始 5 秒超时。只在确认内核没在跑时才清理。
+	go sweepStaleIPRules(ctx, log, func() bool {
+		svc := &system.Services{Kind: system.DetectInitHere(), Run: system.ExecRunner, ProcUptime: system.ReadProcUptime}
+		st, err := svc.Status(ctx, cfg.CoreService)
+		return err == nil && st.Running
+	})
 	if err := srv.Serve(ctx, ln); err != nil {
 		log.Error("服务异常退出", "err", err)
 		stop()
@@ -318,8 +325,13 @@ func reapProcdLeftovers(ctx context.Context, cfg system.Config, log *slog.Logger
 
 // sweepStaleIPRules 启动时清一次悬空的策略路由(内核被强杀留下的 `goto N [unresolved]`)。
 // 只在 Linux 上跑;读不到规则表(没有 ip 命令、权限不够)只记一条 debug 级日志 —— 这不是启动的前提。
-func sweepStaleIPRules(ctx context.Context, log *slog.Logger) {
+func sweepStaleIPRules(ctx context.Context, log *slog.Logger, coreRunning func() bool) {
 	if runtime.GOOS != "linux" {
+		return
+	}
+	// 内核在跑:它自己装的规则不能按 [unresolved] 判成残留(见调用处的真机复现)。
+	if coreRunning != nil && coreRunning() {
+		log.Debug("内核在运行,跳过悬空策略路由清理")
 		return
 	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
@@ -762,11 +774,31 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	subsSvc := subs.New(st, nil)
 	profileapi.Register(srv.Mux(), profileapi.Deps{Profile: profileSvc})
 	groupsSvc := nodegroups.New(st, groupsCore, subsSvc, nodegroups.ChainsFromProfile(profileSvc))
-	groupsapi.Register(srv.Mux(), groupsapi.Deps{Groups: groupsSvc})
+	groupsapi.Register(srv.Mux(), groupsapi.Deps{Groups: groupsSvc, Bandwidth: func(ctx context.Context) any {
+		p, err := profileSvc.Get(ctx)
+		if err != nil {
+			return nil
+		}
+		return p["bandwidth"]
+	}})
 
+	subShareSvc := &subshare.Service{
+		Store: st,
+		SubscriptionIDs: func(ctx context.Context) ([]string, error) {
+			recs, err := subsSvc.List(ctx)
+			if err != nil {
+				return nil, err
+			}
+			ids := make([]string, 0, len(recs))
+			for _, r := range recs {
+				ids = append(ids, r.ID)
+			}
+			return ids, nil
+		},
+	}
 	// 备份:导出(档案 + 节点组,可选订阅和节点,外加面板设置和背景图)和导入;两者共用一个服务(导入同一时刻只做一次)
 	backupSvc := &backup.Service{
-		Profiles: profileSvc, Groups: groupsSvc, Subs: subsSvc, Panel: storageapi.Panel{Store: st}, Version: appVersion,
+		Profiles: profileSvc, Groups: groupsSvc, Subs: subsSvc, Shares: subShareSvc, Panel: storageapi.Panel{Store: st}, Version: appVersion,
 	}
 	backupapi.Register(srv.Mux(), backupapi.Deps{Exporter: backupSvc, Importer: backupSvc})
 	var genCore singbox.Caller
@@ -1885,6 +1917,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Kernel: func(ctx context.Context) ([]singbox.KernelProxy, error) {
 			return kctl.Proxies(ctx)
 		},
+		Version: func() string { return configGeneratedAt(cfg.ConfigDir) },
 	})
 
 	// 组件更新:status / check / notes 读发布信息;run 走「探测 → 下载并解压到暂存 → 校验 → 冒烟」,
@@ -1893,6 +1926,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Checker: &update.Checker{MirrorPrefix: cfg.UpdateMirror, APIBase: cfg.UpdateAPI},
 		Version: appVersion, BuiltAt: appBuiltAt,
 		KernelVersion:  func(ctx context.Context) string { return singbox.ReadKernelVersion(ctx, cfg.SingBox).Version },
+		MihomoVersion:  func(ctx context.Context) string { return singbox.ReadMihomoVersion(ctx, cfg.Mihomo).Version },
 		DataDir:        cfg.DataDir,
 		GeoDir:         cfg.GeoDir,
 		ConfigFile:     filepath.Join(cfg.ConfigDir, "config.json"),
@@ -2357,6 +2391,161 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			return m, nil
 		},
 		DNSHolders: svcCtl.DetectDNSHolders,
+		Versions: func(ctx context.Context) map[string]any {
+			st := updateSvc.Status(ctx)
+			mihomo := st.MihomoVersion
+			for _, f := range strings.Fields(mihomo) {
+				if len(f) > 1 && f[0] == 'v' && f[1] >= '0' && f[1] <= '9' {
+					mihomo = f
+					break
+				}
+			}
+			commit := ""
+			if bi, ok := debug.ReadBuildInfo(); ok {
+				for _, s := range bi.Settings {
+					if s.Key == "vcs.revision" {
+						commit = s.Value
+					}
+				}
+			}
+			return map[string]any{
+				"openBox": st.Version, "singBox": st.SingboxVersion, "mihomo": mihomo,
+				"node": nil, "builtAt": st.BuiltAt, "sourceCommit": func() any {
+					if commit == "" {
+						return nil
+					}
+					return commit
+				}(),
+			}
+		},
+		Settings: func(ctx context.Context) map[string]any {
+			p, err := profileSvc.Get(ctx)
+			if err != nil {
+				return nil
+			}
+			groups := []any{}
+			if gp, err := groupsSvc.Get(ctx); err == nil && gp != nil {
+				groups = gp.Groups
+			}
+			chains := []any{}
+			if list, ok := p["chainProxies"].([]any); ok {
+				for _, v := range list {
+					m, _ := v.(map[string]any)
+					node, _ := m["node"].(map[string]any)
+					chains = append(chains, map[string]any{
+						"name": m["name"], "upstream": m["upstream"], "enabled": m["enabled"] != false,
+						"protocol": node["type"],
+					})
+				}
+			}
+			routes := []any{}
+			if list, ok := p["clientRoutes"].([]any); ok {
+				for _, v := range list {
+					m, _ := v.(map[string]any)
+					dns, _ := m["dns"].(map[string]any)
+					u, _ := dns["url"].(string)
+					c := map[string]any{}
+					for k, x := range m {
+						if k != "dns" {
+							c[k] = x
+						}
+					}
+					if u != "" {
+						c["dnsConfigured"] = true
+					}
+					routes = append(routes, c)
+				}
+			}
+			return map[string]any{
+				"dns": p["dns"], "ipv6": p["ipv6"], "tun": p["tun"],
+				"directForNodes": p["directForNodes"], "rejectQuic": p["rejectQuic"], "directBypass": p["directBypass"],
+				"bypassPorts": p["bypassPorts"], "bypassPortsWhitelist": p["bypassPortsWhitelist"], "bypassPortsMode": p["bypassPortsMode"],
+				"routing": p["routing"], "clientRoutes": routes, "testUrl": p["testUrl"],
+				"testExpectedStatus": p["testExpectedStatus"], "nodeScoreWeights": p["nodeScoreWeights"],
+				"bandwidth": p["bandwidth"], "businessPreference": p["businessPreference"],
+				"groups": groups, "chainProxies": chains,
+			}
+		},
+		Subscriptions: func() []any {
+			recs, err := subsSvc.List(context.Background())
+			if err != nil {
+				return []any{}
+			}
+			out := make([]any, 0, len(recs))
+			for _, r := range recs {
+				links := []any{}
+				if len(r.URLEntries) > 0 {
+					for _, u := range r.URLEntries {
+						links = append(links, map[string]any{"enabled": u.Enabled})
+					}
+				} else {
+					n := len(r.URLs)
+					if n == 0 && r.URL != "" {
+						n = 1
+					}
+					for i := 0; i < n; i++ {
+						links = append(links, map[string]any{"enabled": true})
+					}
+				}
+				mode := "node"
+				if r.Account != nil {
+					mode = "login"
+				} else if len(links) > 0 {
+					mode = "subscription"
+				}
+				u, _ := r.NodeDNS["url"].(string)
+				out = append(out, map[string]any{
+					"id": r.ID, "name": r.Name, "enabled": r.Enabled, "mode": mode,
+					"links": links, "autoUpdate": r.AutoUpdate, "bandwidthCheck": r.BandwidthCheck,
+					"nodeDnsConfigured": u != "",
+				})
+			}
+			return out
+		},
+		Measurements: func() map[string]any {
+			out := map[string]any{}
+			if bs, err := bandwidthSvc.Status(context.Background()); err == nil {
+				pending := bs.PendingBySubscription
+				if pending == nil {
+					pending = map[string]int{}
+				}
+				out["bandwidth"] = map[string]any{
+					"settings": bs.Settings, "nodes": bs.Nodes, "dailyBytes": bs.DailyBytes,
+					"running": bs.Running, "lastError": bs.LastError, "updatedAt": bs.UpdatedAt,
+					"pendingBySubscription": pending,
+				}
+			} else {
+				out["bandwidth"] = map[string]any{"pendingBySubscription": map[string]int{}}
+			}
+			plan, _ := failover.LoadPlan(failoverPlanPath)
+			fst := failover.BuildStatusWith(context.Background(), plan, func(ctx context.Context) ([]singbox.KernelProxy, error) {
+				return kctl.Proxies(ctx)
+			}, failoverMgr)
+			if v := configGeneratedAt(cfg.ConfigDir); v != "" {
+				fst.Version = &v
+			}
+			out["failover"] = fst
+			recs, _ := subsSvc.List(context.Background())
+			details := ""
+			if len(recs) > 0 {
+				details = recs[0].ID
+			}
+			if nq, err := nqSvc.Query(context.Background(), nodequality.Query{
+				Page: 1, PageSize: 1, Details: details, AllNodes: true,
+			}); err == nil {
+				out["nodeQuality"] = nq
+			} else {
+				out["nodeQuality"] = map[string]any{}
+			}
+			return out
+		},
+		LastDeploy: func() any {
+			st, err := deploySvc.State()
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
+			return st
+		},
 	}})
 
 	// 系统时区:OpenWrt 走 uci + system reload,systemd 走 timedatectl;时区名单和 POSIX 时区串是内置的 IANA 数据
@@ -2552,24 +2741,17 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 站点延迟 GET 用面板设置里的「测试站点」,与客户端页 / App 的 regions 用同一份
 	clientTestSites = clientAppSvc.TestSites
 	clientappapi.Register(srv.Mux(), clientappapi.Deps{Service: clientAppSvc, Config: clientAppSvc, File: clientAppSvc, Pair: clientAppSvc, Share: clientAppSvc, Egress: clientAppSvc})
+	// 启动 60 秒后补跑一次出口国家探测(上游 509 的行为):只更新缓存,失败不影响面板。
+	go func() {
+		time.Sleep(60 * time.Second)
+		ectx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		_, _ = clientAppSvc.DetectEgressCountry(ectx)
+	}()
 
 	contentfilterapi.Register(srv.Mux(), contentfilterapi.Deps{Service: contentFilterSvc})
 
 	// 订阅分享记录 + 公开 /sub/<token> 下发
-	subShareSvc := &subshare.Service{
-		Store: st,
-		SubscriptionIDs: func(ctx context.Context) ([]string, error) {
-			recs, err := subsSvc.List(ctx)
-			if err != nil {
-				return nil, err
-			}
-			ids := make([]string, 0, len(recs))
-			for _, r := range recs {
-				ids = append(ids, r.ID)
-			}
-			return ids, nil
-		},
-	}
 	subsharesapi.Register(srv.Mux(), subsharesapi.Deps{Service: subShareSvc})
 	subpublicapi.Register(srv.Mux(), subpublicapi.Deps{Public: &subshare.Public{
 		Shares: subShareSvc,
@@ -2831,4 +3013,27 @@ func (b firstLayerBuilder) BuildPatch(ctx context.Context, patch map[string]any)
 		}
 	}
 	return built, nil
+}
+
+// configGeneratedAt 读 config.meta.json 的 generatedAt,供故障转移状态和诊断包使用。
+func configGeneratedAt(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "config.meta.json"))
+	if err != nil {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return ""
+	}
+	if s, _ := m["generatedAt"].(string); s != "" {
+		return s
+	}
+	// 旧部署没有 generatedAt 时用元数据文件的修改时间兜底,保证 511 的 version 不为 null。
+	if fi, err := os.Stat(filepath.Join(dir, "config.meta.json")); err == nil {
+		return fi.ModTime().UTC().Format(time.RFC3339Nano)
+	}
+	return ""
 }

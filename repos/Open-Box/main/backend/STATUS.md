@@ -4,6 +4,27 @@
 2026-12-10 整理前的完整旧版(M0~M6 勾选清单、逐批日志)在 tag `docs-before-cleanup-*` 里,要查某个日期的细节就在那份里搜日期。
 规则与有意例外见 `docs/ALIGNMENT.md`,对上游真机比对的结论见 `docs/UPSTREAM-DIFF.md`。
 
+## 全局记录
+
+- 2026-12-12：对齐范围固定为 v0.1.511，不再追上游新版本。原因：上游自 v0.1.463 起为闭源二进制，逐项对账无终点。
+- 511 静态基准：`refs/heads/v0.1.511` @ `737dbc4cee53c5cd1cf734a5bb8f3c539d7cf7ba`；`.upstream-synced` = `v0.1.511`。
+- 脚本行尾：仓库无跟踪 CRLF，已补显式 LF 规则与打包/CI 门禁；路由器 `/root/install.sh` 的 `\r` 来源未确认。README 的 liandu raw/mirror 均 0 CR、与 HEAD 仅差仓库名 4 字节。
+- 阶段二：`backend/docs/RECONCILE-511.md`；清单 `backend/docs/CHECKLIST-511.md`，读完并登记 3,564/3,564；已对账 4,889/8,832（511 静态 3,474/3,474，462 语义 1,415/5,358）；旧“0 未核对”统计作废。
+
+### R-18 返回体补齐（2026-12-13）
+
+按 462 的 97 条方法路由和 31 条带参数路由逐条核对，main 均已挂载/读取；`.5` 与 `.6` 同路径 55 条 GET 做了键结构比对，已补齐这些返回体：
+
+- `traffic/usage`：`dayBytes`、`oldBytes`、`oldDays`、`hourBytes`、`hourDays`、`collapseKeepHosts`，长尾保留数改回 300（462/511）。
+- `kernel/version`：`mihomoInstalled`；`terminal-test/capability.lan.up`；`service/status` 的 `conflictAutoStopped`、`osRelease`，`panel` 收回 511 的 `{running,raw}`。
+- `update/status`：`mihomoVersion` 与空闲进度的 `pid/attempts/item/source/sourceLabel/speedBps`。
+- `backup`：`subscriptionShares` 的导出/导入（导入仍按 462 过滤 id/token/name）。
+- `dns-filter/summary`：`elapsed`、`timed`；`failover/status`：`lastError`、`probes.critical/running`；`groups`：`bandwidth`。
+- `profile/defaults` 收紧为 462/511 的 `{fallbackDefault,dns.split,routing.fallbackDefault}`，并补回两条默认 DNS 重写；`defaults/routing` 改回随包种子整份。
+- `rulesets/*`、`policies/entries` 的 400/404/503 错误体改为 `{"message":...}`（与 511 实测一致；`dns-filter/preview` 仍是 `{"error":...}`，未动）。
+
+`/api/openbox/diagnostics` 已重写为 511 的 `versions/system/kernel/settings/subscriptions/measurements/lastDeploy/logs` 结构，settings/subscriptions/measurements/versions 由 main 注入；旧 `Collect` 保留给内部测试。2026-12-13 在 `.6` 用 `/tmp` 副本 + 3037 端口隔离起新后端实测通过（未替换 `/opt/open-box`）。
+
 ## 怎么用
 
 1. 对账:`git fetch` 后 `git log --oneline origin/main -- backend`,和下面的「待办」对照;已做完的先改文档,不要重复实现。
@@ -36,7 +57,9 @@
   直连域名同查 `q9z2.baidu.com TXT`（内核 DNS `:7853`），`.5`/`.6` 均为 `rule-set:geosite-cn → udp://223.5.5.5:53`（NXDOMAIN）；trace 没有 `viaProxy` 字段（只有 true 才写），即不经代理，与 511 一致。
 - **比对**：QUIC 规则、真实握手、DNS 泄露三项一致；v0.1.462 与 v0.1.511 在 QUIC 上无差异；853 为两者共同缺口。
 - **CI**：`28109f6c` 的 Backend `Test`、`Build (amd64)`、`Build (arm64)` 均 **success**；`7b859238` 没有独立 run（同一次 push 只跑 head），它已包含在 `28109f6c` 里，由后者覆盖。
-- **设备状态交接**：旁路由收尾还原为 `ipv6=false`；`.6` 现在 `ipv6=false`、mode `node`、`rejectQuic=true`、mihomo；`.5` 同样 `ipv6=false`、mode `node`、`rejectQuic=true`、mihomo。临时 QUIC 客户端在 `/tmp/quicprobe`，netns `qtest` 已拆除。
+- **设备状态交接**：旁路由收尾还原为 `ipv6=false`；`.5` 现在 `ipv6=false`、mode `node`、`rejectQuic=true`、mihomo。临时 QUIC 客户端在 `/tmp/quicprobe`，netns `qtest` 已拆除。
+- **2026-12-13 交接**：R-20 连续切内核/部署后，`.6` 整机 L2 掉线（`.5`/`.7` ping 100%，`.5` 邻居表 `192.168.2.6 FAILED`）；由用户处理路由器。
+- **2026-12-13 01:06 恢复后状态**：`.6` SSH/3036 已恢复（200），`/opt/open-box` 存在，但 `/etc/router-kernel` 不存在、`sing-box` 在跑初始配置、API 返回 `PASSWORD_SETUP_REQUIRED`；旧 profile/DB 未恢复，属于**初始安装态**，不是做过 16 格验收的那份。未擅自写 `.6`。
 
 ### 恢复出厂目录（2026-12-12，已用 `.5` 实测对齐）
 
@@ -56,6 +79,35 @@
 ### 面板服务（2026-12-12）
 
 - `.5`：`/etc/init.d/openbox-panel enabled` 退出码 0，进程 `openbox-panel serve` 在跑；`http://127.0.0.1:3036/` 返回 200，浏览器打开标题 `Open-Box`，跳转 `#/login` 显示“密码登录”。
+
+### 节点级评分历史（2026-12-12，已对齐 511）
+
+- v0.1.462 没有这个功能：全文件无 `scores/history` / `node_quality_score_history`，只有 `GET /api/openbox/node-quality`（`panel/server/index.mjs:270`，byte `795166`），节点图表是 `probeSeries` 的原始延迟，不是 10 条评分历史。
+- v0.1.511 实测（`.5`）：
+  - `GET /api/openbox/node-quality/scores/history?tag=…` 默认 10 条，`limit=100` 最多返回 **60** 条；`limit=0/-1/abc` 都回落 10；`condition` 参数不生效。
+  - 未知 tag / 空 tag：**200**，`{"at":…,"history":[],"tag":"…"}`。
+  - 单条字段 `at/score/failed/provisional`；失败点 `score:null, failed:true`；按 `at` 升序。
+  - `openbox.sqlite` 的 `node_quality_score_history`：`node` 6217 行、`subscription` 120 行；每个 `(scope,id,condition)` 最多 **60** 行（node 每个 id 两个 condition，共 120），说明表保留 60 条/条件，接口只取最近 N 条。
+- main 实现：`backend/internal/nodequality` 新增 `NodeHist`（按 tag+condition 保留 60 条）、失败点 `Score *int`；`GET /api/openbox/node-quality/scores/history` 默认 10、上限 60、未知 tag 200 空数组。`backend/internal/api/nodequality` 与 `scorehistory_test.go` 覆盖。
+- `.6` 真机验收（新 panel/core）：`tag=__nope__` 返回 200 空数组；`tag=🇭🇰香港hkt2-原生` 返回 `history` 两条 `score:null, failed:true`，字段与 511 同形；`limit=100` 仍按 60 上限夹取。
+- 依据：`.5` 的接口输出 + `openbox.sqlite` 行数/条件分布（见本轮记录）。
+
+### dns-sub-* tag（2026-12-12，已对齐 511）
+
+- `.5` 的 `config/preview` 黑盒对照（同一订阅，仅改 `nodeDns`）：
+
+  | nodeDns | 511 tag |
+  |---|---|
+  | `udp://223.5.5.5` | `dns-sub-f7be06d94398` |
+  | `udp://119.29.29.29` | `dns-sub-6779da8faf85` |
+  | `udp://8.8.8.8` | `dns-sub-0d27ff5f35e9` |
+  | `udp://1.1.1.1` | `dns-sub-31969c13df1f` |
+  | `udp://223.5.5.5:53` | `dns-sub-f7be06d94398`（显式默认端口等同默认） |
+  | `https://dns.alidns.com/dns-query` + bootstrap `223.5.5.5` | `dns-sub-3ea8128e390e` |
+
+- 反推结果：`sha256("协议|主机|端口|路径|bootstrap")[:12]`；默认端口写 **0**（53/853/443 都归一为 0），DoH 默认路径 `/dns-query` 写空。与 462 的 `Cf/d0/Lf`（订阅 id 清洗）不是同一套；511 以 nodeDns 为准，两个订阅 DNS 相同会复用同一个 tag（`.5` 加第二个同 DNS 订阅实测仍是 `f7be06d94398`）。
+- main 已改 `core/internal/config/nodedns.go` 的 `nodeDNSTag`；`core/testdata/config_golden.json`、`configparts_golden.json` 按新 tag 重生，新增 `TestNodeDNSTagMatches511` 锁住 5 个实测值。
+- 注意：tag 变化会让已有配置的 `dns-sub-*` 文本变化，这是对齐 511 的预期结果。
 
 ## 待办(按顺序做)
 
@@ -147,13 +199,11 @@
    改回要恢复 `MarketLink.vue`、`constant/market.ts` 与两页引用,并把第三方商店链接塞回空状态、句子变长;
    留着只需文档一条 + 白名单一项,且随时可逆。
 
-2. **待核对的上游差异**(2026-12-09 真机比对留下的;之后的提交可能已处理一部分,开工前先看 `git log`,处理完删掉):
-   - core 金标准要不要按 509 重建:509 的 sing-box 产物比 main 多两条写死的路由规则(`reject` `198.18.0.0/16` + `2001:2:0:8000::/49`;ghfast 三个域名直连,DNS 侧对应 `dns-direct`),
-     以及出站挂 `domain_resolver: dns-sub-<hash16>`;改它们会打翻 `core/testdata/route_golden.json` 与 dns 金标准(462 口径),需先定基线策略;
-   - `GET /client/v1/{rid}/regions`:`server` 段形状(509 是 `{name, region, regionAuto, icon, iconSvg, regionSvg}`)与 `groups[].rules` 多一条 LAN 网段直连;
-   - 默认档案里 `dns.rewrite` 没种上游首次运行会种的两条默认重写规则;
-   - 509 面板启动后 60 秒补跑一次 egress 探测,main 没有(509 没有后台周期,只有这一次补跑和 POST 触发),`isDue` 口径未取到,先不做。
-   以上细节见 `docs/UPSTREAM-DIFF.md`。
+2. **已核对并处理的上游差异**(2026-12-13 复核):
+   - 509 的 `reject 198.18.0.0/16 + 2001:2:0:8000::/49`、ghfast 三域名直连和 `domain_resolver: dns-sub-<hash>` 已按 511 纳入；R-20 离线 16 组与 `.5` 16 格一致。
+   - `GET /client/v1/{rid}/regions` 已补 511 的 `server` 六字段、`background.transparent/blur` 和每组自动 LAN 网段规则。
+   - 默认档案已种两条 `dns.rewrite`。
+   - 面板启动 60 秒后补跑一次 egress 探测已接上。
 
 ## 需真机验证(代码与单元测试已完成)
 
@@ -183,7 +233,7 @@
 - mihomo 的日志不含单次 DNS 解析行,所以 `terminal-test` 的 `kernelDns` 在 mihomo 下取不到,是内核能力差异,与上游一致。
 - 预检里 sing-box 一侧的 `firewall` 回 `notApplicable`(main 的 sing-box 配置不生成入口 nft)。
 - 站点集翻面只覆盖 sing-box、`detectedNodeDns` 只读订阅原文的 `dns` 段:见 `backend/README.md`「已知限制」。
-- Docker(`container`)平台不在范围内,不做。
+- Docker(`container`)的文件（`docker/*`、`docker/bin/*`）已与 511 逐字节对齐；本机没有 Docker，容器运行时未做真机验收。
 - 设备上 `PUT /profile` 是**补丁合并**,只带要改的键;带整份档案会写出重复键导致后写覆盖前写。
 - 路由器上没有 `nohup` / `pkill`,后台起进程用 `setsid`;交叉编译前先确认目标架构(amd64 / arm64)。
 - 面板整页白屏的教训:上游 `panel/dist` 入口文件只有 `.gz` 预压缩版,后端 `serveFile` 必须保留 gzip 回退(`internal/server/static.go`,带 `Content-Encoding` 与 `Vary`)。

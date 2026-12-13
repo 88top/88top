@@ -913,7 +913,7 @@ func (d *Downloader) createTaskGroup(name, parentPath string) (*TaskGroup, bool,
 	if strings.ContainsAny(name, `:*?"<>|`) || strings.HasSuffix(name, ".") {
 		return nil, false, errors.New("invalid task group name")
 	}
-	name = util.SafeFilename(name)
+	name = util.FilenameLimitForDir(parentPath).SafeFilename(name)
 	if name == "" || name == "." || name == ".." {
 		return nil, false, errors.New("invalid task group name")
 	}
@@ -2376,6 +2376,11 @@ func (d *Downloader) doCreate(f fetcher.Fetcher, opts *base.Options, groupID str
 	if err != nil {
 		return
 	}
+	if validator, ok := f.(fetcher.PathValidator); ok {
+		if err = validator.ValidatePath(d.resolveValidationDir(f.Meta(), groupID)); err != nil {
+			return "", err
+		}
+	}
 	task := NewTask()
 	task.ParentID = groupID
 	task.fetcherManager = fm
@@ -2424,6 +2429,25 @@ func (d *Downloader) doCreate(f fetcher.Fetcher, opts *base.Options, groupID str
 	}()
 
 	return
+}
+
+func (d *Downloader) resolveValidationDir(meta *fetcher.FetcherMeta, groupID string) string {
+	if meta == nil || meta.Opts == nil {
+		return ""
+	}
+	var group *TaskGroup
+	if groupID != "" {
+		d.lock.Lock()
+		group = d.groups[groupID]
+		d.lock.Unlock()
+	}
+	if dir, err := d.decideDownloadDirForTask(meta.Opts, meta.Res, group); err == nil && dir != "" {
+		return dir
+	}
+	if meta.Opts.Path != "" {
+		return util.ReplacePathPlaceholders(meta.Opts.Path)
+	}
+	return ""
 }
 
 // httpSizeOptions keeps estimates out of other protocols, including HLS URLs
@@ -2530,24 +2554,23 @@ func (d *Downloader) prepareTask(task *Task) error {
 	preparedMeta.Opts.Path = dir
 
 	if task.fetcherManager.AutoRename() {
-		preparedMeta.Opts.Name = util.SafeFilename(preparedMeta.Opts.Name)
-		// check if the download file is duplicated and rename it automatically.
-		if preparedMeta.Res.Name != "" {
-			preparedMeta.Res.Name = util.SafeFilename(preparedMeta.Res.Name)
-			fullDirPath := preparedMeta.FolderPath()
-			newName, err := util.CheckDuplicateAndRename(fullDirPath)
-			if err != nil {
-				return err
-			}
-			preparedMeta.Opts.Name = newName
-		} else {
-			preparedMeta.Res.Files[0].Name = util.SafeFilename(preparedMeta.Res.Files[0].Name)
-			fullFilePath := preparedMeta.SingleFilepath()
-			newName, err := util.CheckDuplicateAndRename(fullFilePath)
-			if err != nil {
-				return err
-			}
-			preparedMeta.Opts.Name = newName
+		// Single files can have a relative subdirectory on another volume.
+		parent := dir
+		resourceName := &preparedMeta.Res.Name
+		if *resourceName == "" {
+			file := preparedMeta.Res.Files[0]
+			parent = filepath.Join(dir, file.Path)
+			resourceName = &file.Name
+		}
+		limit := util.FilenameLimitForDir(parent)
+		name := preparedOpts.Name
+		if name == "" {
+			name = *resourceName
+		}
+		*resourceName = limit.SafeFilename(*resourceName)
+		preparedOpts.Name, err = limit.UniqueName(parent, name)
+		if err != nil {
+			return err
 		}
 	}
 

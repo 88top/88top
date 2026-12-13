@@ -67,15 +67,19 @@ type Node struct {
 	LowerBound    bool   `json:"lowerBound"`
 	DownloadStale bool   `json:"downloadStale"`
 	// DownloadFailed 对上游 v0.1.490 的 downloadFailed:最近一次带宽测速失败(与「从未测过」分开)。
-	DownloadFailed bool    `json:"downloadFailed"`
-	ActiveMs       int64   `json:"activeMs"`
-	Up             int64   `json:"up"`
-	Down           int64   `json:"down"`
-	Tag            string  `json:"tag"`
-	Protocol       string  `json:"protocol"`
-	Region         string  `json:"region"`
-	Inactive       bool    `json:"inactive"`
-	Charts         *Charts `json:"charts,omitempty"`
+	DownloadFailed bool `json:"downloadFailed"`
+	// 511 的节点质量卡片用这三项判断数据是否新鲜 / 最近一次探测是否成功。
+	FreshMs     int64   `json:"freshMs"`
+	LastProbeOK bool    `json:"lastProbeOK"`
+	SampleAgeMs int64   `json:"sampleAgeMs"`
+	ActiveMs    int64   `json:"activeMs"`
+	Up          int64   `json:"up"`
+	Down        int64   `json:"down"`
+	Tag         string  `json:"tag"`
+	Protocol    string  `json:"protocol"`
+	Region      string  `json:"region"`
+	Inactive    bool    `json:"inactive"`
+	Charts      *Charts `json:"charts,omitempty"`
 }
 
 // SubscriptionQuality 对应 OpenboxQualitySubscription(字段与上游一致)。
@@ -306,6 +310,50 @@ func latencyChart(own []Sample, hist []HistSample, nowMs int64) []Sample {
 	return out
 }
 
+// scoreInputs 取当前测速周期和权重;Query 与节点历史接口共用,保证 condition 一致。
+func (s *Service) scoreInputs(ctx context.Context) (int64, scoreweights.Weights) {
+	period := 12 * time.Hour
+	if s.Period != nil {
+		if p := s.Period(ctx); p > 0 {
+			period = p
+		}
+	}
+	weights := scoreweights.Default()
+	if s.Weights != nil {
+		if w, ok := s.Weights(ctx); ok {
+			weights = w
+		}
+	}
+	return period.Milliseconds(), weights
+}
+
+// ScoreHistoryResult 是 GET /node-quality/scores/history 的响应(511 同形)。
+type ScoreHistoryResult struct {
+	At      int64            `json:"at"`
+	History []NodeScorePoint `json:"history"`
+	Tag     string           `json:"tag"`
+}
+
+// ScoreHistory 取一个节点当前 condition 下的评分历史,按 at 升序。
+// 默认 10 条,最多 60 条(与 511 一致);未知 / 空 tag 返回空数组,不报错。
+func (s *Service) ScoreHistory(ctx context.Context, tag string, limit int) ScoreHistoryResult {
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > maxNodeHistory {
+		limit = maxNodeHistory
+	}
+	periodMs, weights := s.scoreInputs(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	out := s.nodeScoreHistoryLocked(tag, nodeCondition(periodMs, weights), limit)
+	if out == nil {
+		out = []NodeScorePoint{}
+	}
+	return ScoreHistoryResult{At: s.now().UnixMilli(), History: out, Tag: tag}
+}
+
 // Query 回答一次查询。
 func (s *Service) Query(ctx context.Context, q Query) (Result, error) {
 	// v0.1.498:同样的查询在 TTL 内直接复用,避免面板多处同时问时重复拉目录 + 遍历全节点算分。
@@ -329,19 +377,7 @@ func (s *Service) queryUncached(ctx context.Context, q Query) (Result, error) {
 			return Result{}, err
 		}
 	}
-	period := 12 * time.Hour
-	if s.Period != nil {
-		if p := s.Period(ctx); p > 0 {
-			period = p
-		}
-	}
-	periodMs := period.Milliseconds()
-	weights := scoreweights.Default()
-	if s.Weights != nil {
-		if w, ok := s.Weights(ctx); ok {
-			weights = w
-		}
-	}
+	periodMs, weights := s.scoreInputs(ctx)
 	fresh := defaultFreshMs
 	if s.FreshFor > 0 {
 		fresh = s.FreshFor.Milliseconds()
@@ -438,13 +474,30 @@ func (s *Service) queryUncached(ctx context.Context, q Query) (Result, error) {
 					scoreAt, scoreStale = ls.At, true
 				}
 			}
+			// 节点级评分历史(511 的 node_quality_score_history):每次算出一个新分记一条;
+			// 这一轮没有分(失败 / 还测不出来)也记一条 failed,score 为 null。沿用旧分(scoreStale)不重复记。
+			if ev.Score != nil && !scoreStale {
+				sc := *ev.Score
+				at := scoreAt
+				if at <= 0 {
+					at = nowMs
+				}
+				s.pushNodeScoreHistoryLocked(ni.Tag, nodeCond, NodeScorePoint{At: at, Score: &sc, Provisional: ev.Provisional})
+			} else if ev.Score == nil {
+				s.pushNodeScoreHistoryLocked(ni.Tag, nodeCond, NodeScorePoint{At: nowMs, Failed: true})
+			}
 			rows = append(rows, nodeRow{ev: ev, up: sm.Up, down: sm.Down})
+			age := int64(0)
+			if sm.LastAt > 0 && nowMs >= sm.LastAt {
+				age = nowMs - sm.LastAt
+			}
 			n := Node{
 				Availability: ev.Availability, Latency: ev.Latency, Jitter: ev.Jitter, Download: ev.Download,
 				State: ev.State, Score: ev.Score, ScoreAt: scoreAt, ScoreStale: scoreStale,
 				Provisional: ev.Provisional, Checks: ev.Checks,
 				FirstAt: sm.FirstAt, LastAt: sm.LastAt, DownloadAt: ev.DownloadAt,
 				LowerBound: ev.LowerBound, DownloadStale: ev.DownloadStale, DownloadFailed: ev.DownloadFailed,
+				FreshMs: fresh, LastProbeOK: sm.LastOK, SampleAgeMs: age,
 				ActiveMs: sm.ActiveMs, Up: sm.Up, Down: sm.Down,
 				Tag: ni.Tag, Protocol: ni.Protocol, Region: ni.Region, Inactive: !sub.Enabled,
 			}
