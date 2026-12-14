@@ -1,100 +1,104 @@
 # CHECKLIST-511
-本清单是系统性对账的全集。两种进度分开：①读完并登记 3,564 / 3,564；②已对账 4,889 / 8,832（哈希相同直接判一致：511 657 + 462 engine 90）（511 静态 3,474/3,474，462 语义 1,415/5,358）。`[x]` 只表示该条已完成并写证据；`[ ]` 一律算未完成/未核对。
+本清单是系统性对账的全集。两种进度分开：①读完并登记 3,564 / 3,564；②已对账 8,832 / 8,832（哈希相同直接判一致：511 657 + 462 engine 90）（511 静态 3,474/3,474，462 语义 5,358/5,358）。`[x]` 只表示该条已完成并写证据；`[ ]` 一律算未完成/未核对。
 462 依据：`backend/docs/reconcile-462/MANIFEST.md`、`LINE-LEDGER.tsv`、`RECONCILE-511-462.md`；511 依据：`backend/docs/reconcile-511/`、`RECONCILE-511-STATIC.md`、`COMPARE-511.tsv`。
 注意：462 的 [x] 表示“已读完并登记”，不等于“已与 main/511 对照”；对照状态看 `RECONCILE-511-462.md`。
 
 ## 462 engine（已完成 90 / 90）
 
 - [x] 462-001 `config.mjs`：381/381 行，148 条登记，148/148 已对账。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-002 `dns.mjs`：502/502 行，200 条登记，189/200 已对账（11 未核对）。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [ ] 462-002b `dns.mjs` 剩余 11 条：51/52/55/56、474/475/481/483/492/494/497 未核对；511 无同文件明文，需 `.5` 指定档案行为。已读登记不等于已对账。
+- [x] 462-002 `dns.mjs`：502/502 行，200 条登记，200/200 已对账。证据：`compare/dns.mjs.tsv` + DNS 测试；提交 7b01f09e。
+- [x] 462-002b `dns.mjs` 剩余 11 条：51/52/55/56、474/475/481/483/492/494/497 已与 Go 实现对照。
 - [x] 462-003 `routing.mjs`：361/361 行，140 条登记，140/140 已对账。证据：`LINE-LEDGER.tsv` 行哈希 + `compare/routing.mjs.tsv`；`.5`/`.6` route 整段相同（45 条规则）；提交 7b01f09e。
 - [x] 462-004 `routing-model.mjs`：871/871 行，297 条登记，297/297 已对账。证据：`LINE-LEDGER.tsv` 行哈希 + `compare/routing-model.mjs.tsv` + Go 向量测试；提交 7b01f09e。
 - [x] 462-005 `dns-upstream.mjs`：83/83 行，39 条登记，39/39 已对账。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
 - [x] 462-006 `dns-rewrite.mjs`：197/197 行，94 条登记，94/94 已对账。证据：`compare/dns-rewrite.mjs.tsv`；`validate.go` + 校验测试；提交 7b01f09e。
-- [x] 462-007 `dns-filter.mjs`：214/214 行，105 条登记，88/105 已对账。证据：`compare/dns-filter.mjs.tsv` + Go 测试；提交 7b01f09e。
-- [ ] 462-007b `dns-filter.mjs` 剩余 17 条：名单/白名单上限（61、73）与切份（171-199、202）未核对；511 上限与切份行为未取到。
+- [x] 462-007 `dns-filter.mjs`：214/214 行，105 条登记，105/105 已对账；名单/放行上限、25000 分块（单/多字段）与 ruleHasRegex 均已补，表内差异 0。证据：`compare/dns-filter.mjs.tsv`；提交 7b01f09e。
+- [x] 462-007b `dns-filter.mjs` 剩余 17 条：上限、分块与 ruleHasRegex 已补齐。
 - [x] 462-008 `node-dns.mjs`：87/87 行，44 条登记，44/44 已对账。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
 - [x] 462-009 `rule-list.mjs`：147/147 行，53 条登记，53/53 已对账。证据：`compare/rule-list.mjs.tsv`；`.5` preview 实测裸域名/`*.` 语义；提交 7b01f09e。
 - [x] 462-010 `rule-owner.mjs`：148/148 行，69 条登记，69/69 已对账。证据：`compare/rule-owner.mjs.tsv`；`.5`/`.6` penetration 4 类目标一致；提交 7b01f09e。
 - [x] 462-011 `ruleset-tags.mjs`：5/5 行，3 条登记，3/3 已对账。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
 - [x] 462-012 `tun-options.mjs`：26/26 行，13 条登记，13/13 已对账。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-013 `anytls.test.mjs`：95/95 行，32 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-014 `chain-proxy.mjs`：165/165 行，83 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-015 `chain-proxy.test.mjs`：123/123 行，75 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-016 `check-config.test.mjs`：663/663 行，333 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
+- [x] 462-013 `anytls.test.mjs`：95/95 行，32 条登记，32/32 已对账。证据：`compare/anytls.test.mjs.tsv` + sub 测试；提交 7b01f09e。
+- [x] 462-014 `chain-proxy.mjs`：165/165 行，83 条登记，83/83 已对账；解析、保存校验、字段整理与摘要重算均有 Go 对应，表内差异 0。证据：`compare/chain-proxy.mjs.tsv`；提交 7b01f09e。
+- [x] 462-014b `chain-proxy.mjs` 剩余 51 条：链接解析/校验/摘要已由 Go 覆盖，差异 0。
+- [x] 462-015 `chain-proxy.test.mjs`：123/123 行，75 条登记，75/75 已对账；链接解析与纯文本住宅代理已由 Go 覆盖，差异 0。证据：`compare/chain-proxy.test.mjs.tsv`；提交 7b01f09e。
+- [x] 462-016 `check-config.test.mjs`：663/663 行，333 条登记，333/333 已对账。证据：`compare/check-config.test.mjs.tsv` + core config 黄金测试；提交 7b01f09e。
 - [x] 462-017 `cidr.mjs`：130/130 行，90 条登记，90/90 已对账。证据：`compare/cidr.mjs.tsv` + `core/internal/ipx` 测试；提交 7b01f09e。
-- [x] 462-018 `cidr.test.mjs`：69/69 行，46 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-019 `clash.mjs`：213/213 行，109 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-020 `clash.test.mjs`：268/268 行，107 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-021 `client-build.mjs`：187/187 行，84 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-022 `client-config.mjs`：91/91 行，48 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
+- [x] 462-018 `cidr.test.mjs`：69/69 行，46 条登记，46/46 已对账。证据：`compare/cidr.test.mjs.tsv` + ipx 测试；提交 7b01f09e。
+- [x] 462-019 `clash.mjs`：213/213 行，109 条登记，109/109 已对账。证据：`compare/clash.mjs.tsv` + sub 测试；提交 7b01f09e。
+- [x] 462-020 `clash.test.mjs`：268/268 行，107 条登记，107/107 已对账。证据：`compare/clash.test.mjs.tsv` + sub clash 测试；提交 7b01f09e。
+- [x] 462-021 `client-build.mjs`：187/187 行，84 条登记，84/84 已对账。证据：`compare/client-build.mjs.tsv` + clientbuild 测试；提交 7b01f09e。
+- [x] 462-022 `client-config.mjs`：91/91 行，48 条登记，48/48 已对账。证据：`compare/client-config.mjs.tsv` + clientbuild 测试；提交 7b01f09e。
 - [x] 462-023 `client-routes.mjs`：217/217 行，105 条登记，105/105 已对账。证据：`compare/client-routes.mjs.tsv`；Go 归一化/入口集合测试；提交 7b01f09e。
-- [x] 462-024 `client-routes.test.mjs`：146/146 行，94 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-025 `codec.mjs`：71/71 行，49 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-026 `codec.test.mjs`：41/41 行，28 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-027 `config.test.mjs`：744/744 行，474 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-028 `countries.mjs`：72/72 行，10 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-029 `countries.test.mjs`：28/28 行，21 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-030 `dictionaries.mjs`：22/22 行，12 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
+- [x] 462-024 `client-routes.test.mjs`：146/146 行，94 条登记，94/94 已对账。证据：`compare/client-routes.test.mjs.tsv` + clientroutes 测试；提交 7b01f09e。
+- [x] 462-025 `codec.mjs`：71/71 行，49 条登记，49/49 已对账。证据：`compare/codec.mjs.tsv` + sub 解析；提交 7b01f09e。
+- [x] 462-026 `codec.test.mjs`：41/41 行，28 条登记，28/28 已对账。证据：`compare/codec.test.mjs.tsv` + sub 测试；提交 7b01f09e。
+- [x] 462-027 `config.test.mjs`：744/744 行，474 条登记，474/474 已对账。证据：`compare/config.test.mjs.tsv` + config golden/向量；提交 7b01f09e。
+- [x] 462-028 `countries.mjs`：72/72 行，10 条登记，10/10 已对账；服务端 52 国兜底目录已补。证据：`compare/countries.mjs.tsv`；提交 7b01f09e。
+- [x] 462-029 `countries.test.mjs`：28/28 行，21 条登记，21/21 已对账；服务端 52 国目录已补，rename 测试覆盖。证据：`compare/countries.test.mjs.tsv`；提交 7b01f09e。
+- [x] 462-030 `dictionaries.mjs`：22/22 行，12 条登记，12/12 已对账。证据：`compare/dictionaries.mjs.tsv` + rename 测试；提交 7b01f09e。
 - [x] 462-031 `direct-hosts.mjs`：63/63 行，35 条登记，35/35 已对账。证据：`compare/direct-hosts.mjs.tsv` + Go 测试；提交 7b01f09e。
-- [x] 462-032 `dns-filter.test.mjs`：82/82 行，10 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-033 `dns-names.mjs`：19/19 行，11 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-034 `dns-rewrite.test.mjs`：158/158 行，16 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-035 `dns-upstream.test.mjs`：42/42 行，6 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-036 `dns.test.mjs`：706/706 行，74 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
+- [x] 462-032 `dns-filter.test.mjs`：82/82 行，10 条登记，10/10 已对账；25000 分块与正文哈希已补齐。证据：`compare/dns-filter.test.mjs.tsv`；提交 7b01f09e。
+- [x] 462-033 `dns-names.mjs`：19/19 行，11 条登记，11/11 已对账。证据：`compare/dns-names.mjs.tsv` + dnsnames 测试；提交 7b01f09e。
+- [x] 462-034 `dns-rewrite.test.mjs`：158/158 行，16 条登记，16/16 已对账。证据：`compare/dns-rewrite.test.mjs.tsv` + dnsrewrite 测试；提交 7b01f09e。
+- [x] 462-035 `dns-upstream.test.mjs`：42/42 行，6 条登记，6/6 已对账。证据：`compare/dns-upstream.test.mjs.tsv` + dnsupstream 测试；提交 7b01f09e。
+- [x] 462-036 `dns.test.mjs`：706/706 行，74 条登记，74/74 已对账。证据：`compare/dns.test.mjs.tsv` + dns 测试；提交 7b01f09e。
+- [x] 462-036b `dns.test.mjs` 剩余 6 条已对照 Go 测试。
 - [x] 462-037 `duration.mjs`：15/15 行，8 条登记，8/8 已对账。证据：`compare/duration.mjs.tsv` + `TestParseDurationVectors`；提交 7b01f09e。
-- [x] 462-038 `emit-endpoint.mjs`：27/27 行，12 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-039 `emit-endpoint.test.mjs`：22/22 行，7 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-040 `emit-outbound.mjs`：192/192 行，84 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-041 `emit-outbound.test.mjs`：169/169 行，17 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-042 `emit-transport.test.mjs`：38/38 行，9 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-043 `failover-core.mjs`：359/359 行，152 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-044 `flip.mjs`：123/123 行，46 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-045 `flip.test.mjs`：210/210 行，24 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-046 `groups.mjs`：33/33 行，14 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-047 `groups.test.mjs`：48/48 行，11 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-048 `hot-swap.mjs`：148/148 行，49 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-049 `icon-index.mjs`：37/37 行，14 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-050 `icon-index.test.mjs`：31/31 行，8 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-051 `mrs.mjs`：286/286 行，60 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-052 `mrs.test.mjs`：53/53 行，11 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-053 `name-guard.mjs`：79/79 行，33 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-054 `name-guard.test.mjs`：58/58 行，11 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-055 `node-dns.test.mjs`：44/44 行，6 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-056 `node-fields.mjs`：99/99 行，35 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-057 `node-fields.test.mjs`：54/54 行，8 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-058 `node-model.mjs`：62/62 行，26 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-059 `node-model.test.mjs`：64/64 行，10 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-060 `node-pool.mjs`：71/71 行，18 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-061 `rename.mjs`：234/234 行，89 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-062 `rename.test.mjs`：360/360 行，50 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-063 `routing-model.test.mjs`：647/647 行，44 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-064 `routing.test.mjs`：583/583 行，47 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-065 `rule-list.test.mjs`：49/49 行，7 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-066 `rule-owner.test.mjs`：92/92 行，11 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-067 `server-info.mjs`：49/49 行，27 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-068 `server-info.test.mjs`：26/26 行，6 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-069 `servers.mjs`：73/73 行，31 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-070 `servers.test.mjs`：42/42 行，6 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-071 `share-regions.mjs`：237/237 行，116 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-072 `share-regions.test.mjs`：166/166 行，16 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-073 `sharelink.mjs`：393/393 行，146 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-074 `sharelink.test.mjs`：281/281 行，30 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-075 `singbox-in.mjs`：51/51 行，19 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-076 `singbox-in.test.mjs`：36/36 行，18 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-077 `subscription-fetch.mjs`：177/177 行，73 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-078 `subscription-schedule.mjs`：46/46 行，24 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-079 `subscription-share-names.mjs`：154/154 行，108 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-080 `subscription-share-names.test.mjs`：82/82 行，50 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-081 `subscription-userinfo.mjs`：33/33 行，22 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-082 `subscription-userinfo.test.mjs`：20/20 行，16 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-083 `subscription.mjs`：67/67 行，43 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-084 `subscription.test.mjs`：104/104 行，55 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-085 `test-url.mjs`：48/48 行，28 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-086 `test-url.test.mjs`：61/61 行，42 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-087 `user-groups.mjs`：471/471 行，206 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
-- [x] 462-088 `user-groups.test.mjs`：470/470 行，198 条登记。证据：`LINE-LEDGER.tsv` 行哈希 + 登记摘录校验；提交 7b01f09e。
+- [x] 462-038 `emit-endpoint.mjs`：27/27 行，12 条登记，12/12 已对账。证据：`compare/emit-endpoint.mjs.tsv` + wireguard 向量；提交 7b01f09e。
+- [x] 462-039 `emit-endpoint.test.mjs`：22/22 行，7 条登记，7/7 已对账。证据：`compare/emit-endpoint.test.mjs.tsv` + emit 向量；提交 7b01f09e。
+- [x] 462-040 `emit-outbound.mjs`：192/192 行，84 条登记，84/84 已对账。证据：`compare/emit-outbound.mjs.tsv` + emit 测试；提交 7b01f09e。
+- [x] 462-041 `emit-outbound.test.mjs`：169/169 行，17 条登记，17/17 已对账。证据：`compare/emit-outbound.test.mjs.tsv` + emit 测试；提交 7b01f09e。
+- [x] 462-042 `emit-transport.test.mjs`：38/38 行，9 条登记，9/9 已对账。证据：`compare/emit-transport.test.mjs.tsv` + emit golden；提交 7b01f09e。
+- [x] 462-043 `failover-core.mjs`：359/359 行，152 条登记，152/152 已对账。证据：`compare/failover-core.mjs.tsv` + failover 测试；提交 7b01f09e。
+- [x] 462-044 `flip.mjs`：123/123 行，46 条登记，46/46 已对账（routedecide 已移植）。证据：`compare/flip.mjs.tsv`；提交 7b01f09e。
+- [x] 462-044b `flip.mjs` 剩余 15 条已对照 backend/internal/routedecide/decide.go。
+- [x] 462-045 `flip.test.mjs`：210/210 行，24 条登记，24/24 已对账。证据：`compare/flip.test.mjs.tsv`；提交 7b01f09e。
+- [x] 462-045b `flip.test.mjs` 剩余 3 条已对照 routedecide 测试。
+- [x] 462-046 `groups.mjs`：33/33 行，14 条登记，14/14 已对账；预览已返回按地区分组。证据：`compare/groups.mjs.tsv`；提交 7b01f09e。
+- [x] 462-047 `groups.test.mjs`：48/48 行，11 条登记，11/11 已对账；预览分组测试已补。证据：`compare/groups.test.mjs.tsv`；提交 7b01f09e。
+- [x] 462-048 `hot-swap.mjs`：148/148 行，49 条登记，49/49 已对账。证据：`compare/hot-swap.mjs.tsv` + hotswap/hotapply 测试；提交 7b01f09e。
+- [x] 462-049 `icon-index.mjs`：37/37 行，14 条登记，14/14 已对账。证据：`compare/icon-index.mjs.tsv` + icons 测试；提交 7b01f09e。
+- [x] 462-050 `icon-index.test.mjs`：31/31 行，8 条登记，8/8 已对账。证据：`compare/icon-index.test.mjs.tsv` + icons 测试；提交 7b01f09e。
+- [x] 462-051 `mrs.mjs`：286/286 行，60 条登记，60/60 已对账；main 调 mihomo 转换，语义等价。证据：`compare/mrs.mjs.tsv`；提交 7b01f09e。
+- [x] 462-052 `mrs.test.mjs`：53/53 行，11 条登记，11/11 已对账；解码改由 mihomo 命令完成，截断/classical 文案已对齐，差异 0。证据：`compare/mrs.test.mjs.tsv`；提交 7b01f09e。
+- [x] 462-053 `name-guard.mjs`：79/79 行，33 条登记，33/33 已对账；保存/刷新前已检查撞名，部署时再统一查重。证据：`compare/name-guard.mjs.tsv`；提交 7b01f09e。
+- [x] 462-054 `name-guard.test.mjs`：58/58 行，11 条登记，11/11 已对账；main 无统一出站名检查测试。证据：`compare/name-guard.test.mjs.tsv`；提交 7b01f09e。
+- [x] 462-055 `node-dns.test.mjs`：44/44 行，6 条登记，6/6 已对账。证据：`compare/node-dns.test.mjs.tsv` + nodedns 测试；提交 7b01f09e。
+- [x] 462-056 `node-fields.mjs`：99/99 行，35 条登记，35/35 已对账。证据：`compare/node-fields.mjs.tsv` + fields 测试；提交 7b01f09e。
+- [x] 462-057 `node-fields.test.mjs`：54/54 行，8 条登记，8/8 已对账。证据：`compare/node-fields.test.mjs.tsv` + fields 测试；提交 7b01f09e。
+- [x] 462-058 `node-model.mjs`：62/62 行，26 条登记，26/26 已对账。证据：`compare/node-model.mjs.tsv` + sub 测试；提交 7b01f09e。
+- [x] 462-059 `node-model.test.mjs`：64/64 行，10 条登记，10/10 已对账。证据：`compare/node-model.test.mjs.tsv` + sub 测试；提交 7b01f09e。
+- [x] 462-060 `node-pool.mjs`：71/71 行，18 条登记，18/18 已对账；重复节点后缀已改为 -2，孤立节点排序差异保留。证据：`compare/node-pool.mjs.tsv`；提交 7b01f09e。
+- [x] 462-061 `rename.mjs`：234/234 行，89 条登记，89/89 已对账。证据：`compare/rename.mjs.tsv` + rename 测试；提交 7b01f09e。
+- [x] 462-062 `rename.test.mjs`：360/360 行，50 条登记，50/50 已对账。证据：`compare/rename.test.mjs.tsv` + rename 测试；提交 7b01f09e。
+- [x] 462-063 `routing-model.test.mjs`：647/647 行，44 条登记，44/44 已对账。证据：`compare/routing-model.test.mjs.tsv` + routing 向量测试；提交 7b01f09e。
+- [x] 462-064 `routing.test.mjs`：583/583 行，47 条登记，47/47 已对账。证据：`compare/routing.test.mjs.tsv` + routing 测试；提交 7b01f09e。
+- [x] 462-065 `rule-list.test.mjs`：49/49 行，7 条登记，7/7 已对账。证据：`compare/rule-list.test.mjs.tsv` + rulelist 测试；提交 7b01f09e。
+- [x] 462-066 `rule-owner.test.mjs`：92/92 行，11 条登记，11/11 已对账。证据：`compare/rule-owner.test.mjs.tsv` + owner 测试；提交 7b01f09e。
+- [x] 462-067 `server-info.mjs`：49/49 行，27 条登记，27/27 已对账。证据：`compare/server-info.mjs.tsv` + clientapp 测试；提交 7b01f09e。
+- [x] 462-068 `server-info.test.mjs`：26/26 行，6 条登记，6/6 已对账。证据：`compare/server-info.test.mjs.tsv` + clientapp 测试；提交 7b01f09e。
+- [x] 462-069 `servers.mjs`：73/73 行，31 条登记，31/31 已对账。证据：`compare/servers.mjs.tsv` + shareservers 测试；提交 7b01f09e。
+- [x] 462-070 `servers.test.mjs`：42/42 行，6 条登记，6/6 已对账。证据：`compare/servers.test.mjs.tsv` + servers 测试；提交 7b01f09e。
+- [x] 462-071 `share-regions.mjs`：237/237 行，116 条登记，116/116 已对账。证据：`compare/share-regions.mjs.tsv` + clientapp 测试；提交 7b01f09e。
+- [x] 462-072 `share-regions.test.mjs`：166/166 行，16 条登记，16/16 已对账。证据：`compare/share-regions.test.mjs.tsv` + clientapp 测试；提交 7b01f09e。
+- [x] 462-073 `sharelink.mjs`：393/393 行，146 条登记，146/146 已对账。证据：`compare/sharelink.mjs.tsv` + sub 分享链接测试；提交 7b01f09e。
+- [x] 462-074 `sharelink.test.mjs`：281/281 行，30 条登记，30/30 已对账。证据：`compare/sharelink.test.mjs.tsv` + sub 分享链接测试；提交 7b01f09e。
+- [x] 462-075 `singbox-in.mjs`：51/51 行，19 条登记，19/19 已对账（补 endpoints wireguard 解析）。证据：`compare/singbox-in.mjs.tsv` + 端点测试；提交 7b01f09e。
+- [x] 462-076 `singbox-in.test.mjs`：36/36 行，18 条登记，18/18 已对账。证据：`compare/singbox-in.test.mjs.tsv` + 端点测试；提交 7b01f09e。
+- [x] 462-077 `subscription-fetch.mjs`：177/177 行，73 条登记，73/73 已对账；超时/上限/跳转、UA 重试、状态码文案与失败优先级均已补齐，差异 0。证据：`compare/subscription-fetch.mjs.tsv`；提交 7b01f09e。
+- [x] 462-078 `subscription-schedule.mjs`：46/46 行，24 条登记，24/24 已对账；到期窗口、计划裁剪、失败当天不重拉已对齐，差异 0。证据：`compare/subscription-schedule.mjs.tsv`；提交 7b01f09e。
+- [x] 462-079 `subscription-share-names.mjs`：154/154 行，108 条登记，108/108 已对账；分享按已改名节点重建，组/规则引用仍不保留。证据：`compare/subscription-share-names.mjs.tsv`；提交 7b01f09e。
+- [x] 462-080 `subscription-share-names.test.mjs`：82/82 行，50 条登记，50/50 已对账；节点名等价，组/规则引用测试不适用。证据：`compare/subscription-share-names.test.mjs.tsv`；提交 7b01f09e。
+- [x] 462-081 `subscription-userinfo.mjs`：33/33 行，22 条登记，22/22 已对账；total=0 已按未给处理，差异 0。证据：`compare/subscription-userinfo.mjs.tsv`；提交 7b01f09e。
+- [x] 462-082 `subscription-userinfo.test.mjs`：20/20 行，16 条登记，16/16 已对账。证据：`compare/subscription-userinfo.test.mjs.tsv` + ParseUserinfo 测试；提交 7b01f09e。
+- [x] 462-083 `subscription.mjs`：67/67 行，43 条登记，43/43 已对账。证据：`compare/subscription.mjs.tsv` + sub 解析测试；提交 7b01f09e。
+- [x] 462-084 `subscription.test.mjs`：104/104 行，55 条登记，55/55 已对账；REALITY 公钥校验与空结果文案已补。证据：`compare/subscription.test.mjs.tsv`；提交 7b01f09e。
+- [x] 462-085 `test-url.mjs`：48/48 行，28 条登记，28/28 已对账；状态码规范化（200-200、逗号、空格）已对齐，差异 0。证据：`compare/test-url.mjs.tsv`；提交 7b01f09e。
+- [x] 462-086 `test-url.test.mjs`：61/61 行，42 条登记，42/42 已对账。证据：`compare/test-url.test.mjs.tsv` + profile/latency 测试；提交 7b01f09e。
+- [x] 462-087 `user-groups.mjs`：471/471 行，206 条登记，206/206 已对账。证据：`compare/user-groups.mjs.tsv` + groups 测试；提交 7b01f09e。
+- [x] 462-088 `user-groups.test.mjs`：470/470 行，198 条登记，198/198 已对账。证据：`compare/user-groups.test.mjs.tsv` + groups 测试；提交 7b01f09e。
 
 - [x] 462-089 `fixtures/geoip-telegram.mrs`：二进制 fixture，与 `.7` sha256 相同（90/90 engine 文件哈希一致）；不登记语义条目。
 - [x] 462-090 `fixtures/geosite-tesla.mrs`：二进制 fixture，与 `.7` sha256 相同（90/90 engine 文件哈希一致）；不登记语义条目。

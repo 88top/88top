@@ -90,10 +90,10 @@ func TestVMess(t *testing.T) {
 }
 
 func TestVLESS(t *testing.T) {
-	n := mustOne(t, "vless://uuid-1@host.example.com:443?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY&sid=ab12&type=tcp&flow=xtls-rprx-vision#R")
+	n := mustOne(t, "vless://uuid-1@host.example.com:443?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ab12&type=tcp&flow=xtls-rprx-vision#R")
 	tls := sub(n.Fields, "tls")
 	re := sub(tls, "reality")
-	if n.Fields["flow"] != "xtls-rprx-vision" || re["public_key"] != "PUBKEY" || re["short_id"] != "ab12" || tls["server_name"] != "www.microsoft.com" {
+	if n.Fields["flow"] != "xtls-rprx-vision" || re["public_key"] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" || re["short_id"] != "ab12" || tls["server_name"] != "www.microsoft.com" {
 		t.Fatalf("%+v", n.Fields)
 	}
 	if _, has := n.Fields["transport"]; has {
@@ -217,7 +217,7 @@ func TestSingBox(t *testing.T) {
 	if err != nil || len(res.Nodes) != 1 {
 		t.Fatalf("%+v err=%v", res, err)
 	}
-	if _, err := Parse([]byte(`{"foo":1}`)); err != ErrUnrecognized {
+	if _, err := Parse([]byte(`{"foo":1}`)); err != ErrNoNodes {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -260,8 +260,13 @@ func TestParseUserinfo(t *testing.T) {
 		t.Fatalf("%+v", u)
 	}
 	u = ParseUserinfo("total=9; expire=0")
-	if u == nil || u.Expire != nil {
+	if u == nil || u.Expire != nil || u.Total == nil || *u.Total != 9 {
 		t.Fatalf("expire=0 应为 nil: %+v", u)
+	}
+	if u = ParseUserinfo("upload=0; total=0; expire=0"); u == nil {
+		t.Fatal("upload=0 仍算有效字段")
+	} else if u.Total != nil || u.Expire != nil {
+		t.Fatalf("total=0 / expire=0 应视为没给: %+v", u)
 	}
 	for _, s := range []string{"", "garbage", "upload=abc", "upload=-1"} {
 		if ParseUserinfo(s) != nil {

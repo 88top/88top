@@ -99,6 +99,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/kernelswitch"
 	"github.com/timeflysoon/Open-Box/backend/internal/latencyhistory"
 	"github.com/timeflysoon/Open-Box/backend/internal/mihomo"
+	"github.com/timeflysoon/Open-Box/backend/internal/nameguard"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodeexit"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodegroups"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodeinfo"
@@ -774,6 +775,18 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	subsSvc := subs.New(st, nil)
 	profileapi.Register(srv.Mux(), profileapi.Deps{Profile: profileSvc})
 	groupsSvc := nodegroups.New(st, groupsCore, subsSvc, nodegroups.ChainsFromProfile(profileSvc))
+	profileSvc.SetNameGuard(func(ctx context.Context, next map[string]any) error {
+		nodes, err := subsSvc.PoolNodes(ctx)
+		if err != nil {
+			return nil
+		}
+		groups, _ := groupsSvc.Groups(ctx)
+		tags := make([]string, 0, len(nodes))
+		for _, n := range nodes {
+			tags = append(tags, n.Tag)
+		}
+		return nameguard.Check(next, tags, groups)
+	})
 	groupsapi.Register(srv.Mux(), groupsapi.Deps{Groups: groupsSvc, Bandwidth: func(ctx context.Context) any {
 		p, err := profileSvc.Get(ctx)
 		if err != nil {
@@ -2462,8 +2475,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				"bypassPorts": p["bypassPorts"], "bypassPortsWhitelist": p["bypassPortsWhitelist"], "bypassPortsMode": p["bypassPortsMode"],
 				"routing": p["routing"], "clientRoutes": routes, "testUrl": p["testUrl"],
 				"testExpectedStatus": p["testExpectedStatus"], "nodeScoreWeights": p["nodeScoreWeights"],
-				"bandwidth": p["bandwidth"], "businessPreference": p["businessPreference"],
-				"groups": groups, "chainProxies": chains,
+				"bandwidth": p["bandwidth"],
+				"groups":    groups, "chainProxies": chains,
 			}
 		},
 		Subscriptions: func() []any {

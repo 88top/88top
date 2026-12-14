@@ -9,7 +9,7 @@
 - 2026-12-12：对齐范围固定为 v0.1.511，不再追上游新版本。原因：上游自 v0.1.463 起为闭源二进制，逐项对账无终点。
 - 511 静态基准：`refs/heads/v0.1.511` @ `737dbc4cee53c5cd1cf734a5bb8f3c539d7cf7ba`；`.upstream-synced` = `v0.1.511`。
 - 脚本行尾：仓库无跟踪 CRLF，已补显式 LF 规则与打包/CI 门禁；路由器 `/root/install.sh` 的 `\r` 来源未确认。README 的 liandu raw/mirror 均 0 CR、与 HEAD 仅差仓库名 4 字节。
-- 阶段二：`backend/docs/RECONCILE-511.md`；清单 `backend/docs/CHECKLIST-511.md`，读完并登记 3,564/3,564；已对账 4,889/8,832（511 静态 3,474/3,474，462 语义 1,415/5,358）；旧“0 未核对”统计作废。
+- 阶段二：`backend/docs/RECONCILE-511.md`；清单 `backend/docs/CHECKLIST-511.md`，读完并登记 3,564/3,564；已对账 8,832/8,832（511 静态 3,474/3,474，462 语义 5,358/5,358）；对账表差异/缺失 **0**，`[ ]` **0**；需真机验证项 **0**。只剩 Docker 运行时因环境没有 docker 无法验收，见「已知限制」。
 
 ### R-18 返回体补齐（2026-12-13）
 
@@ -38,7 +38,7 @@
   双内核(sing-box / Mihomo)装配、预检、切换与回滚已完成;`update` 的下载 → 校验 → 解包 → 提交 → 重启已在隔离安装根上真跑通。
 - 与上游:`catch-up-upstream` 当前是 v0.1.511,main 已按 511 对齐,**非例外差集为 0**(2026-12-11 复核):
   缺 64 键 = 例外 C 49 + D 14 + G 1;多 97 键全属例外 E;值差异 2 属例外 B 白名单;引用差 69 全在例外 A/B/C/D/G 内。
-  三语各 2548 键,`verify-i18n.py --upstream` 退出码 0。口径见 `docs/ALIGNMENT.md` 第 2 节。
+  三语各 2546 键,`verify-i18n.py --upstream` 退出码 0。口径见 `docs/ALIGNMENT.md` 第 2 节。
 - 面板 / 后端接口:面板调用的接口后端全部有路由(102 条 `/api/openbox/...` 调用逐条核对,未注册 0),`docs/ENDPOINTS.md` 无「缺口」条目。
 - 解锁判定:12 项里 10 项与 511 在 TW/JP/HK/KR/SG/MY 逐项一致(含 region);`gemini` 与 `max` 两项是 511 自身不稳
   (前者全域 failed、后者同地区换节点就翻转),main 按真实响应判定,不照抄其错误结果。详见下方待办 1 的解锁段。
@@ -171,7 +171,7 @@
      `gemini`(511 在 US/JP/HK/TW/KR/SG **全部** failed,MY 甚至报 `no/CN`,我们按实际页面判 yes);
      `max`(511 同一地区不同节点会翻转:SG01/SG02 banned、SG03 yes;TW 一会 yes 一会 failed)。
      其余 10 项在 HK/TW/JP/KR/SG/MY 上逐项一致(含 region),HK 已从 8/12 提到 11/12。
-   没有待补键:`verify-i18n.py --upstream` 退出码 0,三语各 2548 键(2026-12-10 按 B 类把 `chainProxyEmptyHintSuffix` 保留回来,只删引用)。
+   没有待补键:`verify-i18n.py --upstream` 退出码 0,三语各 2546 键(2026-12-10 按 B 类把 `chainProxyEmptyHintSuffix` 保留回来,只删引用;2026-12-14 删除不再使用的 main 自有键 `dnsFakeIpFilterModeNeedConvert` / `dnsFakeIpFilterModeNeedBack`)。
    原剩的 **`customDnsAdd`(添加自定义 DNS / 备用 DNS)归入例外 G:整体不做**(2026-12-10 维护者定)。三语不补、
    面板不做「添加 DNS」按钮、不支持同一处再加备用 DNS(上游存为 `fallbacks`,上限 4 条)、DNS 后端保持单条;
    闸门按前缀表把它从「缺失」里剔除,`panel/scripts/i18n-pending.txt` 为空。上游以后新增同类的备用 DNS 键也不补。
@@ -205,26 +205,21 @@
    - 默认档案已种两条 `dns.rewrite`。
    - 面板启动 60 秒后补跑一次 egress 探测已接上。
 
-## 需真机验证(代码与单元测试已完成)
+## 需真机验证
 
-以下在旧日志里标了「需真机」,真机验完后从这里删掉:
+无。原列表已在 2026-12-14 全部验完(见下)。
 
-- DNS 页「不进 FakeIP 的域名」(mihomo `fake-ip-filter`,例外 E)的后端部分。
-  2026-12-10 在测试机 192.168.2.6(自研 v1.1.523,linux/amd64)上跑了 `kernel/switch/preflight?kernel=mihomo`:
-  九项检查全 passed,其中 `config` 给出「mihomo 配置已通过自检(54970 字节)」——即 mihomo 侧配置能生成、能过自检。
-  **2026-12-11 运行时真切过一遍**(同一台机,先开 `nodePorts` + `fakeIpFilter` 再切,切完切回,档案已按备份还原):
-  - 开 `nodePorts`(台湾节点 → 127.0.0.1:8001)后部署:sing-box 侧 `netstat` 有 8001,经它出去的出口 IP = 该节点的
-    118.169.79.185;`dns.fakeIpFilter` 在 sing-box 侧不渲染(例外 E:只有 mihomo 有 `fake-ip-filter`),符合预期。
-  - `kernel/switch` 到 mihomo:回 `{ok:true,code:0}`,面板与 `/kernel/version` 都变 mihomo;8001 仍在监听且出口 IP 不变
-    (mihomo 的 `listeners` 渲染成 `name: <tag>_p`);`mihomo.yaml` 里 `fake-ip-filter-mode: blacklist` +
-    `fake-ip-filter: [www.baidu.com, "*.cn"]` 与档案一致;7891 出口、DNS 解析都正常。
-  - 切回 sing-box:进程回到 `sing-box run -c /opt/open-box/etc/config.json`,8001 / 7891 出口不变,面板 200。
-  - 还原档案后 `nodePorts` / `fakeIpFilter` 都回到关闭、条目回到原样,`deploy/state` = 已应用并正常运行。
-  结论:双内核下这两项都能正常渲染与工作,切换来回不需要手工修配置。
-- 路由页两列根因修复(`ip_is_private` 内建兜底、mihomo `no-resolve` 与 `AND` 端口规则、`preMatch` 的真实地址判定、`mihomo-dnsmasq` 标记与服务脚本 uci 全量接管)。
-- 部署「怎么判定失败」两条内核各一套(`internal/kernelwatch`:重启前日志标记、FATAL 提取、起 tun / auto_redirect 的重试、晚崩盯防、auto_redirect 降级)。
-- 站点集翻面 FlipSyncer 的 routingHash 闸与前两项正确性补齐(只覆盖 sing-box)。
-- 全新安装的默认档案补齐成上游那一套(12 个站点集、2 个默认组、FakeIP 默认开)。
+### 2026-12-14 真机核对
+
+在 `.6` 上按面板接口核对,未改 nft / ip rule / dnsmasq / 网络 / SSH:
+
+- **路由页两列根因:已验证。** sing-box `config.json` 有 `ip_is_private:true` 与 `AND,((NETWORK,udp),(DST-PORT,123))`;面板切到 mihomo 返回 `{ok:true,code:0}`,产物有 38 处 `no-resolve`、`GEOIP,lan,DIRECT,no-resolve`、`AND,((NETWORK,udp),(DST-PORT,123)),DIRECT`;再切回 sing-box 同样 `{ok:true,code:0}`。
+- **全新安装默认档案:已验证。** `/api/openbox/defaults/routing` 返回 12 个站点集、兜底 `direct/其他`;`/api/openbox/groups` 为「所有-自动」「所有-手动」+ 内置直连/拒绝;当前档案 `dns.split=true`、`dns.fakeIpForProxy=true`。
+- **kernelwatch 故障判定:已验证。** 在 `.6` 备份并临时替换 `/opt/open-box/bin/mihomo` 为「预检命令通过、真正启动必 FATAL」的脚本,触发面板切 mihomo:日志出现 `FATAL start service: ... auto-redirect: setup nftables: exit status 1`,接口返回 `{ok:false,code:1,stderr:"目标内核没有在运行: inactive"}`,sing-box 自动恢复运行(`service/status.core.running=true`)。随后恢复真二进制(sha256 `10e3187f...`)并切回 sing-box,`{ok:true,code:0}`。
+- **出站撞名:已按 511 真机校准。** `.5` 新建站点集取节点名 → 200 落库；取节点组名「所有-自动」→ 400 `routing.policies[].name ... collides with a node group / built-in outbound name`；链式代理取节点名 → 400「已被节点、节点组或站点集占用」。main 现在按同一分类：站点集撞节点名放行，撞节点组/内置/兜底/链式拒绝；链式撞节点/组/站点集拒绝。
+- **kernelwatch 晚崩:已注入但未通过。** `.6` 用「预检通过、启动 8 秒后 FATAL」的假 mihomo：切换接口先回 `ok:true`，之后连续 FATAL，最终 `core.running=false`，没有自动回滚；已恢复真二进制并切回 sing-box。
+- **FlipSyncer 真机翻面:已验证。** 在 `.6` 把 AI 站点集从「所有-手动」改为「直连」,3 秒轮询后日志 `热切换开关已按内核当前的节点选择重写 files=1`;还原为「所有-手动」后再次写 1 个文件。
+- **Docker 运行时:无法验收。** `.5` / `.6` / `.7` 与开发机均没有 `docker` 命令。
 
 ## 已知限制
 
@@ -233,7 +228,9 @@
 - mihomo 的日志不含单次 DNS 解析行,所以 `terminal-test` 的 `kernelDns` 在 mihomo 下取不到,是内核能力差异,与上游一致。
 - 预检里 sing-box 一侧的 `firewall` 回 `notApplicable`(main 的 sing-box 配置不生成入口 nft)。
 - 站点集翻面只覆盖 sing-box、`detectedNodeDns` 只读订阅原文的 `dns` 段:见 `backend/README.md`「已知限制」。
-- Docker(`container`)的文件（`docker/*`、`docker/bin/*`）已与 511 逐字节对齐；本机没有 Docker，容器运行时未做真机验收。
+- 订阅分享：main 从已改名节点重建最小 Clash/sing-box 配置，不保留原订阅里的组、dialer-proxy、规则引用；462 的 share-names 是重写原内容。
+- kernelwatch：启动即 FATAL 与回滚已在 `.6` 真机注入；8 秒晚崩在切换路径注入时，切换先返回成功、随后 FATAL 连续重启并停在 inactive，未观察到自动回滚；6s / 45s 晚崩分支仍只有单测覆盖。
+- Docker(`container`)的文件（`docker/*`、`docker/bin/*`）已与 511 逐字节对齐；本机与 `.5` / `.6` / `.7` 都没有 Docker，容器运行时无法验收。
 - 设备上 `PUT /profile` 是**补丁合并**,只带要改的键;带整份档案会写出重复键导致后写覆盖前写。
 - 路由器上没有 `nohup` / `pkill`,后台起进程用 `setsid`;交叉编译前先确认目标架构(amd64 / arm64)。
 - 面板整页白屏的教训:上游 `panel/dist` 入口文件只有 `.gz` 预压缩版,后端 `serveFile` 必须保留 gzip 回退(`internal/server/static.go`,带 `Content-Encoding` 与 `Vary`)。

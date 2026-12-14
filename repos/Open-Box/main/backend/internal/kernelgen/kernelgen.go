@@ -692,13 +692,17 @@ func chainNodes(profile map[string]any) []any {
 		}
 		name, _ := m["name"].(string)
 		link, _ := m["link"].(string)
+		link = strings.TrimSpace(link)
 		up, _ := m["upstream"].(string)
 		name = strings.TrimSpace(name)
 		if name == "" || strings.TrimSpace(link) == "" || up == "" {
 			continue
 		}
+		if converted := sub.ResidentialToShareLink(link); converted != "" {
+			link = converted
+		}
 		res, err := sub.Parse([]byte(link))
-		if err != nil || len(res.Nodes) == 0 {
+		if err != nil || len(res.Nodes) != 1 {
 			continue
 		}
 		n, err := toMap(res.Nodes[0])

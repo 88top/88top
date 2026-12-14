@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/bandwidth"
 	"github.com/timeflysoon/Open-Box/backend/internal/clientapp"
@@ -12,6 +13,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/scoreweights"
 	"github.com/timeflysoon/Open-Box/backend/internal/shareservers"
 	"github.com/timeflysoon/Open-Box/backend/internal/store"
+	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 )
 
 const storeName = "profile"
@@ -37,6 +39,13 @@ type Service struct {
 	st   *store.Store
 	core Core // 可为 nil
 	log  *slog.Logger
+
+	nameGuard func(ctx context.Context, next map[string]any) error
+}
+
+// SetNameGuard 设置保存前的出站名冲突检查。为空时不检查(测试/没有订阅服务的场景)。
+func (s *Service) SetNameGuard(fn func(ctx context.Context, next map[string]any) error) {
+	s.nameGuard = fn
 }
 
 // New 创建服务。c 可以为 nil(核心不可用时,旧路由迁移被跳过,默认节点组接口返回 ErrCoreUnavailable)。
@@ -223,6 +232,11 @@ func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]a
 		if _, patched := patch["routing"]; patched {
 			s.migrate(ctx, next) // 新写入的 routing 同样可能带旧字段(例如从旧备份导入)
 		}
+		if s.nameGuard != nil && (patch["routing"] != nil || patch["chainProxies"] != nil) {
+			if err := s.nameGuard(ctx, next); err != nil {
+				return &ValidationError{Msg: err.Error()}
+			}
+		}
 		if err := Check(next); err != nil {
 			return &ValidationError{Msg: err.Error()}
 		}
@@ -395,15 +409,49 @@ func keepChainSummaries(cur map[string]any, list []any) []any {
 		}
 		c := Clone(m).(map[string]any)
 		delete(c, "node")
+		for _, k := range []string{"id", "name", "link", "upstream"} {
+			if v, ok := c[k].(string); ok {
+				c[k] = strings.TrimSpace(v)
+			}
+		}
+		if _, has := c["enabled"]; !has {
+			c["enabled"] = true
+		}
 		id, _ := c["id"].(string)
 		if prev, found := old[id]; found && id != "" {
 			if prev["link"] == c["link"] && prev["node"] != nil {
 				c["node"] = prev["node"]
 			}
 		}
+		if c["node"] == nil {
+			if sm := chainNodeSummary(c["link"]); sm != nil {
+				c["node"] = sm
+			} else {
+				delete(c, "node")
+			}
+		}
 		out = append(out, c)
 	}
 	return out
+}
+
+// chainNodeSummary 按 link 重算链式代理的只读摘要 {type,server,port}。
+// 解析不出(或不是一个节点)时返回 nil,与原 Node 的 normalizeChainProxies 一致。
+func chainNodeSummary(raw any) any {
+	link, _ := raw.(string)
+	link = strings.TrimSpace(link)
+	if link == "" {
+		return nil
+	}
+	if converted := sub.ResidentialToShareLink(link); converted != "" {
+		link = converted
+	}
+	res, err := sub.Parse([]byte(link))
+	if err != nil || len(res.Nodes) != 1 {
+		return nil
+	}
+	n := res.Nodes[0]
+	return map[string]any{"type": n.Type, "server": n.Server, "port": float64(n.ServerPort)}
 }
 
 // DefaultGroups 返回默认节点组(含内置直连 / 拒绝),由核心补全字段。

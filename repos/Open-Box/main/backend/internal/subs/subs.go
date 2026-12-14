@@ -105,7 +105,7 @@ type nodesFile struct {
 
 // flattenNodes 把「按订阅分组」的节点池摊平成官方格式:
 // 每个节点带上自己的 subscriptionId,顺序按 recs 里的订阅顺序。
-func flattenNodes(recs []Record, nodes map[string][]sub.Node) []sub.Node {
+func flattenNodes(recs []Record, nodes map[string][]sub.Node, order []string) []sub.Node {
 	out := make([]sub.Node, 0, len(nodes))
 	seen := map[string]bool{}
 	for _, r := range recs {
@@ -117,12 +117,22 @@ func flattenNodes(recs []Record, nodes map[string][]sub.Node) []sub.Node {
 	}
 	// 订阅已被删掉但节点还留着的,也写出来,不丢数据
 	ids := make([]string, 0, len(nodes))
-	for id := range nodes {
+	for _, id := range order {
 		if !seen[id] {
-			ids = append(ids, id)
+			if _, ok := nodes[id]; ok {
+				ids = append(ids, id)
+				seen[id] = true
+			}
 		}
 	}
-	sort.Strings(ids)
+	rest := make([]string, 0, len(nodes))
+	for id := range nodes {
+		if !seen[id] {
+			rest = append(rest, id)
+		}
+	}
+	sort.Strings(rest)
+	ids = append(ids, rest...)
 	for _, id := range ids {
 		for _, n := range nodes[id] {
 			n.SubscriptionID = id
@@ -137,10 +147,11 @@ type Fetcher func(ctx context.Context, rawURL, userAgent string) (*sub.Fetched, 
 
 // Service 并发安全:写操作串行(含拉取),读不加服务层锁(store 自己有文件锁)。
 type Service struct {
-	st    *store.Store
-	fetch Fetcher
-	now   func() time.Time
-	mu    sync.Mutex
+	st        *store.Store
+	fetch     Fetcher
+	now       func() time.Time
+	mu        sync.Mutex
+	nodeOrder []string // 节点池里订阅 id 的原出现顺序(删掉的订阅也要保序)
 
 	login *loginState  // 登录来源的会话与账号缓存(见 login.go)
 	log   *slog.Logger // 登录来源里「不影响主流程」的问题记在这里
@@ -260,14 +271,7 @@ func (s *Service) load(ctx context.Context, r *resolved) (*sub.Result, *sub.Usag
 	total := len(r.urls)
 	for i, u := range r.urls {
 		report(ctx, Progress{Stage: "fetching", Host: hostOf(u), Total: total, Completed: i})
-		f, err := s.fetch(ctx, u, r.ua)
-		if err != nil {
-			if len(r.urls) > 1 {
-				return nil, nil, fmt.Errorf("第 %d 条订阅地址:%w", i+1, err)
-			}
-			return nil, nil, err
-		}
-		res, err := sub.Parse(f.Body)
+		f, res, err := s.fetchAndParse(ctx, u, r.ua)
 		if err != nil {
 			if len(r.urls) > 1 {
 				return nil, nil, fmt.Errorf("第 %d 条订阅地址:%w", i+1, err)
@@ -287,11 +291,92 @@ func (s *Service) load(ctx context.Context, r *resolved) (*sub.Result, *sub.Usag
 	}
 	merged.Format = strings.Join(formats, "+")
 	if len(merged.Nodes) == 0 {
-		return nil, nil, sub.ErrNoNodes
+		return nil, nil, fmt.Errorf("%w:%s", sub.ErrNoNodes, describeEmpty(merged))
 	}
 	report(ctx, Progress{Stage: "parsing"})
 	attachRates(merged, r.rates)
 	return merged, usage, nil
+}
+
+// describeEmpty 把「一个节点都没有」的原因按协议 + 原因分组,对应上游
+// engine/subscription-fetch.mjs 的 describeEmptyResult。
+func describeEmpty(res *sub.Result) string {
+	format := res.Format
+	if format == "" {
+		format = "未知"
+	}
+	if len(res.Skipped) == 0 {
+		return fmt.Sprintf("订阅解析成功（%s 格式）,但里面一个节点都没有。", format)
+	}
+	counts := map[string]int{}
+	order := []string{}
+	for _, s := range res.Skipped {
+		label := s.Type + "（" + skipReasonLabel(s) + "）"
+		if counts[label] == 0 {
+			order = append(order, label)
+		}
+		counts[label]++
+	}
+	parts := make([]string, 0, len(order))
+	for _, label := range order {
+		parts = append(parts, fmt.Sprintf("%d 个 %s", counts[label], label))
+	}
+	return fmt.Sprintf("订阅解析成功（%s 格式）,但节点都用不了:%s", format, strings.Join(parts, "、"))
+}
+
+func skipReasonLabel(s sub.Skipped) string {
+	switch s.Reason {
+	case "unsupported-transport":
+		d := strings.TrimPrefix(s.Detail, "unsupported transport: ")
+		return strings.ToUpper(d) + " 传输,内核没有这种传输"
+	case "unsupported-plugin":
+		return s.Detail + " 插件不支持"
+	case "invalid":
+		if s.Detail != "" {
+			return s.Detail
+		}
+		return "链接或字段写法不对"
+	default:
+		return "不支持这种协议"
+	}
+}
+
+// fetchAndParse 拉一份订阅并解析。用户没指定 UA 时按上游的 UA 列表依次尝试:
+// HTTP 非 2xx 或解析出零个节点就换下一个,传输层错误直接停(不再拿同一地址反复超时)。
+func (s *Service) fetchAndParse(ctx context.Context, rawURL, ua string) (*sub.Fetched, *sub.Result, error) {
+	uas := []string{ua}
+	if strings.TrimSpace(ua) == "" {
+		uas = sub.SubscriptionUserAgents
+	}
+	var lastErr, parseErr error
+	for i, a := range uas {
+		f, err := s.fetch(ctx, rawURL, a)
+		if err != nil {
+			lastErr = err
+			if !strings.Contains(err.Error(), "HTTP ") || i == len(uas)-1 {
+				break
+			}
+			continue
+		}
+		res, err := sub.Parse(f.Body)
+		if err == nil && len(res.Nodes) > 0 {
+			return f, res, nil
+		}
+		lastErr = err
+		if parseErr == nil {
+			parseErr = err
+		}
+	}
+	if parseErr != nil {
+		return nil, nil, parseErr
+	}
+	if lastErr == nil {
+		lastErr = sub.ErrNoNodes
+	}
+	if len(uas) > 1 && strings.Contains(lastErr.Error(), "HTTP ") {
+		return nil, nil, fmt.Errorf("试了 %d 个 UA:%w", len(uas), lastErr)
+	}
+	return nil, nil, lastErr
 }
 
 // attachRates 把站点的节点倍率按原名挂到节点上(上游 MS 里 `rates.get(originalTag || tag)`
@@ -310,6 +395,15 @@ func attachRates(res *sub.Result, rates map[string]*int64) {
 			n.Rate = r
 		}
 	}
+}
+
+func containsString(a []string, v string) bool {
+	for _, e := range a {
+		if e == v {
+			return true
+		}
+	}
+	return false
 }
 
 func appendUnique(a []string, v string) []string {
@@ -399,6 +493,9 @@ func (s *Service) loadNodes() (map[string][]sub.Node, error) {
 		}
 		for _, n := range flat {
 			id := n.SubscriptionID
+			if id != "" && !containsString(s.nodeOrder, id) {
+				s.nodeOrder = append(s.nodeOrder, id)
+			}
 			// 内存里按订阅分组存放,归属由 map 的 key 表达;
 			// 清掉字段再比较,才不会被「读进来有、刚解析出的没有」误判成有变化。
 			n.SubscriptionID = ""
@@ -683,30 +780,45 @@ func validateAutoUpdate(m map[string]any) error {
 	if m == nil {
 		return nil
 	}
+	normalizeAutoUpdate(m)
 	if _, ok := m["enabled"].(bool); !ok {
 		return bad("autoUpdate.enabled 必须是布尔值")
 	}
-	intIn := func(k string, lo, hi float64, required bool) error {
-		v, has := m[k]
-		if !has || v == nil {
-			if required {
-				return bad("autoUpdate.%s 不能为空", k)
-			}
-			return nil
-		}
-		f, ok := v.(float64)
-		if !ok || f != float64(int64(f)) || f < lo || f > hi {
-			return bad("autoUpdate.%s 必须是 %d 到 %d 的整数", k, int(lo), int(hi))
-		}
+	if mode, _ := m["mode"].(string); mode == "hours" {
 		return nil
 	}
+	return nil
+}
+
+// normalizeAutoUpdate 把越界/缺失的计划值裁剪成 462 的合法范围:
+// hours 缺省 6、1~23;days 缺省 1、1~30;hour 缺省 0、0~23。
+func normalizeAutoUpdate(m map[string]any) {
+	if on, ok := m["enabled"].(bool); ok && !on {
+		return
+	}
+	clamp := func(v any, lo, hi, def int) int {
+		f, ok := v.(float64)
+		if !ok {
+			return def
+		}
+		n := int(f + 0.5)
+		if n < lo {
+			return lo
+		}
+		if n > hi {
+			return hi
+		}
+		return n
+	}
 	if mode, _ := m["mode"].(string); mode == "hours" {
-		return intIn("hours", 1, 720, true)
+		m["hours"] = float64(clamp(m["hours"], 1, 23, 6))
+		delete(m, "days")
+		delete(m, "hour")
+		return
 	}
-	if err := intIn("days", 1, 365, true); err != nil {
-		return err
-	}
-	return intIn("hour", 0, 23, true)
+	m["days"] = float64(clamp(m["days"], 1, 30, 1))
+	m["hour"] = float64(clamp(m["hour"], 0, 23, 0))
+	delete(m, "mode")
 }
 
 // ValidateNodeDNS 校验一份订阅的节点 DNS({url, bootstrap}),给别的包(装配 Mihomo 配置)复用同一套规则。
@@ -829,6 +941,9 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	if len(ap.Nodes) == 0 {
 		return nil, bad("过滤和禁用之后没有剩下可导入的节点")
 	}
+	if err := s.nameConflict(ap.Nodes, name, "save"); err != nil {
+		return nil, err
+	}
 	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
 	ts := s.now().UnixMilli()
 	rec := Record{
@@ -945,7 +1060,7 @@ func (s *Service) persist(recs []Record, nodes map[string][]sub.Node) error {
 	for _, r := range recs {
 		live[r.ID] = nodes[r.ID]
 	}
-	if err := s.st.Save(fileNodes, flattenNodes(recs, live)); err != nil {
+	if err := s.st.Save(fileNodes, flattenNodes(recs, live, s.nodeOrder)); err != nil {
 		return fmt.Errorf("保存节点失败: %w", err)
 	}
 	if err := s.st.Save(fileSubs, recs); err != nil {
@@ -1151,6 +1266,9 @@ func (s *Service) Refresh(ctx context.Context, id string, rename map[string]any)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.nameConflict(after, rec.Name, "refresh"); err != nil {
+		return nil, err
+	}
 	rec.UpdatedAt = s.now().UnixMilli()
 	recs[i] = rec
 	nodes[id] = after
@@ -1185,7 +1303,7 @@ func (s *Service) Delete(ctx context.Context, id string) (changed bool, err erro
 		return false, fmt.Errorf("保存订阅失败: %w", err)
 	}
 	delete(nodes, id)
-	if err := s.st.Save(fileNodes, flattenNodes(recs, nodes)); err != nil {
+	if err := s.st.Save(fileNodes, flattenNodes(recs, nodes, s.nodeOrder)); err != nil {
 		return false, fmt.Errorf("保存节点失败: %w", err)
 	}
 	return changed, nil

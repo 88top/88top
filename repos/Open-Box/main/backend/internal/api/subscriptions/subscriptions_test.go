@@ -173,7 +173,6 @@ func TestCreateValidation(t *testing.T) {
 		{"没有来源", map[string]any{"name": "x"}, 400},
 		{"地址不是 http", map[string]any{"name": "x", "url": "ftp://a.example/sub"}, 400},
 		{"urls 类型错", map[string]any{"name": "x", "urls": "https://a"}, 400},
-		{"autoUpdate 小时越界", map[string]any{"name": "x", "url": "https://a.example/sub", "autoUpdate": map[string]any{"enabled": true, "days": 1, "hour": 24}}, 400},
 		{"autoUpdate 缺 enabled", map[string]any{"name": "x", "url": "https://a.example/sub", "autoUpdate": map[string]any{"days": 1, "hour": 1}}, 400},
 		{"nodeDns 不是 https", map[string]any{"name": "x", "url": "https://a.example/sub", "nodeDns": map[string]any{"url": "http://1.1.1.1/dns"}}, 400},
 		{"nodeDns 域名缺 bootstrap", map[string]any{"name": "x", "url": "https://a.example/sub", "nodeDns": map[string]any{"url": "https://dns.example/q"}}, 400},
@@ -196,6 +195,26 @@ func TestCreateValidation(t *testing.T) {
 	}
 	if n := len(e.list(t)); n != 0 {
 		t.Fatalf("失败的新增不能留下记录: %d", n)
+	}
+}
+
+func TestAutoUpdateOutOfRangeIsClamped(t *testing.T) {
+	e := newEnv(t)
+	e.pages["https://a.example/sub"] = links("A")
+	code, m := e.do("POST", "/api/openbox/subscriptions", map[string]any{
+		"name": "x", "url": "https://a.example/sub",
+		"autoUpdate": map[string]any{"enabled": true, "days": 0, "hour": 24},
+	})
+	if code != 200 {
+		t.Fatalf("code=%d %v", code, m)
+	}
+	list := e.list(t)
+	if len(list) != 1 {
+		t.Fatalf("list=%v", list)
+	}
+	au, _ := list[0]["autoUpdate"].(map[string]any)
+	if au["days"] != float64(1) || au["hour"] != float64(23) {
+		t.Fatalf("裁剪结果 %v", au)
 	}
 }
 
@@ -230,7 +249,7 @@ func TestMultiURLMerge(t *testing.T) {
 	for _, n := range pool {
 		tags = append(tags, n.Tag)
 	}
-	if strings.Join(tags, ",") != "A,B,B 2,C" {
+	if strings.Join(tags, ",") != "A,B,B-2,C" {
 		t.Fatalf("重名要加序号: %v", tags)
 	}
 	s := e.list(t)[0]
@@ -252,7 +271,7 @@ func TestCrossSubscriptionDuplicateTags(t *testing.T) {
 	e.create(t, "A", "https://a", nil)
 	e.create(t, "B", "https://b", nil)
 	pool, _ := e.svc.PoolNodes(context.Background())
-	if len(pool) != 2 || pool[0].Tag != "HK" || pool[1].Tag != "HK 2" || pool[1].OriginalTag != "HK" {
+	if len(pool) != 2 || pool[0].Tag != "HK" || pool[1].Tag != "HK-2" || pool[1].OriginalTag != "HK" {
 		t.Fatalf("跨订阅重名必须改名,内核出站不能重名: %+v", pool)
 	}
 	// 重新拉取 A 不能因为 B 的存在把自己改名
@@ -261,7 +280,7 @@ func TestCrossSubscriptionDuplicateTags(t *testing.T) {
 		t.Fatal(code)
 	}
 	pool, _ = e.svc.PoolNodes(context.Background())
-	if pool[0].Tag != "HK" || pool[1].Tag != "HK 2" {
+	if pool[0].Tag != "HK" || pool[1].Tag != "HK-2" {
 		t.Fatalf("%+v", pool)
 	}
 }
@@ -649,8 +668,8 @@ func TestNodeShare(t *testing.T) {
 		t.Fatalf("%d %v", code, m)
 	}
 
-	// newTag 空:用服务端算出来的名字(关了改名规则时是原名,重名的第二个会被去重成「Dup 2」)
-	if m["name"] != "Dup 2" {
+	// newTag 空:用服务端算出来的名字(关了改名规则时是原名,重名的第二个会被去重成「Dup-2」)
+	if m["name"] != "Dup-2" {
 		t.Fatalf("name = %v", m["name"])
 	}
 	code, m = e.do("POST", path, base(map[string]any{"originalTag": "Other", "renameOptions": map[string]any{"enabled": false, "usePrefix": true}}))

@@ -19,12 +19,23 @@ import (
 
 const (
 	// MaxBodyBytes 是订阅内容的大小上限(路由器内存小;正常订阅远小于这个值)。
-	MaxBodyBytes = 16 << 20
+	MaxBodyBytes = 5 << 20
 	// DefaultUserAgent:多数机场按 UA 决定返回格式,v2rayN 会拿到分享链接 / base64。
 	DefaultUserAgent = "v2rayN/7.0"
 	// DefaultFetchTimeout 是单次拉取的总超时。
-	DefaultFetchTimeout = 30 * time.Second
+	DefaultFetchTimeout = 15 * time.Second
 )
+
+// SubscriptionUserAgents 是自动拉订阅时依次尝试的 UA,顺序与上游
+// engine/subscription-fetch.mjs 一致:Clash 类在前、sing-box 次之、Open-Box 最后。
+var SubscriptionUserAgents = []string{
+	"clash-verge/v2.0.0",
+	"ClashMetaForAndroid/2.11.0",
+	"mihomo/1.19.0",
+	"clash-verge-rev/2.3.0",
+	"sing-box/1.14.0",
+	"Open-Box/1.0",
+}
 
 // FetchError 表示「订阅服务器那一头」的问题(连不上、超时、HTTP 非 2xx、内容过大),
 // 与调用方自己传错地址区分开,接口层据此返回 502 而不是 400。
@@ -43,7 +54,17 @@ func fetchErr(format string, a ...any) error { return &FetchError{Msg: fmt.Sprin
 func NewClient() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	return &http.Client{Timeout: DefaultFetchTimeout, Transport: tr}
+	return &http.Client{
+		Timeout:   DefaultFetchTimeout,
+		Transport: tr,
+		// 与上游 engine/subscription-fetch.mjs 一致:最多 3 次跳转。
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("重定向次数过多")
+			}
+			return nil
+		},
+	}
 }
 
 // Usage 是响应头 subscription-userinfo 里的用量;缺的字段为 nil(前端当 null)。
@@ -88,7 +109,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, userAgent string) (
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fetchErr("订阅服务器返回 HTTP %d", resp.StatusCode)
+		return nil, fetchErr("%s", describeHTTPStatus(resp.StatusCode))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
 	if err != nil {
@@ -98,6 +119,20 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, userAgent string) (
 		return nil, fetchErr("订阅内容超过 %d MiB", MaxBodyBytes>>20)
 	}
 	return &Fetched{Body: body, Usage: ParseUserinfo(resp.Header.Get("Subscription-Userinfo"))}, nil
+}
+
+// describeHTTPStatus 按上游 engine/subscription-fetch.mjs 的口径说明状态码。
+func describeHTTPStatus(code int) string {
+	switch {
+	case code == 429:
+		return "订阅服务器限流了(HTTP 429)，稍后再试"
+	case code == 401 || code == 403 || code == 404 || code == 410:
+		return fmt.Sprintf("订阅链接被机场拒绝(HTTP %d)，请换新的订阅链接", code)
+	case code >= 500:
+		return fmt.Sprintf("订阅服务器出错(HTTP %d)，稍后再试", code)
+	default:
+		return fmt.Sprintf("订阅服务器拒绝了请求(HTTP %d)，请联系机场", code)
+	}
 }
 
 // describeConnErr 把连接错误归成一句中文原因,让人分得清是域名解析、证书、被拒绝还是不通。
@@ -172,6 +207,9 @@ func ParseUserinfo(h string) *Usage {
 		case "download":
 			u.Download = &v
 		case "total":
+			if v == 0 {
+				continue
+			}
 			u.Total = &v
 		case "expire":
 			if v == 0 {
