@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "6ad7acbe2643e189db0acbc61cbeca671d253039"
+      "remote_sha": "59c9bdfb33b24920af99abc3d33e9bdee472c059"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "23c026e448e10acedc9dfb912f4553f1b6d06718"
+      "remote_sha": "2ad4d9c602790bd2e1828c9734e12141f4eb826a"
     }
   },
   "timeflysoon/dae": {
@@ -213,7 +213,7 @@
   },
   "timeflysoon/github-chinese": {
     "gh-pages": {
-      "remote_sha": "4c784b3ef5f644c78f8c41825f366a1c096a6252"
+      "remote_sha": "2b47e124723c2103ae27ff7c865b967ac7181a0b"
     }
   },
   "timeflysoon/gl-inet-onescript": {
@@ -223,7 +223,7 @@
   },
   "timeflysoon/gopeed": {
     "main": {
-      "remote_sha": "57da7c43fcb800079747b312f63835433f8ee094"
+      "remote_sha": "65b1215b5e234aa105ba5c5abc96bb08d7edd572"
     }
   },
   "timeflysoon/img-installer": {
@@ -233,7 +233,7 @@
   },
   "timeflysoon/immortalwrt": {
     "master": {
-      "remote_sha": "fd1d588c866204832bd7dbefd1c22add17128454"
+      "remote_sha": "78eb1c4aeb24ef3f48676a682255beb7fa31bc8b"
     },
     "openwrt-18.06": {
       "remote_sha": "f7bc84bd30a038b0fd251ce59b6619e5eae94848"
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "bb8b79f9e1434cc96ae17c2daea9bb10ed66c19d"
+      "remote_sha": "441f6da2699f25797bc4d1f4af98896710c7a252"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -304,13 +304,13 @@
       "remote_sha": "4178770badecb1b349fbcd62c737e0d7a2079729"
     },
     "meta": {
-      "remote_sha": "113ba83fab9e7ac20a4ea7608764270ec7baa662"
+      "remote_sha": "7f884e9a477d37cc3b913c72d71ad0e29da674d7"
     },
     "release": {
-      "remote_sha": "93afdc161ceed68002ce53e9108f5b071a74c5c6"
+      "remote_sha": "58e9d88210c19388870c70ec83ca00980492761e"
     },
     "sing": {
-      "remote_sha": "da68e20e112f8bc93760e2da4b9bb4021d347088"
+      "remote_sha": "65820cfb63f4af5b91ab2effc5cdc0213e3a4935"
     }
   },
   "timeflysoon/quickstart": {
@@ -345,7 +345,7 @@
       "remote_sha": "d1ffe2b87a9c57b53088ab9aee1f4f679096b640"
     },
     "main": {
-      "remote_sha": "c4d5f1269d1b7ef7a6be1898c1c775c4e17f14ba"
+      "remote_sha": "4d050fdb90159f12d71df7c82c2eaeea18c240d9"
     },
     "translations-deadend": {
       "remote_sha": "e483486dff5deef147fed8605b5dfaa1010649f6"
@@ -353,7 +353,7 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "1812481bc8baa5a04a3fe967633946688bac3b33"
+      "remote_sha": "7bde818f44da1c06728005fd1e2285e62326c9cb"
     }
   },
   "timeflysoon/store": {
@@ -376,10 +376,10 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "113ba83fab9e7ac20a4ea7608764270ec7baa662"
+      "remote_sha": "7f884e9a477d37cc3b913c72d71ad0e29da674d7"
     },
     "release": {
-      "remote_sha": "93afdc161ceed68002ce53e9108f5b071a74c5c6"
+      "remote_sha": "58e9d88210c19388870c70ec83ca00980492761e"
     }
   },
   "timeflysoon/turboacc": {
@@ -392,7 +392,7 @@
   },
   "timeflysoon/v2rayN": {
     "master": {
-      "remote_sha": "c90ca13d22944305c1872f3eabaa94504eaf6566"
+      "remote_sha": "aa656f80f3f7e6ad6af89695adcfaf5f8433fb83"
     },
     "v7_16": {
       "remote_sha": "654d7d83d09d1683c60501c9fa853a19c3dd9d6b"
@@ -400,7 +400,7 @@
   },
   "timeflysoon/v2rayNG": {
     "master": {
-      "remote_sha": "a33bbec47fcc3a33273b3dc037538bb7af8d4f11"
+      "remote_sha": "c88030e01c7b0d92b627efe78bd3d056aa76a5c0"
     },
     "v1_10_32": {
       "remote_sha": "bd6b67cbfc71caa7ed94d2c64e8ac7756af61276"
@@ -408,12 +408,12 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "9c4b1d10dbc271235012cb02a2951a55519e48d7"
+      "remote_sha": "b7af222a60e4e7e5fafa2873eadd44eb97ac1a71"
     }
   },
   "timeflysoon/weasel": {
     "master": {
-      "remote_sha": "78ca35b4d2bacd8066ac4379b8ba5b2182b5ada7"
+      "remote_sha": "fc26b97b35d44a3bc425119378e4297b37a280ed"
     }
   },
   "timeflysoon/x-ui": {
@@ -454,7 +454,7 @@
   },
   "timeflysoon/DriverStoreExplorer": {
     "master": {
-      "remote_sha": "f507cad6c24e4e20ce7c4e26e0191ecea71920ed"
+      "remote_sha": "c741adfb5e1e95e414676a7404d76542a2429b1c"
     }
   },
   "timeflysoon/dlssg_for_sm86": {
@@ -467,7 +467,7 @@
       "remote_sha": "729cd5d8a36baf76a4763766a016e6f50888529c"
     },
     "main": {
-      "remote_sha": "22029653e640c1ede6d9275cf32b43ff5e1976e7"
+      "remote_sha": "49b4032b6081f5c7c2e74ed4f0b1d7a9d6d36db2"
     },
     "backup": {
       "remote_sha": "83156abbbd46f6572d1a93d7798341993d576c9c"
@@ -483,7 +483,7 @@
   },
   "timeflysoon/honk": {
     "main": {
-      "remote_sha": "75ce11267ea3fb36bc39439faf73e09da01d33c2"
+      "remote_sha": "194f5d6b616c35609769871d9a89bd72f092ccbb"
     }
   },
   "timeflysoon/RunFilesBuilder": {

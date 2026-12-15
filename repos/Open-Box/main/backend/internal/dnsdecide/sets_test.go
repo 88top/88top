@@ -8,9 +8,40 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// resetSetCache 清掉包级共享的解码缓存(测试之间互不影响)。
+func resetSetCache(t *testing.T) {
+	t.Helper()
+	setCacheMu.Lock()
+	setCacheItems = nil
+	setCacheBytes = 0
+	setInflight = nil
+	setSweepGen++
+	if setSweepTimer != nil {
+		setSweepTimer.Stop()
+		setSweepTimer = nil
+	}
+	setCacheMu.Unlock()
+}
+
+// setTestCacheTTL 在测试里改 TTL:和 sweep 回调读 setCacheTTL 一样在 setCacheMu 下,
+// 免得 -race 把定时器回调和测试里的赋值判成数据竞争。
+func setTestCacheTTL(t *testing.T, d time.Duration) {
+	t.Helper()
+	setCacheMu.Lock()
+	old := setCacheTTL
+	setCacheTTL = d
+	setCacheMu.Unlock()
+	t.Cleanup(func() {
+		setCacheMu.Lock()
+		setCacheTTL = old
+		setCacheMu.Unlock()
+	})
+}
 
 func write(t *testing.T, dir, name, body string) string {
 	t.Helper()
@@ -93,6 +124,7 @@ func TestFileSetsFailureModes(t *testing.T) {
 }
 
 func TestFileSetsCacheFollowsFileChanges(t *testing.T) {
+	resetSetCache(t)
 	dir := t.TempDir()
 	p := write(t, dir, "s.json", `{"rules":[{"domain":["old.test"]}]}`)
 	f := &FileSets{Defs: map[string]SetDef{"s": {Type: "local", Format: "source", Path: p}}}
@@ -110,15 +142,16 @@ func TestFileSetsCacheFollowsFileChanges(t *testing.T) {
 	if ok, _ := f.Match(ctx, "s", "new-domain.test"); !ok {
 		t.Error("应该读到新内容")
 	}
-	if len(f.cache) != 1 {
-		t.Errorf("同一个文件只留一份缓存: %d", len(f.cache))
+	if n := f.cacheLen(); n != 1 {
+		t.Errorf("同一个文件只留一份缓存: %d", n)
 	}
 }
 
-func TestFileSetsCacheLimit(t *testing.T) {
+func TestFileSetsCacheNoCountLimit(t *testing.T) {
+	resetSetCache(t)
 	dir := t.TempDir()
 	defs := map[string]SetDef{}
-	for i := 0; i < cacheSize+3; i++ {
+	for i := 0; i < 10; i++ {
 		name := string(rune('a'+i)) + ".json"
 		defs[name] = SetDef{Type: "local", Format: "source", Path: write(t, dir, name, `{"rules":[]}`)}
 	}
@@ -126,8 +159,52 @@ func TestFileSetsCacheLimit(t *testing.T) {
 	for tag := range defs {
 		_, _ = f.Match(context.Background(), tag, "x.test")
 	}
-	if len(f.cache) != cacheSize {
-		t.Errorf("缓存应该不超过 %d 份: %d", cacheSize, len(f.cache))
+	if n := f.cacheLen(); n != 10 {
+		t.Errorf("缓存不应有条数上限(对齐 462 的 Map): %d", n)
+	}
+	if !f.sweepTimerActive() {
+		t.Error("有缓存时应挂 TTL sweep 定时器")
+	}
+}
+
+// 内存封顶只是保险:超过时丢最久没用到的,不是按条数丢。
+func TestFileSetsCacheMemoryCapEvicts(t *testing.T) {
+	resetSetCache(t)
+	dir := t.TempDir()
+	defs := map[string]SetDef{}
+	for i := 0; i < 5; i++ {
+		name := string(rune('a'+i)) + ".json"
+		defs[name] = SetDef{Type: "local", Format: "source", Path: write(t, dir, name, `{"rules":[{"domain":["x.test"]}]}`)}
+	}
+	f := &FileSets{Defs: defs, CacheBytes: 100}
+	for tag := range defs {
+		_, _ = f.Match(context.Background(), tag, "x.test")
+	}
+	if b := f.cacheBytesUsed(); b > 100 {
+		t.Errorf("缓存字节应受上限约束: %d", b)
+	}
+	if n := f.cacheLen(); n == 0 || n >= 5 {
+		t.Errorf("应只保留上限内的几份: %d", n)
+	}
+}
+
+// 10 分钟 TTL:到点 sweep 清掉,之后重新读文件。
+func TestFileSetsCacheTTLExpires(t *testing.T) {
+	resetSetCache(t)
+	setTestCacheTTL(t, 20*time.Millisecond)
+	dir := t.TempDir()
+	p := write(t, dir, "s.json", `{"rules":[{"domain":["a.test"]}]}`)
+	f := &FileSets{Defs: map[string]SetDef{"s": {Type: "local", Format: "source", Path: p}}}
+	if ok, _ := f.Match(context.Background(), "s", "a.test"); !ok {
+		t.Fatal("应命中")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if n := f.sweepExpired(); n != 0 {
+		t.Errorf("过期条目应被清掉: %d", n)
+	}
+	write(t, dir, "s.json", `{"rules":[{"domain":["b.test"]}]}`)
+	if ok, _ := f.Match(context.Background(), "s", "b.test"); !ok {
+		t.Error("过期后应重新读文件")
 	}
 }
 
@@ -136,6 +213,8 @@ func TestFileSetsBinaryViaFakeSingBox(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("用 shell 脚本当假 sing-box,Windows 上跳过")
 	}
+	resetSetCache(t)
+	t.Cleanup(func() { resetSetCache(t) })
 	dir := t.TempDir()
 	srs := write(t, dir, "geosite-x.srs", "SRS-binary-placeholder")
 	script := write(t, dir, "fake-sing-box", `#!/bin/sh
@@ -155,6 +234,9 @@ printf '{"version":3,"rules":[{"domain_suffix":["from-binary.test"]}]}' > "$4"
 	if len(left) != 0 {
 		t.Errorf("临时目录没清: %v", left)
 	}
+	// 解码缓存是包级共享的(按规则集文件 path+size+mtime 认,不认 sing-box 路径):
+	// 换一套假 sing-box 之前先清掉上一段写进去的成功缓存,否则这里直接命中缓存、测不到失败分支。
+	resetSetCache(t)
 	// sing-box 解码失败:判断不了,错误信息里不带路径
 	f2 := &FileSets{SingBox: write(t, dir, "failing", "#!/bin/sh\necho boom >&2\nexit 1\n"), Defs: f.Defs}
 	_ = os.Chmod(f2.SingBox, 0o700)
@@ -163,6 +245,7 @@ printf '{"version":3,"rules":[{"domain_suffix":["from-binary.test"]}]}' > "$4"
 		t.Errorf("解码失败应该是 ErrUnknownSet 且不带路径: %v", err)
 	}
 	// 没有 sing-box
+	resetSetCache(t)
 	f3 := &FileSets{SingBox: filepath.Join(dir, "does-not-exist"), Defs: f.Defs}
 	if _, err := f3.Match(context.Background(), "x", "a.test"); !errors.Is(err, ErrUnknownSet) {
 		t.Errorf("没有 sing-box: %v", err)
@@ -251,5 +334,95 @@ func TestIsMatchAllShapes(t *testing.T) {
 	m = compile([]any{map[string]any{"domain": []any{"a.test"}}, map[string]any{"network": []any{"tcp", "udp"}}})
 	if !m.all || !m.has("a.test") || !m.has("whatever.test") {
 		t.Errorf("并存: %+v", m)
+	}
+}
+
+// 解码失败也缓存(462 index===null 也记下):同一份文件没变就不再重复起 sing-box。
+func TestFileSetsCachesFailure(t *testing.T) {
+	resetSetCache(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("用 shell 脚本当假 sing-box,Windows 上跳过")
+	}
+	dir := t.TempDir()
+	srs := write(t, dir, "x.srs", "SRS")
+	counter := filepath.Join(dir, "count")
+	script := write(t, dir, "fake-fail", "#!/bin/sh\necho x >> "+counter+"\nexit 1\n")
+	if err := os.Chmod(script, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &FileSets{SingBox: script, TmpDir: dir, Defs: map[string]SetDef{"x": {Type: "local", Format: "binary", Path: srs}}}
+	for i := 0; i < 3; i++ {
+		if _, err := f.Match(context.Background(), "x", "a.test"); !errors.Is(err, ErrUnknownSet) {
+			t.Fatalf("应报 ErrUnknownSet: %v", err)
+		}
+	}
+	b, _ := os.ReadFile(counter)
+	if got := strings.Count(strings.TrimSpace(string(b)), "x"); got != 1 {
+		t.Errorf("失败结果也应缓存,decompile 只应起 1 次: %d", got)
+	}
+}
+
+// 同一份文件并发查询只解一次(singleflight)。
+func TestFileSetsSingleflight(t *testing.T) {
+	resetSetCache(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("用 shell 脚本当假 sing-box,Windows 上跳过")
+	}
+	dir := t.TempDir()
+	srs := write(t, dir, "x.srs", "SRS")
+	counter := filepath.Join(dir, "count")
+	script := write(t, dir, "fake-sb", "#!/bin/sh\necho x >> "+counter+"\nsleep 0.3\nprintf '{\"version\":3,\"rules\":[{\"domain_suffix\":[\"sf.test\"]}]}' > \"$4\"\n")
+	if err := os.Chmod(script, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &FileSets{SingBox: script, TmpDir: dir, Defs: map[string]SetDef{"x": {Type: "local", Format: "binary", Path: srs}}}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, err := f.Match(context.Background(), "x", "a.sf.test"); err != nil || !ok {
+				t.Errorf("应命中: %v %v", ok, err)
+			}
+		}()
+	}
+	wg.Wait()
+	b, _ := os.ReadFile(counter)
+	if got := strings.Count(strings.TrimSpace(string(b)), "x"); got != 1 {
+		t.Errorf("并发 8 次只应解 1 次: %d", got)
+	}
+}
+
+// 规则集重编后(文件大小/时间变了)查询要拿到新内容。
+func TestFileSetsRecompiledRuleSetGetsNewContent(t *testing.T) {
+	resetSetCache(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("用 shell 脚本当假 sing-box,Windows 上跳过")
+	}
+	dir := t.TempDir()
+	srs := write(t, dir, "x.srs", "SRS-OLD")
+	script := write(t, dir, "fake-sb", `#!/bin/sh
+if grep -q SRS-OLD "$5"; then
+  printf '{"version":3,"rules":[{"domain_suffix":["old-domain.test"]}]}' > "$4"
+else
+  printf '{"version":3,"rules":[{"domain_suffix":["new-domain.test"]}]}' > "$4"
+fi
+`)
+	if err := os.Chmod(script, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &FileSets{SingBox: script, TmpDir: dir, Defs: map[string]SetDef{"x": {Type: "local", Format: "binary", Path: srs}}}
+	ctx := context.Background()
+	if ok, _ := f.Match(ctx, "x", "a.old-domain.test"); !ok {
+		t.Fatal("旧内容应命中")
+	}
+	write(t, dir, "x.srs", "SRS-NEW-CONTENT")
+	later := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(srs, later, later)
+	if ok, _ := f.Match(ctx, "x", "a.old-domain.test"); ok {
+		t.Error("重编后旧内容不该还在")
+	}
+	if ok, _ := f.Match(ctx, "x", "a.new-domain.test"); !ok {
+		t.Error("重编后应读到新内容")
 	}
 }

@@ -100,7 +100,13 @@ func (s *Service) Run(ctx context.Context) singbox.DeployResult {
 	if res.Busy {
 		return res
 	}
-	s.save(res.OK, res.Stage, res.Message, res.BadTags)
+	// 511 实测:sing-box 降级后部署状态的 message 记 warning 文案;mihomo 降级后 state 的 message 仍是
+	// 空串(warning 只在响应的 warning 字段与 mihomo.inputs 里)。mihomo 结果带 Kernel:"mihomo",据此区分。
+	msg := res.Message
+	if res.Warning != "" && res.Kernel != "mihomo" {
+		msg = res.Warning
+	}
+	s.save(res.OK, res.Stage, msg, res.BadTags)
 	if res.OK && res.Watch != nil {
 		watch := res.Watch
 		// 请求断开不能把后台盯防一起停掉:它要盯的正是「内核晚崩了」这件事。
@@ -193,6 +199,11 @@ func (s *Service) clearWatchCancel(id int64) {
 		s.watchCancel = nil
 	}
 }
+
+// Record 把一条不是部署流程产生的结论写进最近一次部署状态。
+// 现在只有内核看门狗(internal/kernelwatchdog)熔断时用:内核被停掉、恢复直连、关了自启,
+// 「最近一次部署」得如实变成失败,不然面板还显示着上次部署成功。
+func (s *Service) Record(stage, message string) { s.save(false, stage, message, nil) }
 
 // save 把一次结果写进状态文件(超长消息截断)。
 func (s *Service) save(ok bool, stage, msg string, badTags []string) {
