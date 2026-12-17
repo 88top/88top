@@ -1,45 +1,12 @@
 payload:
-    - sentry.iptv.rt.ru
-    - +.htrace.wetvinfo.com
-    - +.beacon.cdn.qq.com
-    - +.beacon.qq.com
-    - +.beaconcdn.qq.com
-    - +.btrace.qq.com
-    - +.bugly.qq.com
-    - +.log.tbs.qq.com
-    - +.monitor.uu.qq.com
-    - +.mtrace.qq.com
-    - +.report.qqweb.qq.com
-    - +.rmonitor.qq.com
-    - +.sngmta.qq.com
-    - +.tpstelemetry.tencent.com
-    - +.trace.qq.com
-    - +.badjs.weixinbridge.com
-    - +.monitor.music.qq.com
-    - +.report.tencentmusic.com
-    - +.stat.y.qq.com
-    - +.analytics.vpc.duolingo.com
-    - +.metrics.duolingo.com
-    - +.log-upload-os.hoyoverse.com
     - +.log-upload.mihoyo.com
-    - +.logger.qmai.cn
-    - +.tracking.mcdonalds.com.cn
-    - +.trackingprd.hwwt8.com
-    - +.trackserver.shuxinyc.com
-    - metrika.kontur.ru
-    - sentry.kontur.host
-    - +.analytics.163.com
-    - +.crash.163.com
-    - +.crashlytics.163.com
-    - +.sentry.music.163.com
-    - +.analytics.cloud.unity3d.com
-    - +.perf.cloud.unity3d.com
-    - +.perf-events.cloud.unity3d.com
-    - +.nelreports.net
-    - +.browser.events.data.msn.cn
-    - +.browser.events.data.msn.com
-    - o4504926511693824.ingest.sentry.io
-    - +.collector.xhamster.com
+    - incoming.telemetry.mozilla.org
+    - incoming-telemetry.thunderbird.net
+    - browser-intake-datadoghq.com
+    - o207216.ingest.sentry.io
+    - o207216.ingest.us.sentry.io
+    - o33249.ingest.sentry.io
+    - o33249.ingest.us.sentry.io
     - +.adash-c.m.taobao.com
     - +.adash-c.ut.taobao.com
     - +.adash.m.taobao.com
@@ -56,6 +23,11 @@ payload:
     - +.m-adash.m.taobao.com
     - +.retcode.taobao.com
     - +.v6-adashx.ut.taobao.com
+    - +.adashx.ut.amap.com
+    - +.dualstack-logs.amap.com
+    - +.logs.amap.com
+    - +.v6-adashx.ut.amap.com
+    - +.v6-adashx.ut.cainiao.com
     - +.alog.umeng.com
     - +.alog.umengcloud.com
     - +.alogs.umeng.com
@@ -65,6 +37,11 @@ payload:
     - +.plbslog.umeng.com
     - +.ulogs.umeng.com
     - +.ulogs.umengcloud.com
+    - +.adash-emas.cn-hangzhou.aliyuncs.com
+    - +.adash.man.aliyuncs.com
+    - +.adashx.ut.ele.me
+    - +.h-adashx.ut.ele.me
+    - +.v6-adashx.ut.ele.me
     - +.adashx.ut.youku.com
     - +.e.stat.ykimg.com
     - +.h-adashx.ut.youku.com
@@ -75,16 +52,185 @@ payload:
     - +.stat.youku.com
     - +.statis.api.3g.youku.com
     - +.v6-adashx.ut.youku.com
+    - +.mmstat.com
+    - +.shuqistat.com
+    - +.monitor.music.qq.com
+    - +.report.tencentmusic.com
+    - +.stat.y.qq.com
+    - +.volceapplog.com
+    - apilog-web.acfun.cn
+    - +.in.applicationinsights.azure.com
+    - dc.applicationinsights.azure.com
+    - live.applicationinsights.azure.com
+    - +.analytics.cloud.unity3d.com
+    - +.perf.cloud.unity3d.com
+    - +.perf-events.cloud.unity3d.com
+    - +.adashx.ut.youku.com
+    - +.e.stat.ykimg.com
+    - +.h-adashx.ut.youku.com
+    - +.lstat.youku.com
+    - +.p-log.ykimg.com
+    - +.passport-log.youku.com
+    - +.s-adashx.ut.youku.com
+    - +.stat.youku.com
+    - +.statis.api.3g.youku.com
+    - +.v6-adashx.ut.youku.com
+    - +.api-secure.amplitude.com
+    - +.api-secure.eu.amplitude.com
+    - +.api-sr.amplitude.com
+    - +.api-sr.eu.amplitude.com
+    - +.api.amplitude.com
+    - +.api.eu.amplitude.com
+    - +.api2.amplitude.com
+    - +.assistant-api.amplitude.com
+    - +.assistant-api.eu.amplitude.com
+    - +.cdn.amplitude.com
+    - +.cdn.eu.amplitude.com
+    - +.engagement-static.amplitude.com
+    - +.engagement-static.eu.amplitude.com
+    - +.gs.amplitude.com
+    - +.gs.eu.amplitude.com
+    - +.lab.amplitude.com
+    - +.lab.eu.amplitude.com
+    - +.regionconfig.amplitude.com
+    - +.regionconfig.eu.amplitude.com
+    - +.sr-client-cfg.amplitude.com
+    - +.sr-client-cfg.eu.amplitude.com
+    - sentry.ppy.sh
+    - +.akstat.io
     - +.adashx.ut.amap.com
     - +.dualstack-logs.amap.com
     - +.logs.amap.com
     - +.v6-adashx.ut.amap.com
-    - +.v6-adashx.ut.cainiao.com
+    - +.analytics.vpc.duolingo.com
+    - +.metrics.duolingo.com
+    - crashlyticsreports-pa.googleapis.com
+    - firebase-settings.crashlytics.com
+    - update.crashlytics.com
+    - firebaselogging-pa.googleapis.com
+    - firebaselogging.googleapis.com
+    - +.browser.events.data.msn.cn
+    - +.browser.events.data.msn.com
+    - log-sdk.gifshow.com
+    - wlog.kuaishou.com
+    - apilog-web.acfun.cn
+    - sentry.mindbox.ru
+    - sentry.popmechanic.ru
+    - sentry.iptv.rt.ru
+    - +.clickstream.sberbank.ru
+    - +.log-upload-os.hoyoverse.com
+    - error-tracking.megamarket.tech
+    - metrics.21-school.ru
+    - sentry.sberauto.com
+    - tracing-http.megamarket.tech
+    - +.clickstream.sberbank.ru
+    - +.htrace.wetvinfo.com
+    - +.beacon.cdn.qq.com
+    - +.beacon.qq.com
+    - +.beaconcdn.qq.com
+    - +.btrace.qq.com
+    - +.bugly.qq.com
+    - +.log.tbs.qq.com
+    - +.monitor.uu.qq.com
+    - +.mtrace.qq.com
+    - +.report.qqweb.qq.com
+    - +.rmonitor.qq.com
+    - +.sngmta.qq.com
+    - +.tpstelemetry.tencent.com
+    - +.trace.qq.com
+    - +.monitor.music.qq.com
+    - +.report.tencentmusic.com
+    - +.stat.y.qq.com
+    - +.badjs.weixinbridge.com
+    - +.crash2.zhihu.com
+    - +.zhihu-web-analytics.zhihu.com
+    - +.adash-emas.cn-hangzhou.aliyuncs.com
+    - +.adash.man.aliyuncs.com
+    - +.alog.umeng.com
+    - +.alog.umengcloud.com
+    - +.alogs.umeng.com
+    - +.alogus.umeng.com
+    - +.cnlogs.umeng.com
+    - +.cnlogs.umengcloud.com
+    - +.plbslog.umeng.com
+    - +.ulogs.umeng.com
+    - +.ulogs.umengcloud.com
+    - +.adobestats.io
+    - +.log.dzen.ru
+    - +.ifacelog.iqiyi.com
+    - +.mbdlog.iqiyi.com
+    - +.stat.m.jd.com
+    - dc.services.visualstudio.com
+    - rt.services.visualstudio.com
+    - +.analytics.163.com
+    - +.crash.163.com
+    - +.crashlytics.163.com
+    - +.sentry.music.163.com
+    - +.appmetrica.yandex.com
+    - +.appmetrica.yandex.net
+    - +.appmetrica.yandex.ru
+    - +.appmetrica.yango.com
+    - +.counter.yandex.ru
+    - +.mc.yandex.ru
+    - +.metrika.yandex.com
+    - +.metrika.yandex.net
+    - +.metrika.yandex.ru
+    - +.webvisor.com
+    - +.webvisor.org
+    - +.yandex-metrica.ru
+    - +.yandexmetrica.com
+    - analytics.mobile.yandex.net
+    - log.strm.yandex.ru
+    - mc.yandex.com
+    - mc.yandex.net
+    - mc.yango.com
+    - +.cafe.github.com
+    - +.collector.github.com
+    - copilot-telemetry-service.githubusercontent.com
+    - copilot-telemetry.githubusercontent.com
+    - copilot-telemetry-service.githubusercontent.com
+    - copilot-telemetry.githubusercontent.com
+    - +.log.hunantv.com
+    - +.log.v2.hunantv.com
+    - +.meitustat.com
+    - +.base.api.my7v.com
+    - +.dc-conf-o.api.leiniao.com
+    - +.dc-conf-t.api.leiniao.com
+    - +.dc-o.api.leiniao.com
+    - +.dc-t.api.leiniao.com
+    - +.dc-uo.api.leiniao.com
+    - +.dc-ut.api.leiniao.com
+    - +.qms-report-o.api.leiniao.com
+    - +.qms-report-t.api.leiniao.com
+    - analytics-stage.wildberries.ru
+    - analytics.wildberries.ru
+    - marketplace-sentry.wb.ru
+    - sentry.wb.ru
+    - web-analytics.wildberries.ru
+    - +.logger.qmai.cn
+    - +.tracking.mcdonalds.com.cn
+    - +.trackingprd.hwwt8.com
+    - +.trackserver.shuxinyc.com
     - +.adashx.ut.ele.me
     - +.h-adashx.ut.ele.me
     - +.v6-adashx.ut.ele.me
-    - +.adash-emas.cn-hangzhou.aliyuncs.com
-    - +.adash.man.aliyuncs.com
+    - sentry.hetzner.company
+    - o4504926511693824.ingest.sentry.io
+    - +.applogcdn.com
+    - +.volceapplog.com
+    - +.extlog.snssdk.com
+    - +.log.zijieapi.com
+    - log3-applog-hl.fqnovel.com
+    - log3-applog.fqnovel.com
+    - log5-applog-hl.fqnovel.com
+    - log5-applog.fqnovel.com
+    - rtlog3-applog-hl.fqnovel.com
+    - rtlog3-applog.fqnovel.com
+    - rtlog5-applog-hl.fqnovel.com
+    - rtlog5-applog.fqnovel.com
+    - +.cloudflareinsights.com
+    - +.cloudflareinsights-cn.com
+    - disney.my.sentry.io
     - +.apptracer.ru
     - +.metrics.viqeo.tv
     - sentry-ng.g.smailru.net
@@ -99,171 +245,16 @@ payload:
     - stats.telega.info
     - +.log.dzen.ru
     - stats.vk-portal.net
-    - +.log.hunantv.com
-    - +.log.v2.hunantv.com
-    - +.api-secure.amplitude.com
-    - +.api-secure.eu.amplitude.com
-    - +.api-sr.amplitude.com
-    - +.api-sr.eu.amplitude.com
-    - +.api.amplitude.com
-    - +.api.eu.amplitude.com
-    - +.api2.amplitude.com
-    - +.assistant-api.amplitude.com
-    - +.assistant-api.eu.amplitude.com
-    - +.cdn.amplitude.com
-    - +.cdn.eu.amplitude.com
-    - +.engagement-static.amplitude.com
-    - +.engagement-static.eu.amplitude.com
-    - +.gs.amplitude.com
-    - +.gs.eu.amplitude.com
-    - +.lab.amplitude.com
-    - +.lab.eu.amplitude.com
-    - +.regionconfig.amplitude.com
-    - +.regionconfig.eu.amplitude.com
-    - +.sr-client-cfg.amplitude.com
-    - +.sr-client-cfg.eu.amplitude.com
-    - +.extlog.snssdk.com
-    - +.log.zijieapi.com
-    - log3-applog-hl.fqnovel.com
-    - log3-applog.fqnovel.com
-    - log5-applog-hl.fqnovel.com
-    - log5-applog.fqnovel.com
-    - rtlog3-applog-hl.fqnovel.com
-    - rtlog3-applog.fqnovel.com
-    - rtlog5-applog-hl.fqnovel.com
-    - rtlog5-applog.fqnovel.com
-    - +.stat.m.jd.com
-    - sentry.x5.ru
-    - +.data.mistat.india.xiaomi.com
-    - +.data.mistat.intl.xiaomi.com
-    - +.data.mistat.rus.xiaomi.com
-    - +.data.mistat.xiaomi.com
-    - +.logupdate.avlyun.sec.miui.com
-    - +.sentry.d.mi.com
-    - +.sentry.d.xiaomi.net
-    - +.stats.music.xiaomi.com
-    - log-sdk.gifshow.com
-    - wlog.kuaishou.com
-    - apilog-web.acfun.cn
-    - sentry.ozon.ru
-    - +.appmetrica.yandex.com
-    - +.appmetrica.yandex.net
-    - +.appmetrica.yandex.ru
-    - +.appmetrica.yango.com
-    - +.counter.yandex.ru
-    - +.mc.yandex.ru
-    - +.metrika.yandex.com
-    - +.metrika.yandex.net
-    - +.metrika.yandex.ru
-    - +.webvisor.com
-    - +.webvisor.org
-    - +.yandex-metrica.ru
-    - +.yandexmetrica.com
-    - analytics.mobile.yandex.net
-    - log.strm.yandex.ru
-    - mc.yandex.com
-    - mc.yandex.net
-    - mc.yango.com
-    - stats.avito.ru
-    - +.ifacelog.iqiyi.com
-    - +.mbdlog.iqiyi.com
-    - +.fclog.baidu.com
-    - +.pimlog.baidu.com
-    - disney.my.sentry.io
-    - browser-intake-datadoghq.com
-    - o207216.ingest.sentry.io
-    - o207216.ingest.us.sentry.io
-    - o33249.ingest.sentry.io
-    - o33249.ingest.us.sentry.io
-    - +.insights-collector.gog.com
-    - sentry.mindbox.ru
-    - sentry.popmechanic.ru
-    - error-tracking.megamarket.tech
-    - metrics.21-school.ru
-    - sentry.sberauto.com
-    - tracing-http.megamarket.tech
-    - +.clickstream.sberbank.ru
-    - analytics-stage.wildberries.ru
-    - analytics.wildberries.ru
-    - marketplace-sentry.wb.ru
-    - sentry.wb.ru
-    - web-analytics.wildberries.ru
-    - +.crash2.zhihu.com
-    - +.zhihu-web-analytics.zhihu.com
-    - sentry.hetzner.company
-    - +.beacon.sina.com.cn
-    - +.log.sina.cn
-    - +.log2.sina.cn
-    - +.sbeacon.sina.com.cn
-    - +.slog.sina.cn
-    - +.slog.sina.com.cn
-    - +.insights-collector.gog.com
-    - +.ifacelog.iqiyi.com
-    - +.mbdlog.iqiyi.com
-    - +.adash-emas.cn-hangzhou.aliyuncs.com
-    - +.adash.man.aliyuncs.com
-    - +.cloudflareinsights-cn.com
-    - +.cloudflareinsights.com
-    - +.cafe.github.com
-    - +.collector.github.com
-    - copilot-telemetry-service.githubusercontent.com
-    - copilot-telemetry.githubusercontent.com
-    - o4504926511693824.ingest.sentry.io
     - +.shuqistat.com
-    - sentry.hetzner.company
-    - +.extlog.snssdk.com
-    - +.log.zijieapi.com
-    - log3-applog-hl.fqnovel.com
-    - log3-applog.fqnovel.com
-    - log5-applog-hl.fqnovel.com
-    - log5-applog.fqnovel.com
-    - rtlog3-applog-hl.fqnovel.com
-    - rtlog3-applog.fqnovel.com
-    - rtlog5-applog-hl.fqnovel.com
-    - rtlog5-applog.fqnovel.com
-    - +.applogcdn.com
-    - +.volceapplog.com
-    - +.log-upload.mihoyo.com
-    - +.crash2.zhihu.com
-    - +.zhihu-web-analytics.zhihu.com
-    - +.api-secure.amplitude.com
-    - +.api-secure.eu.amplitude.com
-    - +.api-sr.amplitude.com
-    - +.api-sr.eu.amplitude.com
-    - +.api.amplitude.com
-    - +.api.eu.amplitude.com
-    - +.api2.amplitude.com
-    - +.assistant-api.amplitude.com
-    - +.assistant-api.eu.amplitude.com
-    - +.cdn.amplitude.com
-    - +.cdn.eu.amplitude.com
-    - +.engagement-static.amplitude.com
-    - +.engagement-static.eu.amplitude.com
-    - +.gs.amplitude.com
-    - +.gs.eu.amplitude.com
-    - +.lab.amplitude.com
-    - +.lab.eu.amplitude.com
-    - +.regionconfig.amplitude.com
-    - +.regionconfig.eu.amplitude.com
-    - +.sr-client-cfg.amplitude.com
-    - +.sr-client-cfg.eu.amplitude.com
+    - stats.vk-portal.net
+    - sentry.x5.ru
+    - stats.avito.ru
+    - +.insights-collector.gog.com
+    - +.collector.xhamster.com
     - +.fclog.baidu.com
     - +.pimlog.baidu.com
-    - +.analytics.vpc.duolingo.com
-    - +.metrics.duolingo.com
-    - browser-intake-datadoghq.com
-    - o207216.ingest.sentry.io
-    - o207216.ingest.us.sentry.io
-    - o33249.ingest.sentry.io
-    - o33249.ingest.us.sentry.io
-    - sentry.ppy.sh
-    - +.adashx.ut.amap.com
-    - +.dualstack-logs.amap.com
-    - +.logs.amap.com
-    - +.v6-adashx.ut.amap.com
-    - +.meitustat.com
-    - sentry.ozon.ru
-    - +.paypalbeacon.com
+    - +.v6-adashx.ut.cainiao.com
+    - +.cloudflareinsights-cn.com
     - log3-applog-hl.fqnovel.com
     - log3-applog.fqnovel.com
     - log5-applog-hl.fqnovel.com
@@ -272,67 +263,6 @@ payload:
     - rtlog3-applog.fqnovel.com
     - rtlog5-applog-hl.fqnovel.com
     - rtlog5-applog.fqnovel.com
-    - +.base.api.my7v.com
-    - +.dc-conf-o.api.leiniao.com
-    - +.dc-conf-t.api.leiniao.com
-    - +.dc-o.api.leiniao.com
-    - +.dc-t.api.leiniao.com
-    - +.dc-uo.api.leiniao.com
-    - +.dc-ut.api.leiniao.com
-    - +.qms-report-o.api.leiniao.com
-    - +.qms-report-t.api.leiniao.com
-    - +.monitor.music.qq.com
-    - +.report.tencentmusic.com
-    - +.stat.y.qq.com
-    - stats.vk-portal.net
-    - +.appmetrica.yandex.com
-    - +.appmetrica.yandex.net
-    - +.appmetrica.yandex.ru
-    - +.appmetrica.yango.com
-    - +.counter.yandex.ru
-    - +.mc.yandex.ru
-    - +.metrika.yandex.com
-    - +.metrika.yandex.net
-    - +.metrika.yandex.ru
-    - +.webvisor.com
-    - +.webvisor.org
-    - +.yandex-metrica.ru
-    - +.yandexmetrica.com
-    - analytics.mobile.yandex.net
-    - log.strm.yandex.ru
-    - mc.yandex.com
-    - mc.yandex.net
-    - mc.yango.com
-    - disney.my.sentry.io
-    - copilot-telemetry-service.githubusercontent.com
-    - copilot-telemetry.githubusercontent.com
-    - sentry.mindbox.ru
-    - sentry.popmechanic.ru
-    - +.beacon.cdn.qq.com
-    - +.beacon.qq.com
-    - +.beaconcdn.qq.com
-    - +.btrace.qq.com
-    - +.bugly.qq.com
-    - +.log.tbs.qq.com
-    - +.monitor.uu.qq.com
-    - +.mtrace.qq.com
-    - +.report.qqweb.qq.com
-    - +.rmonitor.qq.com
-    - +.sngmta.qq.com
-    - +.tpstelemetry.tencent.com
-    - +.trace.qq.com
-    - +.badjs.weixinbridge.com
-    - +.monitor.music.qq.com
-    - +.report.tencentmusic.com
-    - +.stat.y.qq.com
-    - +.htrace.wetvinfo.com
-    - +.adashx.ut.ele.me
-    - +.h-adashx.ut.ele.me
-    - +.v6-adashx.ut.ele.me
-    - incoming.telemetry.mozilla.org
-    - incoming-telemetry.thunderbird.net
-    - +.adobestats.io
-    - +.stat.m.jd.com
     - +.applicationinsights.io
     - +.applicationinsights.net
     - +.aria.ms
@@ -350,67 +280,13 @@ payload:
     - +.nelreports.net
     - +.browser.events.data.msn.cn
     - +.browser.events.data.msn.com
-    - +.browser.events.data.msn.cn
-    - +.browser.events.data.msn.com
-    - sentry.iptv.rt.ru
-    - +.collector.xhamster.com
-    - +.alog.umeng.com
-    - +.alog.umengcloud.com
-    - +.alogs.umeng.com
-    - +.alogus.umeng.com
-    - +.cnlogs.umeng.com
-    - +.cnlogs.umengcloud.com
-    - +.plbslog.umeng.com
-    - +.ulogs.umeng.com
-    - +.ulogs.umengcloud.com
-    - +.akstat.io
-    - stats.avito.ru
-    - +.in.applicationinsights.azure.com
-    - dc.applicationinsights.azure.com
-    - live.applicationinsights.azure.com
-    - firebaselogging-pa.googleapis.com
-    - firebaselogging.googleapis.com
-    - crashlyticsreports-pa.googleapis.com
-    - firebase-settings.crashlytics.com
-    - update.crashlytics.com
-    - metrika.kontur.ru
-    - sentry.kontur.host
-    - +.analytics.163.com
-    - +.crash.163.com
-    - +.crashlytics.163.com
-    - +.sentry.music.163.com
-    - apilog-web.acfun.cn
-    - +.v6-adashx.ut.cainiao.com
-    - log-sdk.gifshow.com
-    - wlog.kuaishou.com
-    - apilog-web.acfun.cn
-    - +.apptracer.ru
-    - +.metrics.viqeo.tv
-    - sentry-ng.g.smailru.net
-    - srch-telemeter10.g.smailru.net
-    - sentry.dev-my.com
-    - sentry.dev-my.games
-    - sentry.rustore.ru
-    - sentry.viqeo.tv
-    - stats.dahlmessenger.com
-    - stats.dev.telega.info
-    - stats.rustore.ru
-    - stats.telega.info
-    - +.log.dzen.ru
-    - stats.vk-portal.net
-    - +.clickstream.sberbank.ru
-    - +.adashx.ut.youku.com
-    - +.e.stat.ykimg.com
-    - +.h-adashx.ut.youku.com
-    - +.lstat.youku.com
-    - +.p-log.ykimg.com
-    - +.passport-log.youku.com
-    - +.s-adashx.ut.youku.com
-    - +.stat.youku.com
-    - +.statis.api.3g.youku.com
-    - +.v6-adashx.ut.youku.com
-    - +.log.dzen.ru
-    - +.volceapplog.com
+    - +.beacon.sina.com.cn
+    - +.log.sina.cn
+    - +.log2.sina.cn
+    - +.sbeacon.sina.com.cn
+    - +.slog.sina.cn
+    - +.slog.sina.com.cn
+    - +.badjs.weixinbridge.com
     - +.data.mistat.india.xiaomi.com
     - +.data.mistat.intl.xiaomi.com
     - +.data.mistat.rus.xiaomi.com
@@ -419,6 +295,59 @@ payload:
     - +.sentry.d.mi.com
     - +.sentry.d.xiaomi.net
     - +.stats.music.xiaomi.com
+    - sentry.ozon.ru
+    - +.paypalbeacon.com
+    - metrika.kontur.ru
+    - sentry.kontur.host
+    - +.log-upload-os.hoyoverse.com
+    - +.log-upload.mihoyo.com
+    - sentry.ozon.ru
+    - +.analytics.vpc.duolingo.com
+    - +.metrics.duolingo.com
+    - +.log.hunantv.com
+    - +.log.v2.hunantv.com
+    - metrika.kontur.ru
+    - sentry.kontur.host
+    - +.analytics.cloud.unity3d.com
+    - +.perf.cloud.unity3d.com
+    - +.perf-events.cloud.unity3d.com
+    - +.nelreports.net
+    - +.browser.events.data.msn.cn
+    - +.browser.events.data.msn.com
+    - +.api-secure.amplitude.com
+    - +.api-secure.eu.amplitude.com
+    - +.api-sr.amplitude.com
+    - +.api-sr.eu.amplitude.com
+    - +.api.amplitude.com
+    - +.api.eu.amplitude.com
+    - +.api2.amplitude.com
+    - +.assistant-api.amplitude.com
+    - +.assistant-api.eu.amplitude.com
+    - +.cdn.amplitude.com
+    - +.cdn.eu.amplitude.com
+    - +.engagement-static.amplitude.com
+    - +.engagement-static.eu.amplitude.com
+    - +.gs.amplitude.com
+    - +.gs.eu.amplitude.com
+    - +.lab.amplitude.com
+    - +.lab.eu.amplitude.com
+    - +.regionconfig.amplitude.com
+    - +.regionconfig.eu.amplitude.com
+    - +.sr-client-cfg.amplitude.com
+    - +.sr-client-cfg.eu.amplitude.com
+    - +.logger.qmai.cn
+    - +.tracking.mcdonalds.com.cn
+    - +.trackingprd.hwwt8.com
+    - +.trackserver.shuxinyc.com
+    - +.fclog.baidu.com
+    - +.pimlog.baidu.com
+    - disney.my.sentry.io
+    - sentry.mindbox.ru
+    - sentry.popmechanic.ru
+    - +.analytics.163.com
+    - +.crash.163.com
+    - +.crashlytics.163.com
+    - +.sentry.music.163.com
     - +.adash-c.m.taobao.com
     - +.adash-c.ut.taobao.com
     - +.adash.m.taobao.com
@@ -435,6 +364,11 @@ payload:
     - +.m-adash.m.taobao.com
     - +.retcode.taobao.com
     - +.v6-adashx.ut.taobao.com
+    - +.adashx.ut.amap.com
+    - +.dualstack-logs.amap.com
+    - +.logs.amap.com
+    - +.v6-adashx.ut.amap.com
+    - +.v6-adashx.ut.cainiao.com
     - +.alog.umeng.com
     - +.alog.umengcloud.com
     - +.alogs.umeng.com
@@ -444,6 +378,11 @@ payload:
     - +.plbslog.umeng.com
     - +.ulogs.umeng.com
     - +.ulogs.umengcloud.com
+    - +.adash-emas.cn-hangzhou.aliyuncs.com
+    - +.adash.man.aliyuncs.com
+    - +.adashx.ut.ele.me
+    - +.h-adashx.ut.ele.me
+    - +.v6-adashx.ut.ele.me
     - +.adashx.ut.youku.com
     - +.e.stat.ykimg.com
     - +.h-adashx.ut.youku.com
@@ -454,46 +393,107 @@ payload:
     - +.stat.youku.com
     - +.statis.api.3g.youku.com
     - +.v6-adashx.ut.youku.com
-    - +.adashx.ut.amap.com
-    - +.dualstack-logs.amap.com
-    - +.logs.amap.com
-    - +.v6-adashx.ut.amap.com
-    - +.v6-adashx.ut.cainiao.com
-    - +.adashx.ut.ele.me
-    - +.h-adashx.ut.ele.me
-    - +.v6-adashx.ut.ele.me
-    - +.adash-emas.cn-hangzhou.aliyuncs.com
-    - +.adash.man.aliyuncs.com
-    - +.mmstat.com
-    - +.shuqistat.com
-    - +.logger.qmai.cn
-    - +.tracking.mcdonalds.com.cn
-    - +.trackingprd.hwwt8.com
-    - +.trackserver.shuxinyc.com
-    - +.log.hunantv.com
-    - +.log.v2.hunantv.com
-    - +.cloudflareinsights-cn.com
-    - dc.services.visualstudio.com
-    - rt.services.visualstudio.com
-    - +.analytics.cloud.unity3d.com
-    - +.perf.cloud.unity3d.com
-    - +.perf-events.cloud.unity3d.com
-    - analytics-stage.wildberries.ru
-    - analytics.wildberries.ru
-    - marketplace-sentry.wb.ru
-    - sentry.wb.ru
-    - web-analytics.wildberries.ru
-    - +.log-upload-os.hoyoverse.com
-    - error-tracking.megamarket.tech
-    - metrics.21-school.ru
-    - sentry.sberauto.com
-    - tracing-http.megamarket.tech
-    - +.clickstream.sberbank.ru
+    - +.extlog.snssdk.com
+    - +.log.zijieapi.com
+    - log3-applog-hl.fqnovel.com
+    - log3-applog.fqnovel.com
+    - log5-applog-hl.fqnovel.com
+    - log5-applog.fqnovel.com
+    - rtlog3-applog-hl.fqnovel.com
+    - rtlog3-applog.fqnovel.com
+    - rtlog5-applog-hl.fqnovel.com
+    - rtlog5-applog.fqnovel.com
+    - sentry.x5.ru
+    - sentry.hetzner.company
+    - o4504926511693824.ingest.sentry.io
     - +.beacon.sina.com.cn
     - +.log.sina.cn
     - +.log2.sina.cn
     - +.sbeacon.sina.com.cn
     - +.slog.sina.cn
     - +.slog.sina.com.cn
+    - +.crash2.zhihu.com
+    - +.zhihu-web-analytics.zhihu.com
+    - +.apptracer.ru
+    - +.metrics.viqeo.tv
+    - sentry-ng.g.smailru.net
+    - srch-telemeter10.g.smailru.net
+    - sentry.dev-my.com
+    - sentry.dev-my.games
+    - sentry.rustore.ru
+    - sentry.viqeo.tv
+    - stats.dahlmessenger.com
+    - stats.dev.telega.info
+    - stats.rustore.ru
+    - stats.telega.info
+    - +.log.dzen.ru
+    - stats.vk-portal.net
+    - browser-intake-datadoghq.com
+    - o207216.ingest.sentry.io
+    - o207216.ingest.us.sentry.io
+    - o33249.ingest.sentry.io
+    - o33249.ingest.us.sentry.io
+    - +.insights-collector.gog.com
+    - +.ifacelog.iqiyi.com
+    - +.mbdlog.iqiyi.com
+    - +.data.mistat.india.xiaomi.com
+    - +.data.mistat.intl.xiaomi.com
+    - +.data.mistat.rus.xiaomi.com
+    - +.data.mistat.xiaomi.com
+    - +.logupdate.avlyun.sec.miui.com
+    - +.sentry.d.mi.com
+    - +.sentry.d.xiaomi.net
+    - +.stats.music.xiaomi.com
+    - +.stat.m.jd.com
+    - sentry.iptv.rt.ru
+    - error-tracking.megamarket.tech
+    - metrics.21-school.ru
+    - sentry.sberauto.com
+    - tracing-http.megamarket.tech
+    - +.clickstream.sberbank.ru
+    - +.beacon.cdn.qq.com
+    - +.beacon.qq.com
+    - +.beaconcdn.qq.com
+    - +.btrace.qq.com
+    - +.bugly.qq.com
+    - +.log.tbs.qq.com
+    - +.monitor.uu.qq.com
+    - +.mtrace.qq.com
+    - +.report.qqweb.qq.com
+    - +.rmonitor.qq.com
+    - +.sngmta.qq.com
+    - +.tpstelemetry.tencent.com
+    - +.trace.qq.com
+    - +.monitor.music.qq.com
+    - +.report.tencentmusic.com
+    - +.stat.y.qq.com
     - +.badjs.weixinbridge.com
-    - sentry.x5.ru
+    - +.htrace.wetvinfo.com
+    - analytics-stage.wildberries.ru
+    - analytics.wildberries.ru
+    - marketplace-sentry.wb.ru
+    - sentry.wb.ru
+    - web-analytics.wildberries.ru
+    - stats.avito.ru
+    - +.appmetrica.yandex.com
+    - +.appmetrica.yandex.net
+    - +.appmetrica.yandex.ru
+    - +.appmetrica.yango.com
+    - +.counter.yandex.ru
+    - +.mc.yandex.ru
+    - +.metrika.yandex.com
+    - +.metrika.yandex.net
+    - +.metrika.yandex.ru
+    - +.webvisor.com
+    - +.webvisor.org
+    - +.yandex-metrica.ru
+    - +.yandexmetrica.com
+    - analytics.mobile.yandex.net
+    - log.strm.yandex.ru
+    - mc.yandex.com
+    - mc.yandex.net
+    - mc.yango.com
+    - log-sdk.gifshow.com
+    - wlog.kuaishou.com
+    - apilog-web.acfun.cn
+    - +.collector.xhamster.com

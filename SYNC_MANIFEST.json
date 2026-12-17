@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "b1c2f8b8a617e143aa7c06afabb11fe1e1c9c096"
+      "remote_sha": "f84ef15c1e4043490aefaebed22bfd564aa91e36"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -140,7 +140,7 @@
       "remote_sha": "d93bffbbb5f0ec96ccf884a10cff4bf665492013"
     },
     "master": {
-      "remote_sha": "831d6eda5ae2d03b801589717373ebf2211e7218"
+      "remote_sha": "12db90f510869a857d54646485adc7267a3ff0e2"
     }
   },
   "timeflysoon/Nrfr": {
@@ -165,7 +165,7 @@
   },
   "timeflysoon/Sms": {
     "main": {
-      "remote_sha": "734ad635a369cf457e0ae346d83847d945c5221d"
+      "remote_sha": "9e8de6adcdf03e4b267f1f54c575057c737884ef"
     }
   },
   "timeflysoon/WiFiAnalyzer": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "f7dceea22862de98e97e9f78c40d674c43aa3acb"
+      "remote_sha": "a100f319863621a610b8763a8a1736ff2d634f9f"
     }
   },
   "timeflysoon/dae": {
@@ -213,7 +213,7 @@
   },
   "timeflysoon/github-chinese": {
     "gh-pages": {
-      "remote_sha": "2b47e124723c2103ae27ff7c865b967ac7181a0b"
+      "remote_sha": "77ca9a2e9485f1994738269558591bc79cbb53c4"
     }
   },
   "timeflysoon/gl-inet-onescript": {
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "24d909111e86cd53dc34adb4b96079e3f6c7f61a"
+      "remote_sha": "84ce9f9a4ef84fe6b5d89a44af355ed690449e51"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -301,16 +301,16 @@
   },
   "timeflysoon/meta-rules-dat": {
     "master": {
-      "remote_sha": "186f22616674f61180fe3c604de71a78e9d5f506"
+      "remote_sha": "d5c07fe6e90ce163e73b52e74e03965cf03b9f3a"
     },
     "meta": {
-      "remote_sha": "3408762a28175c204dc652cc48646518a26d084c"
+      "remote_sha": "ab6b1e7b298350bc45f9cbcb318b98ea392749fe"
     },
     "release": {
-      "remote_sha": "f13e117f76d11024a1b0ad8d9d3a76d7e90a346a"
+      "remote_sha": "94df3e253b6e43755379ad348867b099fee58040"
     },
     "sing": {
-      "remote_sha": "beb16fc076adeef5c5a3bf2de7fbe644c82ffb7d"
+      "remote_sha": "7d0a3592c3a0c988f97ac67f60eed159bf93b6be"
     }
   },
   "timeflysoon/quickstart": {
@@ -353,7 +353,7 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "b01392638bac0bbdf1ab3bbc518839f3c2a038a3"
+      "remote_sha": "ce12cd2b7d651c8288b00affb14e342eccd86274"
     }
   },
   "timeflysoon/store": {
@@ -376,10 +376,10 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "3408762a28175c204dc652cc48646518a26d084c"
+      "remote_sha": "ab6b1e7b298350bc45f9cbcb318b98ea392749fe"
     },
     "release": {
-      "remote_sha": "f13e117f76d11024a1b0ad8d9d3a76d7e90a346a"
+      "remote_sha": "94df3e253b6e43755379ad348867b099fee58040"
     }
   },
   "timeflysoon/turboacc": {
@@ -392,7 +392,7 @@
   },
   "timeflysoon/v2rayN": {
     "master": {
-      "remote_sha": "ad62563c0e4a90bfa0d910b2ee95686ed5119c84"
+      "remote_sha": "3de97a9413f55049319325115a97009bb2d6a296"
     },
     "v7_16": {
       "remote_sha": "654d7d83d09d1683c60501c9fa853a19c3dd9d6b"
@@ -400,7 +400,7 @@
   },
   "timeflysoon/v2rayNG": {
     "master": {
-      "remote_sha": "c6fd749219ea3868984bac528dd15636c4b82837"
+      "remote_sha": "ae378bac832f58b0ff6cddbb4c6e87cd5fa7aae4"
     },
     "v1_10_32": {
       "remote_sha": "bd6b67cbfc71caa7ed94d2c64e8ac7756af61276"
@@ -408,7 +408,7 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "24ad341f86e3935a41a1bad504bb29b7649c77e9"
+      "remote_sha": "e30ff891201da9f8e18a0cbaeb689969fbbb2068"
     }
   },
   "timeflysoon/weasel": {
@@ -483,7 +483,7 @@
   },
   "timeflysoon/honk": {
     "main": {
-      "remote_sha": "1e9777d5b492fc27cebfd53b39e71c92f7e6fdda"
+      "remote_sha": "7b124ba0a597b0e63d8742e81c5edcecafae9058"
     }
   },
   "timeflysoon/RunFilesBuilder": {
@@ -493,7 +493,7 @@
   },
   "timeflysoon/TelemetryCleaner": {
     "main": {
-      "remote_sha": "c529c952cb23547eabadd39e6895bd15776daeb4"
+      "remote_sha": "c057ec15de7626c2913a57e571efd32ca1feffce"
     }
   }
 }

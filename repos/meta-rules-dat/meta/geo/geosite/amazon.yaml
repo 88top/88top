@@ -17,8 +17,10 @@ payload:
     - +.kindle
     - +.imdb
     - +.aws
-    - +.wholefoodsmarket.com
-    - +.amazonsdi.com
+    - +.awstrust.com
+    - +.amazonpay.in
+    - +.aboutamazon.es
+    - +.aboutamazon.eu
     - +.aboutamazon.fr
     - +.aboutamazon.in
     - +.aboutamazon.it
@@ -33,19 +35,18 @@ payload:
     - +.amazon.ae
     - +.amazon.ca
     - +.amazon.cl
+    - +.wholeplanetfoundation.org
+    - +.wholekidsfoundation.org
+    - +.wholefoodsmarket.com
     - +.amazon.com
-    - +.amazon.de
+    - +.wholefoods.com
+    - +.wholecitiesfoundation.org
+    - +.wfm.com
     - +.pv-cdn.net
     - +.primevideo.tv
     - +.primevideo.org
     - +.primevideo.info
-    - +.primevideo.com
-    - +.primevideo.cc
-    - +.prime-video.com
-    - +.amazonvideo.com
-    - +.amazonvideo.cc
-    - +.amazonprimevideos.com
-    - +.aiv-cdn.net
+    - +.amazon.de
     - +.amazon.dev
     - +.amazon.eg
     - +.amazon.es
@@ -58,14 +59,14 @@ payload:
     - +.amazon.lu
     - +.amazon.nl
     - +.amazon.pl
-    - +.amazon.red
-    - +.awstrust.com
+    - +.amazonaws.biz
+    - +.amazon.sa
     - +.amazon.se
     - +.amazon.sg
     - +.amazonalexavoxcon.com
     - +.amazonauthorinsights.com
-    - +.amazonbusiness.org
-    - +.kindleoasis.us
+    - +.aesworkshops.com
+    - +.amazonbusinessblog.com
     - +.amazondevicesupport.com
     - +.amazonfctours.com
     - +.amazonianblog.com
@@ -74,8 +75,8 @@ payload:
     - +.amazonliterarypartnership.com
     - +.amazonlumberyard.wang
     - +.amazonpay.com
-    - +.amazonpay.in
-    - +.amazontrust.com
+    - +.amazonaws-china.com
+    - +.amazonsdi.com
     - +.amazonstudiosguilds.com
     - +.amazonvideodirect.com
     - +.amzn.asia
@@ -96,23 +97,15 @@ payload:
     - +.alexa.com
     - +.audible.com
     - +.createspace.com
-    - +.wfm.com
-    - +.wholecitiesfoundation.org
-    - +.wholefoods.com
-    - +.aboutamazon.es
-    - +.wholekidsfoundation.org
-    - +.wholeplanetfoundation.org
-    - +.kindleoasis.org
-    - +.amazonbusinessblog.com
-    - +.aboutamazon.eu
-    - +.amazon.sa
+    - +.amazontrust.com
+    - +.primevideo.com
     - +.ss2.us
-    - +.aboutamazon.de
+    - +.aboutamazon.com
     - +.awsbraket.com
     - +.thinkboxsoftware.com
-    - +.aesworkshops.com
-    - +.amazonaws-china.com
-    - +.amazonaws.biz
+    - +.amazonbusiness.org
+    - +.aboutamazon.de
+    - +.amazon.red
     - +.amazonaws.com
     - +.amazonaws.info
     - +.amazonaws.net
@@ -154,11 +147,11 @@ payload:
     - +.amzndns.com
     - +.amzndns.org
     - +.amzndns.net
-    - +.kindleoasis.jp
-    - +.kindleoasis.info
-    - +.kindleoasisnews.com
-    - +.kindle.jp
-    - +.aboutamazon.com
+    - +.primevideo.cc
+    - +.prime-video.com
+    - +.amazonvideo.com
+    - +.amazonvideo.cc
+    - +.amazonprimevideos.com
     - +.boxofficemojo.com
     - +.imdb.com
     - +.imdb.to
@@ -172,23 +165,30 @@ payload:
     - +.kindle.fr
     - +.kindleproject.com
     - +.kindle.in
-    - +.amazon.com.co
+    - +.kindle.jp
+    - +.kindleoasisnews.com
+    - +.kindleoasis.info
+    - +.kindleoasis.jp
+    - +.kindleoasis.org
+    - +.kindleoasis.us
+    - +.aiv-cdn.net
+    - +.amazon.com.mx
+    - +.kindle.co.jp
+    - +.aboutamazon.co.uk
+    - +.amzndns.co.uk
     - +.amazonaws.co.uk
+    - +.aboutamazon.com.au
+    - +.kindle.co.uk
     - +.amazon.com.tr
     - +.wholefoodsmarket.co.uk
-    - +.kindle.co.jp
-    - +.kindle.co.uk
-    - +.amzndns.co.uk
     - +.amazon.com.ng
-    - +.amazon.com.be
-    - +.amazon.com.mx
+    - +.amazon.com.co
     - +.amazon.com.br
+    - +.amazon.com.be
     - +.amazon.com.au
     - +.amazon.co.za
     - +.amazon.co.uk
     - +.amazon.co.jp
-    - +.aboutamazon.com.au
-    - +.aboutamazon.co.uk
     - +.aboutamazon.cn
     - +.alexafund.cn
     - +.alexafund.com.cn
