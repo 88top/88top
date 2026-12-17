@@ -40,7 +40,7 @@ const (
 
 // 业务错误(调用方按类型映射状态码)。
 var (
-	ErrNotFound = errors.New("订阅不存在")
+	ErrNotFound = errors.New("subscription not found")
 	// ErrNoLogin 已经不返回了(登录来源在 v0.1.500 前后补齐,错误改用 IsLoginError 判断)。
 	// 留著名是为了不让外面的调用方编译不过。
 	ErrNoLogin = errors.New("暂不支持账号登录来源的订阅")
@@ -75,10 +75,10 @@ type Record struct {
 	UpdatedAt   int64          `json:"updatedAt"`
 	Usage       *sub.Usage     `json:"usage"`
 	UserAgent   string         `json:"userAgent,omitempty"`
-	Account     map[string]any `json:"account"`
+	Account     map[string]any `json:"account,omitempty"`
 	Skipped     []sub.Skipped  `json:"skipped,omitempty"` // 最近一次解析没能导入的条目(前端不读,留给诊断)
 	// BandwidthCheck 是「定期带宽检查」(前端 bandwidthCheck)。只影响自动测速入队,不进 sing-box 配置。
-	BandwidthCheck bool `json:"bandwidthCheck,omitempty"`
+	BandwidthCheck bool `json:"bandwidthCheck"`
 	// FetchError 是最近一次建订阅时全部 URL 拉取失败的原因(0 节点占位记录)。
 	FetchError string `json:"fetchError,omitempty"`
 	// DirectWebsite / DirectSubscription / DirectNodes 是「官网直连」「订阅链接直连」「节点直连」:
@@ -91,7 +91,7 @@ type Record struct {
 	DirectNodes        *bool `json:"directNodes,omitempty"`
 	// KernelStale 是「本订阅有多少节点还没进已部署的内核配置」(上游 v0.1.499 的
 	// 「订阅节点尚未同步到内核」提示用)。不落盘,只在列表接口的响应里现算现给。
-	KernelStale int `json:"kernelStale,omitempty"`
+	KernelStale int `json:"kernelStale"`
 }
 
 // subsFile / nodesFile 是旧的落盘格式(main 早期版本)。
@@ -160,6 +160,72 @@ type Service struct {
 
 	wmu  sync.Mutex    // 护 wake
 	wake chan struct{} // 下一次写盘时关闭(见 revision.go)
+	vet  Vetter        // 内核节点校验;nil 表示不校验(测试/核心不可用)
+}
+
+// NodeRejection 是内核校验不认的节点及原因。
+type NodeRejection struct {
+	Tag   string
+	Error string
+}
+
+// Vetter 用 sing-box check 过滤内核不认的节点;unlocated 非空表示报错定位不到具体节点。
+type Vetter func(ctx context.Context, nodes []sub.Node) (rejected []NodeRejection, unlocated string, err error)
+
+// SetVetter 接上内核节点校验(启动装配时调用)。
+func (s *Service) SetVetter(v Vetter) { s.mu.Lock(); s.vet = v; s.mu.Unlock() }
+
+// vetApplied 过滤内核不认的节点并补进 skipped。对应上游 vetResolved:校验失败(核心不可用等)
+// 只记日志、不误删节点;返回 dropped 供 preview/save/refresh 写回 skipped。
+func (s *Service) vetApplied(ctx context.Context, ap *Applied) []sub.Skipped {
+	if s.vet == nil || len(ap.Nodes) == 0 {
+		return nil
+	}
+	rejected, unlocated, err := s.vet(ctx, ap.Nodes)
+	if err != nil {
+		s.log.Warn("内核检查节点没做成，先照常处理", "error", err)
+		return nil
+	}
+	if unlocated != "" {
+		s.log.Warn("内核检查节点时报错，认不出是哪个节点", "error", unlocated)
+	}
+	if len(rejected) == 0 {
+		return nil
+	}
+	bad := map[string]string{}
+	for _, r := range rejected {
+		if r.Tag != "" {
+			bad[r.Tag] = r.Error
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	kept := make([]sub.Node, 0, len(ap.Nodes))
+	dropped := make([]sub.Skipped, 0, len(bad))
+	for _, n := range ap.Nodes {
+		if msg, isBad := bad[n.Tag]; isBad {
+			name := n.OriginalTag
+			if name == "" {
+				name = n.Tag
+			}
+			if msg == "" {
+				msg = "内核校验未通过"
+			}
+			dropped = append(dropped, sub.Skipped{Name: name, Type: n.Type, Reason: sub.ReasonInvalid, Detail: msg})
+			continue
+		}
+		kept = append(kept, n)
+	}
+	ap.Nodes = kept
+	prev := make([]PreviewEntry, 0, len(ap.Preview))
+	for _, p := range ap.Preview {
+		if _, isBad := bad[p.NewTag]; !isBad {
+			prev = append(prev, p)
+		}
+	}
+	ap.Preview = prev
+	return dropped
 }
 
 // New 创建服务。fetch 为 nil 时用 sub.Fetch + 默认 HTTP 客户端。
@@ -236,8 +302,11 @@ func normalizeSource(s Source) (*resolved, error) {
 			continue
 		}
 		pu, err := url.Parse(u)
-		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Hostname() == "" {
-			return nil, bad("订阅地址必须是 http:// 或 https:// 开头的有效地址")
+		if err != nil || pu.Scheme == "" || pu.Hostname() == "" {
+			return nil, bad("invalid url")
+		}
+		if pu.Scheme != "http" && pu.Scheme != "https" {
+			return nil, bad("only http and https urls are supported")
 		}
 		seen[u] = true
 		r.entries = append(r.entries, URLEntry{URL: u, Enabled: e.Enabled})
@@ -246,7 +315,7 @@ func normalizeSource(s Source) (*resolved, error) {
 		}
 	}
 	if len(r.entries) == 0 {
-		return nil, bad("请填写订阅地址或粘贴节点内容")
+		return nil, bad("url or content is required")
 	}
 	if len(r.entries) > MaxURLs {
 		return nil, bad("订阅地址最多 %d 条", MaxURLs)
@@ -264,6 +333,9 @@ func (s *Service) load(ctx context.Context, r *resolved) (*sub.Result, *sub.Usag
 		res, err := sub.Parse([]byte(r.content))
 		if err == nil {
 			attachRates(res, r.rates)
+			if len(res.Nodes) == 0 {
+				return nil, nil, bad("%s", describeEmpty(res))
+			}
 		}
 		return res, nil, err
 	}
@@ -323,7 +395,7 @@ func describeEmpty(res *sub.Result) string {
 	for _, label := range order {
 		parts = append(parts, fmt.Sprintf("%d 个 %s", counts[label], label))
 	}
-	return fmt.Sprintf("订阅解析成功（%s 格式）,但节点都用不了:%s", format, strings.Join(parts, "、"))
+	return fmt.Sprintf("订阅解析成功（%s 格式）,但节点都用不了:%s。", format, strings.Join(parts, "、"))
 }
 
 func skipReasonLabel(s sub.Skipped) string {
@@ -334,9 +406,6 @@ func skipReasonLabel(s sub.Skipped) string {
 	case "unsupported-plugin":
 		return s.Detail + " 插件不支持"
 	case "invalid":
-		if s.Detail != "" {
-			return s.Detail
-		}
 		return "链接或字段写法不对"
 	default:
 		return "不支持这种协议"
@@ -366,7 +435,11 @@ func (s *Service) fetchAndParse(ctx context.Context, rawURL, ua string) (*sub.Fe
 		}
 		lastErr = err
 		if parseErr == nil {
-			parseErr = err
+			if errors.Is(err, sub.ErrEmpty) {
+				parseErr = sub.ErrUnrecognized
+			} else {
+				parseErr = err
+			}
 		}
 	}
 	if parseErr != nil {
@@ -374,9 +447,6 @@ func (s *Service) fetchAndParse(ctx context.Context, rawURL, ua string) (*sub.Fe
 	}
 	if lastErr == nil {
 		lastErr = sub.ErrNoNodes
-	}
-	if len(uas) > 1 && strings.Contains(lastErr.Error(), "HTTP ") {
-		return nil, nil, fmt.Errorf("试了 %d 个 UA:%w", len(uas), lastErr)
 	}
 	return nil, nil, lastErr
 }
@@ -682,10 +752,17 @@ func (s *Service) previewResolved(ctx context.Context, r *resolved, name string,
 	}
 	ap := apply(res.Nodes, parseRenameOpts(rename), name, nil)
 	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
+	dropped := s.vetApplied(ctx, &ap)
+	skipped := append(nonNilSkipped(res.Skipped), dropped...)
+	if len(ap.Nodes) == 0 && len(dropped) > 0 {
+		rc := *res
+		rc.Skipped = skipped
+		return nil, bad("%s", describeEmpty(&rc))
+	}
 	return &Preview{
-		Format: res.Format, Nodes: summaries(ap.Nodes), Skipped: nonNilSkipped(res.Skipped),
+		Format: res.Format, Nodes: summaries(ap.Nodes), Skipped: skipped,
 		Excluded: names(ap.Excluded), Disabled: names(ap.Disabled), Preview: ap.Preview,
-		Groups: []map[string]any{}, Usage: usage, Account: r.account,
+		Groups: groupNodesByRegion(ap.Nodes, ""), Usage: usage, Account: r.account,
 		DetectedNodeDNS: DetectNodeDNS(res.DNSHints),
 	}, nil
 }
@@ -754,7 +831,7 @@ type Input struct {
 func validateName(n string) (string, error) {
 	n = strings.TrimSpace(n)
 	if n == "" {
-		return "", bad("请填写订阅名称")
+		return "", bad("name is required")
 	}
 	if len([]rune(n)) > MaxNameLen {
 		return "", bad("订阅名称最多 %d 个字", MaxNameLen)
@@ -954,14 +1031,14 @@ func shareFetchError(raw string, err error) string {
 // Create 新增订阅:拉取并解析成功才保存(拉不下来时按 511 留 0 节点占位记录)。
 func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	if in.Name == nil {
-		return nil, bad("请填写订阅名称")
+		return nil, bad("name is required")
 	}
 	name, err := validateName(*in.Name)
 	if err != nil {
 		return nil, err
 	}
 	if in.Source == nil {
-		return nil, bad("请填写订阅地址或粘贴节点内容")
+		return nil, bad("url or content is required")
 	}
 	src := *in.Source
 	if in.UserAgent != nil {
@@ -1026,18 +1103,25 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 		return nil, err
 	}
 	ap := apply(res.Nodes, parseRenameOpts(in.Rename), name, takenTags(recs, nodes, ""))
+	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
+	dropped := s.vetApplied(ctx, &ap)
+	skipped := append(nonNilSkipped(res.Skipped), dropped...)
 	if len(ap.Nodes) == 0 {
+		if len(dropped) > 0 {
+			rc := *res
+			rc.Skipped = skipped
+			return nil, bad("%s", describeEmpty(&rc))
+		}
 		return nil, bad("过滤和禁用之后没有剩下可导入的节点")
 	}
 	if err := s.nameConflict(ap.Nodes, name, "save"); err != nil {
 		return nil, err
 	}
-	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
 	ts := s.now().UnixMilli()
 	rec := Record{
 		ID: newID(), Name: name, Enabled: true, Format: res.Format, NodeCount: len(ap.Nodes),
 		Rename: in.Rename, NodeDNS: in.NodeDNS, AutoUpdate: in.AutoUpdate,
-		CreatedAt: ts, UpdatedAt: ts, Usage: usage, UserAgent: r.ua, Skipped: res.Skipped,
+		CreatedAt: ts, UpdatedAt: ts, Usage: usage, UserAgent: r.ua, Skipped: skipped,
 	}
 	rec.NodeDNSAuto = nodeDNSIsAuto(in)
 	if in.Enabled != nil {
@@ -1055,7 +1139,7 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 		return nil, err
 	}
 	report(ctx, Progress{Stage: "applying"})
-	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(res.Skipped), Changed: rec.Enabled}, nil
+	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(skipped), Changed: rec.Enabled}, nil
 }
 
 func (rec *Record) setSource(r *resolved) {
@@ -1066,9 +1150,8 @@ func (rec *Record) setSource(r *resolved) {
 	rec.Account = accountMap(r.account)
 	if len(r.urls) > 0 {
 		rec.URL = r.urls[0]
-		if len(r.urls) > 1 {
-			rec.URLs = r.urls
-		}
+		// 462/511 在单 URL 时也返回 urls 数组;只有 url 没有 urls 会让旧读法缺字段。
+		rec.URLs = append([]string(nil), r.urls...)
 	}
 	if len(r.entries) > 0 {
 		rec.URLEntries = append([]URLEntry(nil), r.entries...)
@@ -1314,13 +1397,20 @@ func (s *Service) rebuild(ctx context.Context, rec *Record, recs []Record, nodes
 		return nil, err
 	}
 	ap := apply(res.Nodes, parseRenameOpts(rec.Rename), rec.Name, takenTags(recs, nodes, rec.ID))
+	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
+	dropped := s.vetApplied(ctx, &ap)
+	skipped := append(nonNilSkipped(res.Skipped), dropped...)
 	if len(ap.Nodes) == 0 {
+		if len(dropped) > 0 {
+			rc := *res
+			rc.Skipped = skipped
+			return nil, bad("%s", describeEmpty(&rc))
+		}
 		return nil, bad("过滤和禁用之后没有剩下可导入的节点")
 	}
-	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
 	rec.Format = res.Format
 	rec.NodeCount = len(ap.Nodes)
-	rec.Skipped = res.Skipped
+	rec.Skipped = skipped
 	if usage != nil {
 		rec.Usage = usage
 	}
@@ -1379,7 +1469,8 @@ func (s *Service) Delete(ctx context.Context, id string) (changed bool, err erro
 	}
 	i := indexOf(recs, id)
 	if i < 0 {
-		return false, ErrNotFound
+		// 511 的删除是幂等的：不存在的 id 也是成功、changed=false。
+		return false, nil
 	}
 	changed = recs[i].Enabled && len(nodes[id]) > 0
 	// 登录来源:订阅删了,凭据也一起删(上游 au 里 e.delRaw(La(t)))。
@@ -1406,7 +1497,7 @@ func (s *Service) Reorder(ctx context.Context, ids []string) ([]Record, bool, er
 		return nil, false, err
 	}
 	if len(ids) != len(recs) {
-		return nil, false, bad("排序列表必须包含全部订阅")
+		return nil, false, bad("ids must list every subscription exactly once")
 	}
 	byID := map[string]Record{}
 	for _, r := range recs {
@@ -1417,7 +1508,7 @@ func (s *Service) Reorder(ctx context.Context, ids []string) ([]Record, bool, er
 	for _, id := range ids {
 		r, ok := byID[id]
 		if !ok || seen[id] {
-			return nil, false, bad("排序列表里有未知或重复的订阅")
+			return nil, false, bad("ids must list every subscription exactly once")
 		}
 		seen[id] = true
 		out = append(out, r)

@@ -55,18 +55,20 @@ REPO=$(CDPATH= cd -- "$HERE/../.." && pwd)
 # shellcheck source=/dev/null
 . "$HERE/versions.env"
 
-# 内核版本/资产名/哈希全部从备份 release 现算(见 resolve-kernel-release.sh),versions.env
-# 里不再钉。解析一次后 export 下去:build-kernels.sh 和 build-geodata.sh 直接复用,
+# 内核版本/资产名/哈希从 kernels.lock.json 基线锁离线读取(见 resolve-kernel-release.sh),
+# versions.env 里不再钉。解析一次后 export 下去:build-kernels.sh 和 build-geodata.sh 直接复用,
 # 不会各算一遍 —— 也就不会出现「两个子任务解析到不同版本」。
 # shellcheck disable=SC2086
 _kv=$(sh "$HERE/resolve-kernel-release.sh" ${KERNEL_SOURCE_TAG:+--tag "$KERNEL_SOURCE_TAG"}) \
   || die "解析内核版本失败(先按 SOP 把新版备份到 $KERNEL_BACKUP_REPO?)"
 eval "$_kv"
 KERNEL_RESOLVED=1
-export KERNEL_RESOLVED OPENBOX_UPSTREAM KERNEL_SOURCE_TAG KERNEL_SOURCE_BASE \
+export KERNEL_RESOLVED OPENBOX_UPSTREAM KERNEL_SOURCE_TAG KERNEL_SOURCE_BASE KERNEL_MIRROR_TAG KERNEL_MIRROR_BASE \
   SINGBOX_VERSION SINGBOX_PATCH SINGBOX_BUILD_VERSION \
+  SINGBOX_UPSTREAM_REF SINGBOX_UPSTREAM_ASSET SINGBOX_UPSTREAM_URL SINGBOX_UPSTREAM_TOP SINGBOX_UPSTREAM_SHA256 SINGBOX_PATCHSET_SHA256 \
   SINGBOX_SOURCE_ASSET SINGBOX_SOURCE_TOP SINGBOX_SOURCE_SHA256 \
   MIHOMO_VERSION MIHOMO_PATCH MIHOMO_BUILD_VERSION \
+  MIHOMO_UPSTREAM_REF MIHOMO_UPSTREAM_ASSET MIHOMO_UPSTREAM_URL MIHOMO_UPSTREAM_TOP MIHOMO_UPSTREAM_SHA256 MIHOMO_PATCHSET_SHA256 \
   MIHOMO_SOURCE_ASSET MIHOMO_SOURCE_TOP MIHOMO_SOURCE_SHA256
 
 VERSION="${VERSION:-v1.1.0-local}"
@@ -185,7 +187,7 @@ if [ -n "$GEODATA_DIR" ] && [ -f "$GEODATA_DIR/COUNTS" ]; then
   python3 "$HERE/write-build-info.py" \
     --stage "$STAGE" --version "$VERSION" --arch "$ARCH" --built-at "$BUILT_AT" \
     --upstream "$OPENBOX_UPSTREAM" --geodata-ref "$GEO_REF" \
-    --kernel-repo "$KERNEL_BACKUP_REPO" --kernel-upstream-repo "$KERNEL_SOURCE_REPO" \
+    --kernel-repo "$KERNEL_BACKUP_REPO" --kernel-upstream-repo "SagerNet/sing-box / MetaCubeX/mihomo" \
     --kernel-release "v0.1.$OPENBOX_UPSTREAM" \
     --geodata-counts "$GEODATA_DIR/COUNTS" \
     || die "写 BUILD-INFO.json 失败"
@@ -193,7 +195,7 @@ else
   python3 "$HERE/write-build-info.py" \
     --stage "$STAGE" --version "$VERSION" --arch "$ARCH" --built-at "$BUILT_AT" \
     --upstream "$OPENBOX_UPSTREAM" --geodata-ref "$GEO_REF" \
-    --kernel-repo "$KERNEL_BACKUP_REPO" --kernel-upstream-repo "$KERNEL_SOURCE_REPO" \
+    --kernel-repo "$KERNEL_BACKUP_REPO" --kernel-upstream-repo "SagerNet/sing-box / MetaCubeX/mihomo" \
     --kernel-release "v0.1.$OPENBOX_UPSTREAM" \
     || die "写 BUILD-INFO.json 失败"
 fi

@@ -13,10 +13,10 @@ import "errors"
 
 // 订阅格式名,原样显示在前端预览里。
 const (
-	FormatLinks   = "links"    // 一行一个分享链接
-	FormatBase64  = "base64"   // 整份内容是 base64 编码的分享链接
-	FormatSingBox = "sing-box" // sing-box 配置的 outbounds
-	FormatClash   = "clash"    // Clash / Mihomo 的 proxies
+	FormatLinks   = "sharelink" // 一行一个分享链接
+	FormatBase64  = "sharelink" // 整份内容是 base64 编码的分享链接
+	FormatSingBox = "sing-box"  // sing-box 配置的 outbounds
+	FormatClash   = "clash"     // Clash / Mihomo 的 proxies
 )
 
 // 解析失败的原因,与前端 OpenboxSkippedNode.reason 一致。
@@ -33,7 +33,7 @@ var (
 	// ErrNoNodes 表示内容能读,但里面一个可用节点都没有。
 	ErrNoNodes = errors.New("订阅里没有可用的节点")
 	// ErrUnrecognized 表示内容既不是分享链接、base64、sing-box 配置,也不是 Clash 配置。
-	ErrUnrecognized = errors.New("无法识别订阅格式:既不是分享链接 / base64,也不是 sing-box 或 Clash 配置")
+	ErrUnrecognized = errors.New("无法识别订阅内容的格式（既不是 Clash YAML、sing-box JSON,也不是分享链接）。请确认订阅地址填的是订阅链接本身,而不是机场的网页地址。")
 )
 
 // Node 是一个解析好的节点。

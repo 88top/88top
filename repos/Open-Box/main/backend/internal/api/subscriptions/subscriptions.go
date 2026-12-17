@@ -3,6 +3,9 @@ package subscriptions
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -24,11 +27,24 @@ type DeployedNodesFunc func(ctx context.Context) (map[string]struct{}, error)
 // 面板据此提示「已保存」而不是「已生效」。为空 = 判断不了,退回只看 pending。
 type RuntimeFunc func(ctx context.Context) (running bool, deployed bool)
 
+// ApplyResult 是一次在线热更新(hotapply.Service.RunNow)的返回摘要;对齐 462 的 appliedSummary + 511 增量。
+type ApplyResult struct {
+	OK      bool
+	Changed int
+	Skipped string
+	Message string
+}
+
+// ApplyFunc 把此刻的节点在线换进内核(不重启内核)。异步攒批之外,订阅动作在返回前同步跑一轮,
+// 让刷新响应带着真实的 applied.changed/ok,与 462 applyIfChanged / 511 口径一致。
+type ApplyFunc func(ctx context.Context) ApplyResult
+
 // Deps 是本分组的依赖。
 type Deps struct {
 	Subs    *subs.Service
 	Pending PendingFunc // 为空 = 保存 / 刷新的返回里不带 applied
 	Runtime RuntimeFunc // 为空 = applied 里不带 skipped
+	Apply   ApplyFunc   // 为空 = 不在这里同步在线更新(只有单测/未装配时)
 	// DeployedNodes 返回已部署配置里的节点名集合;为空时列表接口不算 kernelStale。
 	DeployedNodes DeployedNodesFunc
 	// UpdatesWait 是 updates 长轮询最长挂多久,0 = 20 秒(面板那边 25 秒没回就掐掉重来)。
@@ -39,17 +55,21 @@ type handlers struct {
 	s        *subs.Service
 	pending  PendingFunc
 	runtime  RuntimeFunc
+	apply    ApplyFunc
 	deployed DeployedNodesFunc
 	wait     time.Duration
 }
 
 // applied 是保存 / 刷新之后「内核用上没有」:订阅的动作从不自动重启内核(重启会断开连接,什么时候重启由
-// 用户决定),所以节点变了而内核在跑时 ok=false、pendingRestart.pending=true,面板据此提示「重启内核后生效」。
+// 用户决定)。节点变了先同步做一次在线更新:RunNow 成功 ok=true、changed 是换了的出站数;失败 ok=false、
+// message 写原因。pendingRestart 是最终仍在等重启的原因(511 增量),面板按它提示「重启内核后生效」。
 // skipped 表示「连核心里都还没这份配置」:not-running(内核没在跑)/ not-deployed(还没有已部署配置),
 // 这时面板只说「已保存」。
 type applied struct {
 	OK             bool           `json:"ok"`
+	Changed        int            `json:"changed"`
 	Skipped        string         `json:"skipped,omitempty"`
+	Message        string         `json:"message,omitempty"`
 	PendingRestart pendingRestart `json:"pendingRestart"`
 }
 
@@ -79,19 +99,31 @@ func (h *handlers) withApplied(ctx context.Context, res *subs.SaveResult) any {
 			return saved{SaveResult: *res, Applied: &applied{OK: false, Skipped: skip}}
 		}
 	}
-	if h.pending == nil {
-		return res
+	pending, reasons := false, []string{}
+	ap := applied{OK: true}
+	if h.apply != nil {
+		// 462:订阅动作返回前 applyIfChanged → applyNow(在线换出站,不重启内核);
+		// 这样才能把本次是否换了节点、换成功没有如实告诉面板,而不是先回成功再由后台补失败。
+		r := h.apply(ctx)
+		ap.OK, ap.Changed, ap.Skipped, ap.Message = r.OK, r.Changed, r.Skipped, r.Message
 	}
-	pending, reasons := h.pending(ctx)
-	if reasons == nil {
-		reasons = []string{}
+	if h.pending != nil {
+		pending, reasons = h.pending(ctx)
+		if reasons == nil {
+			reasons = []string{}
+		}
 	}
-	return saved{SaveResult: *res, Applied: &applied{OK: !pending, PendingRestart: pendingRestart{Pending: pending, Reasons: reasons}}}
+	if h.apply == nil {
+		// 单测 / 未接热更新时保持旧口径:没有在线应用就不算 ok。
+		ap.OK = !pending
+	}
+	ap.PendingRestart = pendingRestart{Pending: pending, Reasons: reasons}
+	return saved{SaveResult: *res, Applied: &ap}
 }
 
 // Register 把本分组的接口挂到 mux 上。字面路径(preview / login / node-share / order)比 {id} 优先。
 func Register(mux *http.ServeMux, d Deps) {
-	h := &handlers{s: d.Subs, pending: d.Pending, runtime: d.Runtime, deployed: d.DeployedNodes, wait: d.UpdatesWait}
+	h := &handlers{s: d.Subs, pending: d.Pending, runtime: d.Runtime, apply: d.Apply, deployed: d.DeployedNodes, wait: d.UpdatesWait}
 	if h.wait <= 0 {
 		h.wait = 20 * time.Second
 	}
@@ -111,8 +143,20 @@ func Register(mux *http.ServeMux, d Deps) {
 
 // decode 读请求体为 JSON 对象。字段逐个检查(parse),这样能区分「没传」和「传了 null」。
 func decode(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	dec := json.NewDecoder(r.Body)
 	var raw map[string]any
-	if !httpx.DecodeJSON(w, r, &raw, maxBody) {
+	if err := dec.Decode(&raw); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return nil, false
+		}
+		httpx.Error(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		httpx.Error(w, http.StatusBadRequest, "trailing data")
 		return nil, false
 	}
 	if raw == nil {
@@ -154,16 +198,20 @@ func parse(w http.ResponseWriter, raw map[string]any) (subs.Input, subs.Source, 
 	}
 	var in subs.Input
 	var src subs.Source
-	for _, k := range []string{"name", "url", "content", "userAgent", "loginId"} {
-		if _, ok := str(raw, k); !ok {
-			return fail(k + " 必须是字符串")
+	// 511 的预览/创建接口对非字符串的可选字段按「没传」处理(如 url:123 / name:123)，
+	// 不在字段类型上返回 400；真正缺失必填项时由 normalizeSource / Create 报对应文案。
+	optStr := func(k string) *string {
+		v, ok := raw[k].(string)
+		if !ok {
+			return nil
 		}
+		return &v
 	}
-	in.Name, _ = str(raw, "name")
-	u, _ := str(raw, "url")
-	c, _ := str(raw, "content")
-	ua, _ := str(raw, "userAgent")
-	lid, _ := str(raw, "loginId")
+	in.Name = optStr("name")
+	u := optStr("url")
+	c := optStr("content")
+	ua := optStr("userAgent")
+	lid := optStr("loginId")
 	if u != nil {
 		src.URL = *u
 	}
@@ -284,6 +332,33 @@ func (h *handlers) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.fillKernelStale(r.Context(), recs)
+	// 511 的 GET /subscriptions 始终把三个直连开关序列化成显式布尔值(true=默认开)。
+	// main 的 Record 用指针保存「未设置」，这里在响应副本上补成 true，匹配 511。
+	for i := range recs {
+		if len(recs[i].URLs) == 0 {
+			if len(recs[i].URLEntries) > 0 {
+				for _, e := range recs[i].URLEntries {
+					if e.Enabled {
+						recs[i].URLs = append(recs[i].URLs, e.URL)
+					}
+				}
+			} else if recs[i].URL != "" {
+				recs[i].URLs = []string{recs[i].URL}
+			}
+		}
+		if recs[i].DirectWebsite == nil {
+			v := true
+			recs[i].DirectWebsite = &v
+		}
+		if recs[i].DirectSubscription == nil {
+			v := true
+			recs[i].DirectSubscription = &v
+		}
+		if recs[i].DirectNodes == nil {
+			v := true
+			recs[i].DirectNodes = &v
+		}
+	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"subscriptions": recs})
 }
 
@@ -341,16 +416,73 @@ func (h *handlers) create(w http.ResponseWriter, r *http.Request) {
 	st.result(h.withApplied(r.Context(), res))
 }
 
+func parsePreview(raw map[string]any) (subs.Input, subs.Source) {
+	var in subs.Input
+	var src subs.Source
+	optStr := func(k string) *string {
+		if v, ok := raw[k].(string); ok {
+			return &v
+		}
+		return nil
+	}
+	in.Name = optStr("name")
+	if u := optStr("url"); u != nil {
+		src.URL = *u
+	}
+	if c := optStr("content"); c != nil {
+		src.Content = *c
+	}
+	if ua := optStr("userAgent"); ua != nil {
+		src.UserAgent = *ua
+		in.UserAgent = ua
+	}
+	if lid := optStr("loginId"); lid != nil {
+		src.LoginID = *lid
+	}
+	// 511 preview:content 优先；可选字段类型不对时按没传处理，不做写入校验。
+	if src.Content == "" {
+		if a, ok := raw["urls"].([]any); ok {
+			for _, e := range a {
+				if u, ok := e.(string); ok {
+					src.URLs = append(src.URLs, u)
+				}
+			}
+		}
+		if a, ok := raw["urlEntries"].([]any); ok {
+			for _, e := range a {
+				m, ok := e.(map[string]any)
+				if !ok {
+					continue
+				}
+				u, ok := m["url"].(string)
+				if !ok {
+					continue
+				}
+				en := true
+				if b, ok := m["enabled"].(bool); ok {
+					en = b
+				}
+				src.URLEntries = append(src.URLEntries, subs.URLEntry{URL: u, Enabled: en})
+			}
+		}
+	}
+	if m, ok := raw["renameOptions"].(map[string]any); ok {
+		in.Rename = m
+	}
+	if src.URL != "" || len(src.URLs) > 0 || len(src.URLEntries) > 0 || src.Content != "" || src.LoginID != "" {
+		cp := src
+		in.Source = &cp
+	}
+	return in, src
+}
+
 func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
 	httpx.NoStore(w)
 	raw, ok := decode(w, r)
 	if !ok {
 		return
 	}
-	in, src, ok := parse(w, raw)
-	if !ok {
-		return
-	}
+	in, src := parsePreview(raw)
 	name := ""
 	if in.Name != nil {
 		name = *in.Name
@@ -467,13 +599,25 @@ func (h *handlers) delete(w http.ResponseWriter, r *http.Request) {
 
 func (h *handlers) order(w http.ResponseWriter, r *http.Request) {
 	httpx.NoStore(w)
-	var req struct {
-		IDs []string `json:"ids"`
-	}
-	if !httpx.DecodeJSON(w, r, &req, 1<<20) {
+	raw, ok := decode(w, r)
+	if !ok {
 		return
 	}
-	recs, changed, err := h.s.Reorder(r.Context(), req.IDs)
+	arr, isArr := raw["ids"].([]any)
+	if !isArr {
+		httpx.Error(w, http.StatusBadRequest, "ids must be an array of strings")
+		return
+	}
+	ids := make([]string, 0, len(arr))
+	for _, e := range arr {
+		s, isStr := e.(string)
+		if !isStr {
+			httpx.Error(w, http.StatusBadRequest, "ids must be an array of strings")
+			return
+		}
+		ids = append(ids, s)
+	}
+	recs, changed, err := h.s.Reorder(r.Context(), ids)
 	if err != nil {
 		h.fail(w, err, "排序失败")
 		return

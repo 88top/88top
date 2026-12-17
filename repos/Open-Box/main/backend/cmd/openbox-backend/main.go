@@ -124,6 +124,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/singbox"
 	"github.com/timeflysoon/Open-Box/backend/internal/sitelatency"
 	"github.com/timeflysoon/Open-Box/backend/internal/store"
+	subpkg "github.com/timeflysoon/Open-Box/backend/internal/sub"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
 	"github.com/timeflysoon/Open-Box/backend/internal/subshare"
 	"github.com/timeflysoon/Open-Box/backend/internal/sysres"
@@ -820,6 +821,39 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		coreClient = core.New(cfg.Core)
 		genCore = coreClient
 	}
+	if coreClient != nil && cfg.SingBox != "" {
+		subsSvc.SetVetter(func(ctx context.Context, nodes []subpkg.Node) ([]subs.NodeRejection, string, error) {
+			var out struct {
+				Outbounds []map[string]any `json:"outbounds"`
+				Endpoints []map[string]any `json:"endpoints"`
+				Rejected  []struct {
+					Tag   string `json:"tag"`
+					Error string `json:"error"`
+				} `json:"rejected"`
+			}
+			if err := coreClient.CallInto(ctx, "emitOutbounds", []any{nodes}, &out); err != nil {
+				return nil, "", err
+			}
+			rej := make([]subs.NodeRejection, 0, len(out.Rejected))
+			for _, r := range out.Rejected {
+				rej = append(rej, subs.NodeRejection{Tag: r.Tag, Error: r.Error})
+			}
+			ob := make([]any, 0, len(out.Outbounds))
+			for _, m := range out.Outbounds {
+				ob = append(ob, m)
+			}
+			ep := make([]any, 0, len(out.Endpoints))
+			for _, m := range out.Endpoints {
+				ep = append(ep, m)
+			}
+			cfgMap := map[string]any{"outbounds": ob, "endpoints": ep}
+			kr, unlocated := singbox.KernelRejectedNodes(ctx, cfg.SingBox, cfg.ConfigDir, cfgMap)
+			for _, r := range kr {
+				rej = append(rej, subs.NodeRejection{Tag: r.Tag, Error: r.Error})
+			}
+			return rej, unlocated, nil
+		})
+	}
 	gen := singbox.NewGenerator(genCore, st, profileSvc, groupsSvc, subsSvc,
 		singbox.System{
 			Resolvers:    func() []string { return system.ReadResolvers("/etc/resolv.conf") },
@@ -878,6 +912,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Taker: takeover,
 		Mode:  dnssync.ModeFromProfile(profileSvc.Get),
 		Log:   log,
+		// 接管里的 dnsmasq restart 只等 procd 受理;等 127.0.0.1:53 能应答再让切换响应返回,
+		// 否则用户切完立刻点「刷新订阅」会报无法解析域名(511 上不会)。
+		Ready: func(ctx context.Context) error {
+			return system.WaitLocalDNSReady(ctx, "127.0.0.1:53", 5*time.Second)
+		},
 	}
 	initdDNS := &system.InitdDNSState{ConfigDir: cfg.ConfigDir, DataDir: cfg.DataDir}
 	if initKind == system.InitOpenWrt {
@@ -1005,7 +1044,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		}
 		return out, nil
 	}
-	subsapi.Register(srv.Mux(), subsapi.Deps{Subs: subsSvc, Pending: pendingRestart, Runtime: subsRuntime, DeployedNodes: deployedNodes})
+	subsapi.Register(srv.Mux(), subsapi.Deps{
+		Subs: subsSvc, Pending: pendingRestart, Runtime: subsRuntime,
+		// 462 applyIfChanged → applyNow:订阅动作改到节点池时,返回前同步做一轮在线换出站(不重启内核)。
+		Apply: func(ctx context.Context) subsapi.ApplyResult {
+			r := hotSvc.RunNow(ctx)
+			return subsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+		},
+		DeployedNodes: deployedNodes,
+	})
 
 	// 节点测速和 DNS 上游测试共用的临时目录:临时配置放在数据目录下的 tmp(0700),用完即删
 	probeDir := filepath.Join(cfg.DataDir, "tmp")
@@ -1772,15 +1819,17 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 交给重启(见 hotapply.MihomoSwap 的说明)。
 	hotSvc.Mihomo = &hotapply.MihomoSwap{
 		ConfigFile: cfg.MihomoConfigFile(),
-		HotFile:    filepath.Join(cfg.ConfigDir, "mihomo.hot.yaml"),
-		Build:      mihomoBuilder.BuildMihomo,
-		Parse:      mihomo.ParseYAML,
-		Marshal:    mihomo.MarshalYAML,
+		// mihomo 只允许加载 -d 工作目录(/data/mihomo)或 SAFE_PATHS 内的文件;放在 etc/ 会被它的
+		// 路径校验直接拒绝(HTTP 400 path is not subpath ...),刷新订阅就永远留下「待重启」。
+		HotFile: filepath.Join(cfg.MihomoHome(), "mihomo.hot.yaml"),
+		Build:   mihomoBuilder.BuildMihomo,
+		Parse:   mihomo.ParseYAML,
+		Marshal: mihomo.MarshalYAML,
 		WriteConfig: func(data []byte) error {
 			return store.WriteFileAtomic(cfg.MihomoConfigFile(), data, 0o600)
 		},
 		WriteHot: func(data []byte) error {
-			return store.WriteFileAtomic(filepath.Join(cfg.ConfigDir, "mihomo.hot.yaml"), data, 0o600)
+			return store.WriteFileAtomic(filepath.Join(cfg.MihomoHome(), "mihomo.hot.yaml"), data, 0o600)
 		},
 		Controller: func() (string, string, error) {
 			return mihomo.ControllerFromFile(cfg.MihomoConfigFile())

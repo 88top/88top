@@ -56,20 +56,16 @@ func (d Deps) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(err.Error()))
 		default:
-			// 与上游 v0.1.509 逐字一致:纯文本 "subscription share not found"(404,28 字节含换行)
-			http.Error(w, "subscription share not found", http.StatusNotFound)
+			// 511 实测:纯文本 "subscription share not found"(404,28 字节,无换行)
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("subscription share not found"))
 		}
 		return
 	}
 	if r.Method == http.MethodHead {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", res.ContentType)
-		if res.ETag != "" {
-			w.Header().Set("ETag", res.ETag)
-		}
-		if res.Userinfo != "" {
-			w.Header().Set("Subscription-Userinfo", res.Userinfo)
-		}
 		w.WriteHeader(http.StatusOK)
 		return
 	}

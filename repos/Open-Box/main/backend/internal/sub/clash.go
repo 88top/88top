@@ -190,12 +190,23 @@ func clashNode(m map[string]any) (*Node, *Skipped) {
 		fields, err = clashTUIC(m)
 	case "anytls":
 		fields, err = clashAnyTLS(m)
+	case "wireguard":
+		fields = clashWireguard(m)
 	case "socks5", "socks":
+		if v, ok := cbool(m, "tls"); ok && v {
+			return nil, skip(ReasonInvalid, "socks5 over tls unsupported")
+		}
 		nodeType = "socks"
 		fields = clashAuth(m)
 	case "http":
 		fields = clashAuth(m)
-		if tls := clashTLS(m, false, false, false); tls != nil {
+		if v, ok := cbool(m, "tls"); ok && v {
+			tls := map[string]any{"enabled": true}
+			if sni := cstr(m, "sni", "servername"); sni != "" {
+				tls["server_name"] = sni
+			} else if server := cstr(m, "server"); server != "" {
+				tls["server_name"] = server
+			}
 			fields["tls"] = tls
 		}
 	default:
@@ -244,14 +255,25 @@ func clashTLS(m map[string]any, on, fixed, quic bool) map[string]any {
 		return nil
 	}
 	tls := map[string]any{"enabled": true}
-	if sni := cstr(m, "servername", "sni"); sni != "" {
+	sni := cstr(m, "servername", "sni")
+	if sni == "" {
+		if tr, err := clashTransport(m); err == nil {
+			if h := clashHeaders(cmap(tr, "headers")); h != nil {
+				sni = cstr(h, "Host", "host")
+			}
+		}
+	}
+	if sni != "" {
 		tls["server_name"] = sni
 	}
 	if a := clist(m, "alpn"); len(a) > 0 {
 		tls["alpn"] = toAny(a)
 	}
-	if fp := cstr(m, "client-fingerprint"); fp != "" && fp != "none" && !quic {
-		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+	if v, ok := cbool(m, "skip-cert-verify"); ok && v {
+		tls["insecure"] = true
+	}
+	if fp := cstr(m, "client-fingerprint"); fp != "" && fp != "none" {
+		tls["utls"] = map[string]any{"enabled": true, "fingerprint": normalizeUtlsFingerprint(fp)}
 	}
 	if reality != nil {
 		r := map[string]any{"enabled": true}
@@ -259,10 +281,16 @@ func clashTLS(m map[string]any, on, fixed, quic bool) map[string]any {
 			r["public_key"] = pk
 		}
 		if sid := cstr(reality, "short-id"); sid != "" {
-			r["short_id"] = sid
+			if norm, ok := normalizeRealityShortID(sid); ok {
+				r["short_id"] = norm
+			}
 		}
 		tls["reality"] = r
+		if _, ok := tls["utls"]; !ok {
+			tls["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
+		}
 	}
+	_ = quic
 	return tls
 }
 
@@ -339,24 +367,21 @@ func clashTransport(m map[string]any) (map[string]any, error) {
 			t["service_name"] = s
 		}
 		return t, nil
-	case "h2":
+	case "h2", "http":
 		o := cmap(m, "h2-opts")
+		if o == nil {
+			o = cmap(m, "http-opts")
+		}
 		t := map[string]any{"type": "http"}
+		// 462 buildClashTransport: h2/http 的 host 只取第一个，并写成 headers.Host 供 TLS 兜底。
+		host := ""
 		if h := clist(o, "host"); len(h) > 0 {
-			t["host"] = toAny(h)
+			host = h[0]
+		} else if h := clist(cmap(o, "headers"), "Host"); len(h) > 0 {
+			host = h[0]
 		}
-		if p := cstr(o, "path"); p != "" {
-			t["path"] = p
-		}
-		return t, nil
-	case "http":
-		o := cmap(m, "http-opts")
-		t := map[string]any{"type": "http"}
-		headers := clashHeaders(cmap(o, "headers"))
-		if h := clist(cmap(o, "headers"), "Host"); len(h) > 0 {
-			t["host"] = toAny(h)
-		} else if h := headerFold(headers, "Host"); h != "" {
-			t["host"] = []any{h}
+		if host != "" {
+			t["headers"] = map[string]any{"Host": host}
 		}
 		if p := clist(o, "path"); len(p) > 0 {
 			t["path"] = p[0]
@@ -365,6 +390,8 @@ func clashTransport(m map[string]any) (map[string]any, error) {
 			t["method"] = me
 		}
 		return t, nil
+	case "httpupgrade", "quic":
+		return map[string]any{"type": network}, nil
 	}
 	return nil, &unsupportedError{reason: ReasonUnsupportedTransport, detail: network}
 }
@@ -383,13 +410,15 @@ func clashSS(m map[string]any) (map[string]any, error) {
 	case "":
 	case "obfs", "obfs-local", "simple-obfs":
 		f["plugin"] = "obfs-local"
-		if mode := cstr(opts, "mode"); mode != "" {
-			po := "obfs=" + mode
-			if h := cstr(opts, "host"); h != "" {
-				po += ";obfs-host=" + h
-			}
-			f["plugin_opts"] = po
+		mode := cstr(opts, "mode")
+		if mode == "" {
+			mode = "http"
 		}
+		po := "obfs=" + mode
+		if h := cstr(opts, "host"); h != "" {
+			po += ";obfs-host=" + h
+		}
+		f["plugin_opts"] = po
 	case "v2ray-plugin":
 		f["plugin"] = "v2ray-plugin"
 		mode := cstr(opts, "mode")
@@ -406,6 +435,11 @@ func clashSS(m map[string]any) (map[string]any, error) {
 		if p := cstr(opts, "path"); p != "" {
 			po += ";path=" + p
 		}
+		if v, ok := opts["mux"]; ok {
+			if b, isBool := v.(bool); (isBool && !b) || fmt.Sprint(v) == "0" || fmt.Sprint(v) == "false" {
+				po += ";mux=0"
+			}
+		}
 		f["plugin_opts"] = po
 	default:
 		return nil, &unsupportedError{reason: ReasonUnsupportedPlugin, detail: plugin}
@@ -420,8 +454,9 @@ func clashVMess(m map[string]any) (map[string]any, error) {
 	}
 	alter, _ := strconv.Atoi(cstr(m, "alterId", "alter-id", "alter_id"))
 	f := map[string]any{"uuid": id, "alter_id": alter}
-	if sc := cstr(m, "cipher"); sc != "" {
-		f["security"] = sc
+	f["security"] = cstr(m, "cipher")
+	if f["security"] == "" {
+		f["security"] = "auto"
 	}
 	if err := clashStream(m, f, false); err != nil {
 		return nil, err
@@ -438,7 +473,7 @@ func clashVLESS(m map[string]any) (map[string]any, error) {
 		return nil, &unsupportedError{reason: ReasonUnsupportedType, detail: "vless encryption"}
 	}
 	f := map[string]any{"uuid": id}
-	if flow := cstr(m, "flow"); flow != "" {
+	if flow := normalizeVlessFlow(cstr(m, "flow")); flow != "" {
 		f["flow"] = flow
 	}
 	if err := clashStream(m, f, false); err != nil {
@@ -488,13 +523,35 @@ func clashHysteria2(m map[string]any) (map[string]any, error) {
 		}
 		f["obfs"] = obfs
 	}
-	if ports := cstr(m, "ports", "mport"); ports != "" {
+	if ports := normalizeHopPorts(cstr(m, "ports", "mport")); len(ports) > 0 {
 		f["server_ports"] = ports
-		if iv := cstr(m, "hop-interval"); iv != "" {
+		if iv := normalizeHopInterval(cstr(m, "hop-interval")); iv != "" {
 			f["hop_interval"] = iv
 		}
 	}
 	return f, nil
+}
+
+func clashWireguard(m map[string]any) map[string]any {
+	f := map[string]any{}
+	if v := cstr(m, "private-key", "private_key"); v != "" {
+		f["private_key"] = v
+	}
+	if v := cstr(m, "public-key", "public_key"); v != "" {
+		f["peer_public_key"] = v
+	}
+	addrs := []any{}
+	if v := cstr(m, "ip", "ipv4"); v != "" {
+		addrs = append(addrs, v)
+	}
+	if v := cstr(m, "ipv6"); v != "" {
+		addrs = append(addrs, v)
+	}
+	f["local_address"] = addrs
+	if v := cstr(m, "preshared-key", "pre-shared-key", "preshared_key"); v != "" {
+		f["pre_shared_key"] = v
+	}
+	return f
 }
 
 func clashTUIC(m map[string]any) (map[string]any, error) {

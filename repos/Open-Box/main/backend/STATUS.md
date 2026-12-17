@@ -11,25 +11,49 @@
 - 脚本行尾：仓库无跟踪 CRLF，已补显式 LF 规则与打包/CI 门禁；路由器 `/root/install.sh` 的 `\r` 来源未确认。README 的 liandu raw/mirror 均 0 CR、与 HEAD 仅差仓库名 4 字节。
 - 阶段二：`backend/docs/RECONCILE-511.md`；清单 `backend/docs/CHECKLIST-511.md`，读完并登记 3,564/3,564；已对账 8,832/8,832（511 静态 3,474/3,474，462 语义 5,358/5,358）；对账表差异/缺失 **0**，`[ ]` **0**；需真机验证项 **0**。只剩 Docker 运行时因环境没有 docker 无法验收，见「已知限制」。
 
+### 2026-12-17 内核基线钉死 v0.1.511
+- 按维护者取舍：main 发布/CI 默认内核以 `v0.1.511` 为基线源码；批次 5 删除业务优先后当前补丁版本为 sing-box `1.14.4-openbox-69`、mihomo `v1.19.34-openbox.30`，不再自动取备份仓最新 `v0.1.*`。
+- 唯一锁清单：`scripts/kernels/kernels.lock.json`（版本/资产/来源 URL/SHA256/顶层目录 + 官方上游源码登记）；`resolve-kernel-release.sh` 默认离线读锁；`check-upstream` 仍报告上游最新但 `kernel_ref`/资产指向锁定基线。详见 `backend/docs/KERNEL-LOCK.md`。
+- 批次 0（已完成，2026-12-17）：固定 Release `mihomo_sing-box`（pre-release）已建；新增 `.github/workflows/kernel-sources.yml`，从锁读取并镜像官方 `sing-box v1.14.4` / `mihomo v1.19.34` 源码包，同名资产不覆盖；`scripts/kernels/{sing-box,mihomo}` 目录与 `*.patch/*.diff/*.series` LF 规则已加。工作流 run #2 成功，两官方包已上传固定 Release，从自有 Release 下载复算 SHA256 与锁一致（`0958ccd2…` / `e3284a44…`），可进入批次 1。
+- 批次 1（已完成，2026-12-17）：`scripts/kernels/sing-box/` 迁入 184 个补丁集文件；`versions.sh`/`prepare-source.sh` 改从自有固定 Release 读取官方源码并保留 Go 1.25.5/标签固定；新增共享 `scripts/kernels/lib/compare-trees.py`、`compare-rules.txt`、`scripts/kernels/sing-box/verify-replay.sh` 与路径触发的 `.github/workflows/kernels-replay.yml`。本地实际重放对 511 基线 2383/2383 文件一致（缺失 0、多出 0、变更 0）；GitHub Actions `Kernel replay` 与 `Backend` CI 均成功。
+- 批次 2（已完成，2026-12-17）：`scripts/kernels/mihomo/overlay/` 迁入 48 个新增非 `.orig` 文件；`patches/series` + `0001-openbox-main.patch` 覆盖 70 个被修改官方文件（含 `go.mod`/`go.sum`）；丢弃 6 个 `.orig`；新增 `scripts/kernels/mihomo/verify-replay.sh` 并扩展 `.github/workflows/kernels-replay.yml` 的 mihomo job/路径。本地重放与 511 `openbox.29` 主模块 1098/1098 文件一致（排除 `deps/**`、`.orig`，缺失/多出/变更 0）；GitHub Actions `Kernel replay`（mihomo + sing-box）与 `Backend` CI 均成功。
+- 批次 3（已完成，2026-12-17）：`scripts/kernels/mihomo/deps/baselines.json` 记录官方 `v1.19.34 go.mod` 四个依赖版本与 sum；四个 deps 各有 overlay（1 个新增测试）+ 独立补丁（修改 6/1/1/2 个文件）+ series；`verify-replay.sh` 扩展为校验模块版本/sum、重放完整树；本地全树 1482/1482 文件一致（排除 6 个 `.orig`，缺失/多出/变更 0）；`kernels-replay.yml` mihomo job 加 Go 1.26.11 与模块缓存；GitHub Actions `Kernel replay`（mihomo + sing-box）与 `Backend` CI 均成功。
+- 批次 4（已完成，2026-12-17）：锁升 schema 3，新增 `upstream_ref`/`patchset_sha256`；新增 `scripts/kernels/lib/patchset-hash.py` 并接入 resolver 与 Kernel replay CI 校验；`build-kernels.sh` 切到官方固定 Release 源包 + sing-box `prepare-source.sh` / mihomo `prepare-source.sh` 重放，本地 amd64 实编两个内核成功；`kernel-fingerprint.sh` 与缓存键计入补丁集哈希；BUILD-INFO（单内核 + 包根）增加 `upstream_ref`/`patchset_sha256`/官方 `upstream_repo`；`check-upstream` 两边都盯（作者 v0.1.518 + 官方 sing-box v1.14.9 / mihomo v1.19.35 仅提示）。新增确定性整树打包与 `publish-kernel-sources` 工作流，成功上传 sing-box `0fd481d1…9d1b` / mihomo `bd30b944…a176` 到固定 Release，`kernels[].url`/SHA 已切换，重放脚本本地复验通过；`Kernel replay`/`Backend` CI 成功。
+- 原 `v0.1.516` 内核（openbox-70/.31）与 `.5` 不同，已造成 mihomo SAFE_PATHS/热配置路径行为差异；基于 511 的结论必须在 511 内核上重新跑矩阵确认。
+- 批次 6（拆分与本地重放完成，待 publish/CI）：mihomo 主补丁拆为 8 个主题补丁，重放树与批次 5 整树 1479/1479 一致；版本升 `v1.19.34-openbox.32`，整树源码 SHA256 `ba731b0b…093b`，Linux 交叉编译通过。
+- 批次 5（2026-12-18，内核层与真机抽样回归完成）：删除内核业务优选（例外 C 内核层），sing-box 与 mihomo 补丁集/overlay 中业务优选代码与挂钩清零，`ipTypeBusiness` 保留；C 全范围扫描确认 panel/backend/core 无活跃功能，仅留旧库字段丢弃/忽略测试与例外清单配置；生成器实测输出无相关字段。版本升至 `1.14.4-openbox-69` / `v1.19.34-openbox.30`，确定性整树源码 `1635d5cc…fb74` / `741480c5…f52d` 已由 `publish-kernel-sources` 上传固定 Release；本地 sing-box 受影响包测试与 mihomo Linux 交叉编译通过，`verify-replay.sh` 对照锁定资产 2380/2380、1479/1479 一致。
+
+### 2026-12-17 订阅管理专项补齐（0064–0069）
+
+- **公开分享输出对齐 511**（`0064`/`0066`）：Clash/sing-box 输出补齐 TLS/SNI/insecure/uTLS/REALITY/transport/ss 插件/hysteria2 端口跳跃/wireguard endpoint；`format`/UA 规则、base64 语义、响应头与 `.5` 实测一致（无 ETag / 304 / Subscription-Userinfo）。
+- **解析与内核 vetting**（`0065`）：分享链接 `format=sharelink`、socks4/4a、HTTP 行按 unsupported-type、跳过 `//` 注释、VMess/Clash/Hysteria2 归一；新增 core `emitOutbounds` 与 backend `singbox.KernelRejectedNodes`，preview/save/refresh 按 `sing-box check` 过滤坏节点并写 skipped（与 `.5` 的 `unknown method` / wireguard key detail 一致）。
+- **拉取失败明细与链式入口（2026-12-17 追加）**：按 `.5` 实测对齐 `curl: (7)/(28)`、DNS resolver 原文、HTTP 400/401/403/404/429/500/503、200 空内容（未知格式文案）；订阅仍拒绝 HTTP(S) 行，链式代理走独立 `ParseChainNode` 支持 HTTP(S)/住宅代理纯文本。
+- **错误路径对齐**（`0067`–`0069`）：preview 空内容/未知格式/全 skipped 文案、非字符串可选字段容忍、URL 校验与坏 JSON 原文、`PUT /order` 非数组与未知 id、PATCH/refresh 404 `subscription not found`、DELETE 幂等。补丁在 `E:/Projects/0064`–`0069`。
+- **切内核后刷新订阅修复（`0072`）**：`sub.NewClient` 每次拉取用独立连接（`DisableKeepAlives` + 禁用 HTTP/2 连接池；`httptrace` 证实切到 mihomo 后 Go 复用 sing-box 阶段遗留的 `GotConn Reused` 连接直到 15s 超时，同时刻设备 curl 正常；511 拉取走系统 curl 每次新连接）。`dnssync.AfterKernelStart` 接入 `system.WaitLocalDNSReady`，切换返回前等 `127.0.0.1:53` 真正应答，修复切换返回后 0.02s 内刷新被 `[::1]:53 connection refused` 拒绝。未改 `kernelswitch` 流程。真机 `.6` 双方向各 3 轮：切完立即真实 refresh 6/6 成功、preview 12/12 成功；`.5` 同方法立即 refresh 9/9 成功。
+- **刷新订阅触发在线热更新修复（`0074`）**：对齐 462 `applyIfChanged → applyNow` 并在 511 下增量：`hotapply.DoHTTP` 保留 `?force=true` query（此前 Path 编码 `%3F` 导致 mihomo 404）；mihomo hot 配置改放到工作目录 `data/mihomo/mihomo.hot.yaml`（mihomo 路径校验拒绝 `etc/`）；订阅动作返回前同步 `hotSvc.RunNow`，`applied` 带 `changed`/`message`/最终 `pendingRestart`；前端按 511 dist 仅以 `pendingRestart.pending` 决定重启提示。真机 `.6` mihomo 刷新 3 轮与 sing-box 刷新 3 轮均 `applied.ok=true`、`pendingRestart=false`、PID/uptime 连续不重启；`.6` 已还原为 mihomo、`.5` sing-box、`.7` mihomo。
+- **前端全部刷新失败提示对齐 511（`0073`）**：511 dist 的 `openboxSubscriptions-NyFFTggt.js` `I` 对每条失败弹 `subscriptionRefreshFailed`（`alert-error`，`「订阅名」错误`）并计数；`changed || 失败数===0` 才走汇总，失败且节点无变化时不弹「节点没有变化」。main `panel/src/store/openboxSubscriptions.ts` 已按此移植；`vue-tsc`、`npm run build` 通过。
+- **真机与恢复**：`.6` 部署最新 panel/core 后构造订阅 sing-box 与 Clash 14/14 节点结构 diff=0，真实 17 节点分享与 `.5` 对齐；`.5` sing-box、`.6` sing-box、`.7` mihomo 恢复基线内核，profile 值符合基线，`/tmp` 无本轮残留。0051 拉取失败状态码复验 400；代理线路吞吐/并发补测（`.5/.6/.7` 8/16/32/64 全部成功）见 `E:\Projects\perf-audit-phase2`。
+- **独立复核**：隔离新会话按 `perf-audit-phase1/INDEPENDENT-REVIEW-REQUEST.md` 抽查 27/133，27 通过/0 失败；全表 133 行一致；`/api/openbox` 为前缀挂载点，无已证实漏项；局限（扫描上下文 160 字符、indices 0 基未标注）已记录。
+
 ### 2026-12-14 订阅分享与部署路径复核
 
 - **订阅分享已对齐 511**：原文优先、UA/format 分流、Clash/sing-box/链接引用重写、多订阅合并、URL 0 节点保存与 502 文案均已实现；已测矩阵与 `.5` 字节级一致。
   - 提交：`4dbe86a0`（实现）、`b4588faf`（404/空内容保存 0 节点测试）；Backend CI success。
   - 关键差异：UA 为 `/clash/i` 或 `/mihomo/i`；`format` 优先；本地 content 走原文，URL 订阅走节点快照；混合多源重建 sing-box JSON。
   - 补丁快照：`E:\Projects\openbox-subshare-original-content.patch`（代码已在 origin/main）。
-- **以下全部是 A~G 之外的待对齐项，必须修，不是例外、不是可接受差异**：
-  - mihomo：511 在 1/2/8 秒晚崩不回收、无 auto_redirect 降级；main 仍有多余回滚/降级。
-  - sing-box：511 8 秒有 6s/6s 晚崩和降级，3 秒不回收；main 3 秒仍回滚，8 秒降级后最终状态受假内核影响未定。
-  - 熔断：511 mihomo 约 180 秒熔断（停内核、恢复直连、关自启）；main 5 分钟未熔断。
-  - DNS：mihomo 全局 `127.0.0.1#7853`、sing-box `plan=domains`；两机按内核一致，不是 main/511 差异。
-- 上方“对账差异 0 / 需真机验证 0”只指静态键集和当时的清单，**不等于行为已全面对齐**；本节列出的非例外项全部要改到与 511 一致，A~G 不得因对齐被恢复。
+- **以下曾列为 A~G 之外待对齐项，但已在 2026-12-15 的 `2351ab19` / `879e7f6f` / `a30083f9` 完成并对齐 511（见 `docs/ALIGNMENT.md` 第 6 节）**：
+  - mihomo：1/2/8 秒晚崩不回收、无 auto_redirect 降级，已按 511 对齐；
+  - sing-box：3 秒不回滚、8 秒 6s/6s 晚崩与降级，已按 511 对齐；
+  - 熔断：511 约 180 秒熔断（停内核、恢复直连、关自启），已由 `internal/kernelwatchdog` 对齐；
+  - DNS：mihomo 全局 `127.0.0.1#7853`、sing-box `plan=domains`，两机按内核一致，不是差异。
+- 旧记录中“待对齐”的结论已过期；当前代码没有这几项已知行为缺口，A~G 未被恢复。
 
 ### 2026-12-14 推送状态
 
 - `origin/main` = `8a280f0e`；工作区干净，本地与远端一致。
 - 订阅分享实现与测试已推送：`4dbe86a0`、`b4588faf`；对应 Backend CI success。
 - 状态文档已推送：`31357c92`、`8a280f0e`。
-- 当前仍未完成的是 A~G 之外的部署路径/熔断对齐：mihomo 路径、sing-box 3 秒/8 秒、熔断、以及瞬时错误/tun 重试和 15 分钟窗口等未测项。它们不是例外，后续必须继续改到与 511 一致。
+- 上述部署路径/熔断已在 2026-12-15 对齐并验证；目前只剩未验证分支与发布后复测项：TIME_WAIT 待新版本发布后复测，熔断细分窗口、看门狗其余分支、瞬时错误/tun 重试、mihomo 启动期 TUN 失败真机触发点、版本 `<8`/仅 nodePorts 降级等，详见 `docs/ALIGNMENT.md` 第 6 节“已知未验证”。
 
 ### R-18 返回体补齐（2026-12-13）
 
@@ -248,7 +272,7 @@
 - mihomo 的日志不含单次 DNS 解析行,所以 `terminal-test` 的 `kernelDns` 在 mihomo 下取不到,是内核能力差异,与上游一致。
 - 预检里 sing-box 一侧的 `firewall` 回 `notApplicable`(main 的 sing-box 配置不生成入口 nft)。
 - 站点集翻面只覆盖 sing-box、`detectedNodeDns` 只读订阅原文的 `dns` 段:见 `backend/README.md`「已知限制」。
-- 订阅分享：main 从已改名节点重建最小 Clash/sing-box 配置，不保留原订阅里的组、dialer-proxy、规则引用；462 的 share-names 是重写原内容。
+- 订阅分享：main 公开 `/sub/<token>` 的 format/UA 分流、Clash/sing-box/链接输出、节点改名与并排格式已按 511 对齐（含默认 TLS insecure/SNI、transport、wireguard endpoint、hysteria2 跳跃）；仍不重建原订阅的 proxy-groups/规则引用（与 511 分享输出同为节点快照口径）。
 - kernelwatch：启动即 FATAL 与回滚已在 `.6` 真机注入；8 秒晚崩在切换路径注入时，切换先返回成功、随后 FATAL 连续重启并停在 inactive，未观察到自动回滚；6s / 45s 晚崩分支仍只有单测覆盖。
 - Docker(`container`)的文件（`docker/*`、`docker/bin/*`）已与 511 逐字节对齐；本机与 `.5` / `.6` / `.7` 都没有 Docker，容器运行时无法验收。
 - 设备上 `PUT /profile` 是**补丁合并**,只带要改的键;带整份档案会写出重复键导致后写覆盖前写。

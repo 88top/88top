@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -116,15 +118,15 @@ func TestTrojanHy2TuicAnyTLS(t *testing.T) {
 		t.Fatalf("%+v", n.Fields)
 	}
 	n = mustOne(t, "trojan://pw@t.example.com:443?security=none#T")
-	if _, has := n.Fields["tls"]; has {
-		t.Fatalf("%+v", n.Fields)
+	if sub(n.Fields, "tls")["enabled"] != true {
+		t.Fatalf("trojan 强制 TLS，security=none 也应有 tls: %+v", n.Fields)
 	}
 	n = mustOne(t, "hysteria2://pw@h.example.com:443?sni=a.com&obfs=salamander&obfs-password=op&mport=20000-30000&insecure=1#H")
-	if n.Fields["server_ports"] != "20000-30000" || sub(n.Fields, "obfs")["type"] != "salamander" || sub(n.Fields, "obfs")["password"] != "op" {
+	if !reflect.DeepEqual(n.Fields["server_ports"], []any{"20000:30000"}) || sub(n.Fields, "obfs")["type"] != "salamander" || sub(n.Fields, "obfs")["password"] != "op" || sub(n.Fields, "tls")["insecure"] != true {
 		t.Fatalf("%+v", n.Fields)
 	}
 	n = mustOne(t, "hy2://pw@h.example.com:443,5000-6000#H2")
-	if n.ServerPort != 443 || n.Fields["server_ports"] != "5000-6000" {
+	if n.ServerPort != 443 || !reflect.DeepEqual(n.Fields["server_ports"], []any{"5000:6000"}) {
 		t.Fatalf("%+v", n)
 	}
 	n = mustOne(t, "hy2://pw@h.example.com#NoPort")
@@ -146,9 +148,13 @@ func TestSocksHTTP(t *testing.T) {
 	if n.Type != "socks" || n.Fields["username"] != "user" || n.Fields["password"] != "pw" {
 		t.Fatalf("%+v", n)
 	}
-	n = mustOne(t, "https://u:p@proxy.example.com:8443#P")
-	if n.Type != "http" || sub(n.Fields, "tls")["enabled"] != true || n.Fields["username"] != "u" {
+	n = mustOne(t, "socks4://u:p@1.1.1.2:1080#S4")
+	if n.Type != "socks" || n.Fields["version"] != "4" || n.Fields["username"] != "u" {
 		t.Fatalf("%+v", n)
+	}
+	res, err := Parse([]byte("https://u:p@proxy.example.com:8443#P"))
+	if err != nil || len(res.Nodes) != 0 || len(res.Skipped) != 1 || res.Skipped[0].Reason != ReasonUnsupportedType {
+		t.Fatalf("%+v err=%v", res, err)
 	}
 }
 
@@ -358,7 +364,7 @@ func TestFetchConnectReason(t *testing.T) {
 	addr := ln.Addr().String()
 	_ = ln.Close()
 	_, err = Fetch(ctx, nil, "http://"+addr+"/s/x?token=SECRET", "")
-	if err == nil || !strings.Contains(err.Error(), "拒绝连接") || strings.Contains(err.Error(), "SECRET") {
+	if err == nil || !strings.Contains(err.Error(), "curl: (7) Failed to connect to") || strings.Contains(err.Error(), "SECRET") {
 		t.Fatalf("refused: err=%v", err)
 	}
 }
@@ -372,6 +378,38 @@ func TestNewClientSkipsVerify(t *testing.T) {
 	}
 	if c.Timeout != DefaultFetchTimeout {
 		t.Fatalf("超时不对: %v", c.Timeout)
+	}
+}
+
+// 回归:切内核后不能复用旧内核 TUN 上的 keep-alive/HTTP2 连接。
+// 511 用系统 curl 每次新连接;main 的共享 client 必须每次也新建连接(三请求三条新连接)。
+func TestFetchNoConnectionReuse(t *testing.T) {
+	var mu sync.Mutex
+	newConns := 0
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("trojan://p@1.1.1.1:1#a"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			mu.Lock()
+			newConns++
+			mu.Unlock()
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+	client := NewClient()
+	for i := 0; i < 3; i++ {
+		if _, err := Fetch(context.Background(), client, srv.URL+"/x?token=SECRET", ""); err != nil {
+			t.Fatalf("fetch %d: %v", i, err)
+		}
+	}
+	mu.Lock()
+	got := newConns
+	mu.Unlock()
+	if got < 3 {
+		t.Fatalf("3 次拉取应新建至少 3 条连接(不复用),实际 %d", got)
 	}
 }
 
@@ -409,5 +447,21 @@ func TestDescribeConnErrDNS(t *testing.T) {
 	}
 	if strings.Contains(got, "SECRET") {
 		t.Errorf("不该带出网址里的 token: %s", got)
+	}
+}
+
+func TestLinkTLSInsecureAndFallback(t *testing.T) {
+	n := mustOne(t, "vless://u@h.example.com:443?security=tls&insecure=1&type=ws&host=cdn.example.com&sni=#V")
+	tls := sub(n.Fields, "tls")
+	if tls["insecure"] != true || tls["server_name"] != "cdn.example.com" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	n = mustOne(t, "anytls://pw@a.example.com:443?insecure=true#A")
+	if sub(n.Fields, "tls")["insecure"] != true || sub(n.Fields, "tls")["server_name"] != "a.example.com" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	n = mustOne(t, "hysteria2://pw@h.example.com:443?mport=50000-59999&hop-interval=30&insecure=1#H")
+	if !reflect.DeepEqual(n.Fields["server_ports"], []any{"50000:59999"}) || n.Fields["hop_interval"] != "30s" || sub(n.Fields, "tls")["insecure"] != true {
+		t.Fatalf("%+v", n.Fields)
 	}
 }

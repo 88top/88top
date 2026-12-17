@@ -290,6 +290,7 @@ func dropToken(tpl, tok string) string {
 }
 
 func matchRegion(lowerName string, regions []regionEntry) *regionEntry {
+	// 先按地区关键词(文字优先):🇨🇳台湾01 在 511 判 TW,不能先看旗帜变 CN。
 	for i := range regions {
 		for _, kw := range regions[i].keywords {
 			if hasKeyword(lowerName, strings.ToLower(kw)) {
@@ -297,7 +298,26 @@ func matchRegion(lowerName string, regions []regionEntry) *regionEntry {
 			}
 		}
 	}
+	// 没有文字关键词时再按国旗 emoji(如 🇺🇸-01 -> US)。
+	if code := flagRegionCode(lowerName); code != "" {
+		for i := range regions {
+			if strings.EqualFold(regions[i].code, code) {
+				return &regions[i]
+			}
+		}
+	}
 	return nil
+}
+
+// flagRegionCode 从字符串里找第一对相邻的 Regional Indicator(国旗 emoji),转成 ISO 3166-1 alpha-2。
+func flagRegionCode(s string) string {
+	rs := []rune(s)
+	for i := 0; i+1 < len(rs); i++ {
+		if rs[i] >= 0x1F1E6 && rs[i] <= 0x1F1FF && rs[i+1] >= 0x1F1E6 && rs[i+1] <= 0x1F1FF {
+			return string([]rune{rune('A' + rs[i] - 0x1F1E6), rune('A' + rs[i+1] - 0x1F1E6)})
+		}
+	}
+	return ""
 }
 
 func hitsKeyword(name string, kws []string) bool {
