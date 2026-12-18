@@ -178,10 +178,8 @@ func TestRegionDefaults(t *testing.T) {
 		if want == "" {
 			want = "cn"
 		}
+		// 511 实测 cn / intl 都是 proxy
 		wantFallback := "proxy"
-		if want == "intl" {
-			wantFallback = "direct"
-		}
 		if d["fallbackDefault"] != wantFallback || d["dns"].(map[string]any)["split"] != true ||
 			d["routing"].(map[string]any)["fallbackDefault"] != wantFallback {
 			t.Errorf("%s: defaults = %v", path, d)
@@ -194,8 +192,8 @@ func TestRegionDefaults(t *testing.T) {
 			t.Errorf("%s: dnsRewriteDefaults 应为数组: %v", path, body["dnsRewriteDefaults"])
 		}
 	}
-	if code, body := call(h, "GET", "/api/openbox/profile/defaults?region=us", ""); code != 400 {
-		t.Fatalf("非法 region 应 400: %d %v", code, body)
+	if code, body := call(h, "GET", "/api/openbox/profile/defaults?region=us", ""); code != 200 || body["defaults"] == nil {
+		t.Fatalf("非法 region 应按 511 回落 cn: %d %v", code, body)
 	}
 }
 

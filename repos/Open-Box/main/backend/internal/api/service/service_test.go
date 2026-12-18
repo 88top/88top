@@ -153,7 +153,7 @@ func TestKernelVersion(t *testing.T) {
 	mux := http.NewServeMux()
 	Register(mux, Deps{Services: &fake{}, Kind: system.InitNone, SingBox: bin})
 	rec := do(mux, http.MethodGet, "/api/openbox/kernel/version")
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"1.14.4"`) || !strings.Contains(rec.Body.String(), `"ok":true`) {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"sing-box version 1.14.4"`) || !strings.Contains(rec.Body.String(), `"ok":true`) {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	mux = http.NewServeMux()
@@ -344,7 +344,7 @@ func TestKernelVersionSelection(t *testing.T) {
 
 	// 没有选择文件:sing-box,Mihomo 在 PATH 里能找到 → mihomoAvailable
 	code, got := kernelVersionBody(t, Deps{SingBox: sb, Mihomo: mh, KernelFile: sel})
-	if code != 200 || got["kernel"] != "sing-box" || got["version"] != "1.14.4" || got["ok"] != true || got["mihomoAvailable"] != true || got["mihomoInstalled"] != true {
+	if code != 200 || got["kernel"] != "sing-box" || got["version"] != "sing-box version 1.14.4" || got["ok"] != true || got["mihomoAvailable"] != true || got["mihomoInstalled"] != true {
 		t.Fatalf("%d %v", code, got)
 	}
 	// 选了 mihomo:版本取 mihomo -v 的第一行

@@ -410,14 +410,14 @@ func (h *handlers) igoutuSearch(w http.ResponseWriter, r *http.Request) {
 		httpx.JSON(w, http.StatusOK, igoutuSearchResp{Query: "", Total: 0, Items: []igoutuItem{}})
 		return
 	}
-	amount := clampInt(r.URL.Query().Get("amount"), 30, 1, maxSearch)
+	amount := clampDefault(r.URL.Query().Get("amount"), 40, 60)
 	offset := clampInt(r.URL.Query().Get("offset"), 0, 0, 10000)
 
 	form := url.Values{}
 	form.Set("term", q)
 	form.Set("amount", strconv.Itoa(amount))
 	form.Set("offset", strconv.Itoa(offset))
-	form.Set("platform", icons8Platform)
+	// 511 搜索不限定 platform（platform=ios7 会把 countAll 从全部结果缩小到单一平台）。
 	form.Set("language", icons8Language)
 
 	var upstream struct {
@@ -540,7 +540,7 @@ func (h *handlers) igoutuDownload(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) igoutuPreview(w http.ResponseWriter, r *http.Request) {
 	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/openbox/icons/igoutu/preview/"), "/")
 	if id == "" || strings.Contains(id, "/") {
-		httpx.Error(w, http.StatusNotFound, "未找到该 igoutu 图标")
+		http.NotFound(w, r)
 		return
 	}
 	entry, ok := h.metaOf(id)
@@ -548,7 +548,7 @@ func (h *handlers) igoutuPreview(w http.ResponseWriter, r *http.Request) {
 		entry, ok = h.resolveIgoutu(r.Context(), id)
 	}
 	if !ok {
-		httpx.Error(w, http.StatusNotFound, "未找到该 igoutu 图标")
+		httpx.Error(w, http.StatusBadGateway, "未找到该 igoutu 图标")
 		return
 	}
 	pngURL := fmt.Sprintf("%s/%s/%d/%s.png", icons8ImageBase, url.PathEscape(entry.Platform), icons8Size, url.PathEscape(entry.CommonName))
@@ -633,7 +633,7 @@ func (h *handlers) iconifySearch(w http.ResponseWriter, r *http.Request) {
 		httpx.JSON(w, http.StatusOK, iconifySearchResp{Query: "", Total: 0, Items: []iconifyItem{}})
 		return
 	}
-	limit := clampInt(r.URL.Query().Get("limit"), 32, 1, maxSearch)
+	limit := clampDefault(r.URL.Query().Get("limit"), 48, 96)
 	start := clampInt(r.URL.Query().Get("start"), 0, 0, 10000)
 
 	var upstream struct {
@@ -678,6 +678,10 @@ func (h *handlers) iconifySearch(w http.ResponseWriter, r *http.Request) {
 			Prefix:         prefix,
 			PreviewURL:     "/api/openbox/icons/iconify/preview/" + url.PathEscape(prefix) + "/" + url.PathEscape(name),
 		})
+	}
+	// Iconify 的 limit 最小会返回 32 条；511 按请求的 limit 再截断一次。
+	if len(items) > limit {
+		items = items[:limit]
 	}
 	httpx.JSON(w, http.StatusOK, iconifySearchResp{Query: q, Total: upstream.Total, Items: items})
 }
@@ -731,11 +735,16 @@ func (h *handlers) iconifyPreview(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/openbox/icons/iconify/preview/"), "/")
 	prefix, name, ok := strings.Cut(rest, "/")
 	if !ok || !iconifyNameRe.MatchString(prefix) || !iconifyNameRe.MatchString(name) {
-		httpx.Error(w, http.StatusNotFound, "未找到该 iconify 图标")
+		http.NotFound(w, r)
 		return
 	}
 	raw, err := h.getBytes(r.Context(), fmt.Sprintf("%s/%s/%s.svg?height=%d", iconifySVGBase, prefix, name, iconifyHeight))
 	if err != nil {
+		var ue *upstreamHTTPError
+		if errors.As(err, &ue) && ue.Status == http.StatusNotFound {
+			httpx.Error(w, http.StatusNotFound, "未找到该 Iconify 图标")
+			return
+		}
 		httpx.Error(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -786,6 +795,11 @@ func (h *handlers) getJSON(ctx context.Context, endpoint string, v any) error {
 	return nil
 }
 
+// upstreamHTTPError 保留上游状态码，供预览接口把 404 映射成 511 的“未找到该 Iconify 图标”。
+type upstreamHTTPError struct{ Status int }
+
+func (e *upstreamHTTPError) Error() string { return fmt.Sprintf("上游状态 %d", e.Status) }
+
 func (h *handlers) getBytes(ctx context.Context, endpoint string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -801,7 +815,7 @@ func (h *handlers) getBytes(ctx context.Context, endpoint string) ([]byte, error
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4<<10))
-		return nil, fmt.Errorf("上游状态 %d", res.StatusCode)
+		return nil, &upstreamHTTPError{Status: res.StatusCode}
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxIconBytes))
 	if err != nil {
@@ -811,6 +825,17 @@ func (h *handlers) getBytes(ctx context.Context, endpoint string) ([]byte, error
 		return nil, errors.New("上游返回空内容")
 	}
 	return raw, nil
+}
+
+func clampDefault(s string, def, max int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n <= 0 {
+		return def
+	}
+	if n > max {
+		return max
+	}
+	return n
 }
 
 func clampInt(s string, def, min, max int) int {

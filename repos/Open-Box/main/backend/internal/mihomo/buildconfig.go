@@ -593,20 +593,22 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 	if err != nil {
 		return nil, err
 	}
-	via := "nft"
-	if !autoRedirect {
-		via = "route"
-	}
-	nativeBypass := map[string]any{"enabled": false, "sets": []any{}, "reason": "", "via": via}
+	const noNftReason = "没有 nft 重定向(纯 tun),入口名单不能在线换,只用黑名单"
+	nativeBypass := map[string]any{"enabled": false, "sets": []any{}, "reason": ""}
 	if havePlan {
 		bypass := BuildEntryBypass(ctx, &routePlan.Plan, entryDeps.bypassDeps())
-		nativeBypass = map[string]any{"enabled": bypass.Enabled, "sets": toAnyList(bypass.Sets), "reason": bypass.Reason, "via": via}
+		nativeBypass = map[string]any{"enabled": bypass.Enabled, "sets": toAnyList(bypass.Sets), "reason": bypass.Reason}
 	} else if !directBypassOn(profile) {
 		nativeBypass["reason"] = "设置里关闭了直连不进内核"
 	}
 	entryMode := map[string]any{"mode": "blacklist", "needSets": []any{}, "needCidrs": 0, "directAnswer": false}
 	if autoRedirect {
 		entryMode["reason"] = "Mihomo 使用入口 nft 排除集合按来源放行直连地址"
+	} else {
+		entryMode["reason"] = noNftReason
+		if nativeBypass["reason"] == "" {
+			nativeBypass["reason"] = noNftReason
+		}
 	}
 	dnsSourceRules := len(routes) > 0
 	if dnsMode != "hijack" {
@@ -617,16 +619,14 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 		policyClasses[k] = v
 	}
 	firstLayer := map[string]any{
-		"dnsMode":              dnsMode,
-		"nativeBypass":         nativeBypass,
-		"entryMode":            entryMode,
-		"policyClasses":        policyClasses,
-		"directIpBypassCount":  0, // mihomo 的入口旁路走 provider 集合,没有独立的直连 IP 段集合(真机 .5 也是 0)
-		"sourceScopedFallback": len(entryDirect.FallbackKeepIPv4) > 0,
-		"fakeIp":               FakeIPForProxy(profile),
-		"ipv6":                 ipv6Mode,
-		"rejectQuic":           isTrue(profile["rejectQuic"]),
-		"dnsSourceRules":       dnsSourceRules,
+		"dnsMode":        dnsMode,
+		"nativeBypass":   nativeBypass,
+		"entryMode":      entryMode,
+		"policyClasses":  policyClasses,
+		"fakeIp":         FakeIPForProxy(profile),
+		"ipv6":           ipv6Mode,
+		"rejectQuic":     isTrue(profile["rejectQuic"]),
+		"dnsSourceRules": dnsSourceRules,
 	}
 
 	return &BuildResult{
@@ -1047,6 +1047,15 @@ func lookupServerText(u DNSUpstreamServer, systemDNS []any) string {
 	}
 	return joinLookupHost(server, port)
 }
+
+// UpstreamServersForLookup 导出直连解析用的上游 DNS 取法(与 mihomo 装配同一份口径),
+// 给 sing-box 路径在生成前解析节点域名直连 IP 复用。
+func UpstreamServersForLookup(ctx context.Context, c *Compiler, profile map[string]any, systemDNS []any) []any {
+	return upstreamServersForLookup(ctx, c, profile, systemDNS)
+}
+
+// FilterDirectCIDRs 导出直连 CIDR 过滤(去掉空串与 Cloudflare 段),给 sing-box 路径复用。
+func FilterDirectCIDRs(in []string) []string { return filterDirectCIDRs(in) }
 
 func joinLookupHost(host string, port int) string {
 	if port == 53 {

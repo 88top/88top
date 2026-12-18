@@ -4,8 +4,11 @@ package contentfilter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 
 	cf "github.com/timeflysoon/Open-Box/backend/internal/contentfilter"
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
@@ -109,7 +112,18 @@ func (h *handlers) save(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
 	httpx.NoStore(w)
 	var b saveBody
-	if !httpx.DecodeJSON(w, r, &b, maxBody) {
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if rerr != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(rerr, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
+		httpx.Error(w, http.StatusBadRequest, "invalid content filter payload")
+		return
+	}
+	if strings.TrimSpace(string(raw)) == "" || json.Unmarshal(raw, &b) != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid content filter payload")
 		return
 	}
 	text, err := h.s.Preview(r.Context(), cf.PreviewInput{Dialect: b.Dialect, SourceURL: b.SourceURL, Arguments: b.Arguments})
@@ -122,6 +136,11 @@ func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
 
 func (h *handlers) patch(w http.ResponseWriter, r *http.Request) {
 	httpx.NoStore(w)
+	id := r.PathValue("id")
+	if _, err := h.s.Source(r.Context(), id); err != nil {
+		h.reply(w, cf.List{}, err, "修改内容过滤失败")
+		return
+	}
 	var b struct {
 		Enabled *bool `json:"enabled"`
 	}
@@ -132,7 +151,7 @@ func (h *handlers) patch(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "缺少 enabled")
 		return
 	}
-	l, err := h.s.SetEnabled(r.Context(), r.PathValue("id"), *b.Enabled)
+	l, err := h.s.SetEnabled(r.Context(), id, *b.Enabled)
 	h.reply(w, l, err, "修改内容过滤失败")
 }
 

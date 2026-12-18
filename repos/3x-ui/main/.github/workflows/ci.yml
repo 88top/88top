@@ -378,6 +378,16 @@ jobs:
             exit 1
           fi
 
+      - name: PostgreSQL shared routing
+        run: |
+          set -o pipefail
+          go test -p=1 ./internal/web/service ./internal/web/job -run '^Test(MasterRouting|SaveSharedRouting|DeliverSharedRouting|RoutingSync)' -count=1 -v | tee /tmp/postgres-shared-routing.log
+          passed=$(grep -c -- '^--- PASS: Test' /tmp/postgres-shared-routing.log || true)
+          if [ "$passed" -ne 13 ]; then
+            echo "expected 13 passing PostgreSQL shared routing tests, got $passed" >&2
+            exit 1
+          fi
+
       - name: PostgreSQL database maintenance contention
         run: |
           set -o pipefail
@@ -941,7 +951,7 @@ jobs:
 
           sqlite = {
               "traffic": ["TestNodeGlobalTrafficHeartbeatChain"],
-              "sync": ["TestNodeSync", "TestScopedDetachReconcilesOfflineNode"],
+              "sync": ["TestNodeSync", "TestScopedDetachReconcilesOfflineNode", "TestSharedRoutingReachesANodeThatWasDownAndLeavesOnDeselect", "TestSharedRoutingIsRefusedByANodeSyncToken"],
               "compatibility": ["TestNodeSnapshotVersionCompatibility", "TestNodeProtobufWireNegotiationAndRestartE2E", "TestNodeProtobufMixedVersionBinariesE2E", "TestPersistedMasterDeleteQueueAcrossUpgrade", "TestNodeUpgradeBackfillsMembershipIncarnations", "TestNodeReplicaLifecycleRetiresDetachedManagedClients"],
               "crud-recovery": ["TestNodeMixedCreateConverges", "TestNodeMixedOrphanCleanupPreservesDeferredAttach", "TestNodeMixedBulkDeleteRecreationAccounting", "TestEnabledAliasDeleteRemovesLiveVLESSUser", "TestNodeMixedCRUDAndAccountingAfterRestart"],
               "move-lifecycle": [
@@ -1271,7 +1281,8 @@ jobs:
           ./node_modules/.bin/vite preview --outDir storybook-static --host 127.0.0.1 --port 6006 > /tmp/inbound-preview.log 2>&1 &
           preview_pid=$!
           trap 'kill "$preview_pid" 2>/dev/null || true' EXIT
-          curl --retry 30 --retry-connrefused --retry-delay 1 --retry-max-time 45 -fsS http://127.0.0.1:6006/iframe.html > /dev/null
+          # A preview still starting can reset the connection instead of refusing it.
+          curl --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 45 -fsS http://127.0.0.1:6006/iframe.html > /dev/null
           node tools/check-inbound-keyboard.mjs http://127.0.0.1:6006
       - name: Audit
         run: npm run audit

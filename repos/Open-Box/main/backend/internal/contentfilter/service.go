@@ -39,7 +39,7 @@ type InputError struct{ Msg string }
 func (e *InputError) Error() string { return e.Msg }
 
 // ErrNotFound 是没有这份规则集(404)。
-var ErrNotFound = errors.New("没有这份内容过滤规则")
+var ErrNotFound = errors.New("规则集不存在")
 
 // Arguments 是规则集的参数值({{{名字}}} 的替换值)和声明列表。
 type Arguments struct {
@@ -321,23 +321,38 @@ func prepare(d Dialect, text string) (string, Counts, error) {
 }
 
 // Preview 抓取链接、代入参数、按格式校验,返回规则文本(不保存)。
+// 511 的错误口径：先校验 URL/抓取(错误为 filter parse failed at line 0: source_*)，再校验格式。
 func (s *Service) Preview(ctx context.Context, in PreviewInput) (string, error) {
+	rawURL := strings.TrimSpace(in.SourceURL)
+	if _, err := checkSourceURL(rawURL); err != nil {
+		var se *SourceError
+		reason := "source_url_invalid"
+		if errors.As(err, &se) {
+			reason = se.Reason
+		}
+		return "", &InputError{Msg: "filter parse failed at line 0: " + reason}
+	}
+	var body []byte
+	var err error
+	if s.Fetch != nil {
+		body, err = s.Fetch(ctx, rawURL)
+	} else {
+		var text string
+		text, err = FetchSource(ctx, rawURL, nil)
+		body = []byte(text)
+	}
+	if err != nil {
+		var se *SourceError
+		if errors.As(err, &se) {
+			return "", &InputError{Msg: "filter parse failed at line 0: " + se.Reason}
+		}
+		return "", &InputError{Msg: "filter parse failed at line 0: source_fetch_failed"}
+	}
 	d, err := checkDialect(in.Dialect)
 	if err != nil {
-		return "", err
-	}
-	u, err := checkURL(in.SourceURL)
-	if err != nil {
-		return "", err
-	}
-	if u == "" {
-		return "", &InputError{"请填写规则链接"}
+		return "", &InputError{Msg: "请选择规则格式"}
 	}
 	args, err := checkArgs(in.Arguments)
-	if err != nil {
-		return "", err
-	}
-	body, err := s.fetch(ctx, u)
 	if err != nil {
 		return "", err
 	}
@@ -346,11 +361,11 @@ func (s *Service) Preview(ctx context.Context, in PreviewInput) (string, error) 
 	for k, v := range args {
 		vals[k] = fmt.Sprint(v)
 	}
-	a, err := Analyze(d, raw, vals, u)
+	a, err := Analyze(d, raw, vals, rawURL)
 	if err != nil {
 		var pe *ParseError
 		if errors.As(err, &pe) {
-			return "", &InputError{Msg: "规则解析失败: " + pe.Reason}
+			return "", &InputError{Msg: pe.Error()}
 		}
 		return "", err
 	}
@@ -363,17 +378,22 @@ func (s *Service) Preview(ctx context.Context, in PreviewInput) (string, error) 
 // Save 新建(ID 为空)或更新一份规则集,返回整份最新列表。
 func (s *Service) Save(ctx context.Context, in SaveInput) (List, error) {
 	name := strings.TrimSpace(in.Name)
-	if name == "" || utf8.RuneCountInString(name) > maxNameRunes {
-		return List{}, &InputError{fmt.Sprintf("名称不能为空,最长 %d 个字符", maxNameRunes)}
+	d, derr := checkDialect(in.Dialect)
+	if name == "" || utf8.RuneCountInString(name) > maxNameRunes || derr != nil {
+		return List{}, &InputError{"请填写名称并选择规则格式"}
 	}
-	d, err := checkDialect(in.Dialect)
-	if err != nil {
-		return List{}, err
+	u := strings.TrimSpace(in.SourceURL)
+	if u != "" {
+		if _, err := checkSourceURL(u); err != nil {
+			var se *SourceError
+			reason := "source_url_invalid"
+			if errors.As(err, &se) {
+				reason = se.Reason
+			}
+			return List{}, &InputError{Msg: "filter parse failed at line 0: " + reason}
+		}
 	}
-	u, err := checkURL(in.SourceURL)
-	if err != nil {
-		return List{}, err
-	}
+	var err error
 	var args map[string]any
 	if in.Arguments != nil {
 		if args, err = checkArgs(in.Arguments); err != nil {
@@ -405,18 +425,30 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (List, error) {
 	case in.Text != nil && strings.TrimSpace(*in.Text) != "":
 		raw = *in.Text
 	case u != "":
-		body, err := s.fetch(ctx, u)
-		if err != nil {
-			return List{}, err
+		var body []byte
+		var ferr error
+		if s.Fetch != nil {
+			body, ferr = s.Fetch(ctx, u)
+		} else {
+			var text string
+			text, ferr = FetchSource(ctx, u, nil)
+			body = []byte(text)
+		}
+		if ferr != nil {
+			var se *SourceError
+			if errors.As(ferr, &se) {
+				return List{}, &InputError{Msg: "filter parse failed at line 0: " + se.Reason}
+			}
+			return List{}, &InputError{Msg: "filter parse failed at line 0: source_fetch_failed"}
 		}
 		raw = string(body)
 	case old != nil:
 		raw = cur.text[old.ID]
 	default:
-		return List{}, &InputError{"请填写规则文本或规则链接"}
+		return List{}, &InputError{"规则文件为空或超过 512 KiB"}
 	}
 	if len(raw) > MaxTextBytes {
-		return List{}, &InputError{fmt.Sprintf("规则文本最长 %d 字节", MaxTextBytes)}
+		return List{}, &InputError{"规则文件为空或超过 512 KiB"}
 	}
 	// 先定 id 再分析/抓脚本(脚本写入 structured)
 	id := in.ID
@@ -431,7 +463,7 @@ func (s *Service) Save(ctx context.Context, in SaveInput) (List, error) {
 	if err != nil {
 		var pe *ParseError
 		if errors.As(err, &pe) {
-			return List{}, &InputError{Msg: "规则解析失败: " + pe.Reason}
+			return List{}, &InputError{Msg: pe.Error()}
 		}
 		return List{}, err
 	}
@@ -524,18 +556,22 @@ func (s *Service) SetEnabled(_ context.Context, id string, enabled bool) (List, 
 	return s.listLocked()
 }
 
-// Delete 删除一份规则集和它的文本。
+// Delete 删除一份规则集和它的文本。511 对不存在/非法 id 的删除是幂等的：返回当前列表。
 func (s *Service) Delete(_ context.Context, id string) (List, error) {
 	if !idRe.MatchString(id) {
-		return List{}, ErrNotFound
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.listLocked()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	found := false
 	err := s.mutate(func(f *file) error {
 		i := slices.IndexFunc(f.Sets, func(st Set) bool { return st.ID == id })
 		if i < 0 {
-			return ErrNotFound
+			return nil
 		}
+		found = true
 		f.Sets = slices.Delete(f.Sets, i, i+1)
 		f.drop(id)
 		return nil
@@ -543,8 +579,10 @@ func (s *Service) Delete(_ context.Context, id string) (List, error) {
 	if err != nil {
 		return List{}, err
 	}
-	s.removeLegacy([]string{id})
-	s.cache = nil
+	if found {
+		s.removeLegacy([]string{id})
+		s.cache = nil
+	}
 	return s.listLocked()
 }
 

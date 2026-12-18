@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/timeflysoon/Open-Box/backend/internal/mihomo"
 )
 
 // lookupDirectHosts 是上游 system/resolve-hosts.mjs 的 resolveHostsToCidrs 的 Go 版:
@@ -17,6 +19,10 @@ import (
 // 没有域名可嗅,不写 IP 的话这些连接会落进兜底走代理。解析直接问直连侧的上游 DNS(servers,
 // 见 mihomo.upstreamServersForLookup),不走路由器的系统 resolver;失败 / 超时的域名跳过,
 // 一个域名都解析不出来也只是不写 IP,不让部署失败。
+//
+// 这些查询是面板进程自己发起的,必须给 socket 打上内核出站标记(见 newDirectLookupDialer):
+// 否则开了 tun 的路由器会把面板发往 223.5.5.5:53 的 UDP 再次抓进内核,每次刷新订阅都在
+// /connections 里多出一批不会立刻消失的 DNS 记录,右下角连接数看起来越刷新越多。
 func lookupDirectHosts(ctx context.Context, hosts []string, servers []any) ([]string, error) {
 	upstreams := resolverServers(servers)
 	var wg sync.WaitGroup
@@ -47,8 +53,12 @@ func lookupDirectHosts(ctx context.Context, hosts []string, servers []any) ([]st
 			cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 			if len(upstreams) == 0 {
-				// 没有上游:退回系统 resolver(上游 dns.lookup 同款退路)
-				addrs, err := net.DefaultResolver.LookupNetIP(cctx, "ip", host)
+				// 没有上游:退回系统 resolver(上游 dns.lookup 同款退路),仍由 resolv.conf 决定服务器,
+				// 只把底层 Dial 换成打了标记的 dialer,避免这些 UDP 查询被内核 tun 再次抓到。
+				r := &net.Resolver{PreferGo: true, Dial: func(dctx context.Context, network, address string) (net.Conn, error) {
+					return newDirectLookupDialer().DialContext(dctx, network, address)
+				}}
+				addrs, err := r.LookupNetIP(cctx, "ip", host)
 				if err != nil {
 					return
 				}
@@ -66,8 +76,7 @@ func lookupDirectHosts(ctx context.Context, hosts []string, servers []any) ([]st
 				go func() {
 					defer sw.Done()
 					r := &net.Resolver{PreferGo: true, Dial: func(dctx context.Context, _, _ string) (net.Conn, error) {
-						var d net.Dialer
-						return d.DialContext(dctx, "udp", srv)
+						return newDirectLookupDialer().DialContext(dctx, "udp", srv)
 					}}
 					addrs, err := r.LookupNetIP(cctx, "ip", host)
 					if err != nil {
@@ -126,3 +135,45 @@ func resolverServers(servers []any) []string {
 
 // 编译期确认签名与 mihomo.BuildDeps.LookupHost 一致。
 var _ func(context.Context, []string, []any) ([]string, error) = lookupDirectHosts
+
+// ResolveDirectHostCIDRs 给 sing-box 生成前解析节点/订阅域名的直连 IP(与 mihomo 路径同一套:
+// mihomo.HostsOf + upstreamServersForLookup + lookupDirectHosts),结果交给 core 的 directHostCidrs。
+func (g *Generator) ResolveDirectHostCIDRs(ctx context.Context, nodes, subs []any) []string {
+	if g == nil || g.d.Profiles == nil {
+		return nil
+	}
+	prof, err := g.d.Profiles.Get(ctx)
+	if err != nil || prof == nil {
+		return nil
+	}
+	if v, ok := prof["directForNodes"].(bool); ok && !v {
+		return nil
+	}
+	toMaps := func(list []any) []map[string]any {
+		out := make([]map[string]any, 0, len(list))
+		for _, x := range list {
+			if m, ok := x.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	hosts := mihomo.HostsOf(toMaps(nodes), toMaps(subs))
+	if len(hosts.Domains) == 0 {
+		return nil
+	}
+	sorted := append([]string(nil), hosts.Domains...)
+	sort.Strings(sorted)
+	var sysDNS []any
+	if g.d.SystemDNS != nil {
+		for _, s := range g.d.SystemDNS() {
+			sysDNS = append(sysDNS, s)
+		}
+	}
+	servers := mihomo.UpstreamServersForLookup(ctx, g.d.Compiler, prof, sysDNS)
+	cidrs, err := lookupDirectHosts(ctx, sorted, servers)
+	if err != nil {
+		return nil
+	}
+	return mihomo.FilterDirectCIDRs(cidrs)
+}

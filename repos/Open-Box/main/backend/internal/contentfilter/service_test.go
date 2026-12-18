@@ -149,9 +149,9 @@ func TestSaveErrors(t *testing.T) {
 		{"参数类型不对", SaveInput{Name: "a", Dialect: "surge", Text: &ok, Arguments: map[string]any{"k": []any{1}}}, isInput},
 		{"参数名带花括号", SaveInput{Name: "a", Dialect: "surge", Text: &ok, Arguments: map[string]any{"{k}": "v"}}, isInput},
 		{"不存在的 id", SaveInput{ID: "nope", Name: "a", Dialect: "surge", Text: &ok}, func(err error) bool { return errors.Is(err, ErrNotFound) }},
-		{"抓取失败原样传出", SaveInput{Name: "a", Dialect: "surge", SourceURL: "https://down/x"}, func(err error) bool {
-			var fe *rulelist.FetchError
-			return errors.As(err, &fe)
+		{"抓取失败", SaveInput{Name: "a", Dialect: "surge", SourceURL: "https://down/x"}, func(err error) bool {
+			var ie *InputError
+			return errors.As(err, &ie) && strings.Contains(ie.Msg, "source_fetch_failed")
 		}},
 	}
 	for _, c := range cases {
@@ -226,8 +226,8 @@ func TestEnableDeleteAndDigest(t *testing.T) {
 	if _, err := e.st.Load(fileName, &rows); err != nil || len(rows) != 1 {
 		t.Fatalf("库里应只剩一份: %v %v", rows, err)
 	}
-	if _, err := e.svc.Delete(ctx(), "cf2"); !errors.Is(err, ErrNotFound) {
-		t.Fatal("重复删除应 404")
+	if l, err := e.svc.Delete(ctx(), "cf2"); err != nil || len(l.Sets) != 1 {
+		t.Fatalf("重复删除应幂等返回当前列表: %+v %v", l, err)
 	}
 	if _, err := e.svc.SetEnabled(ctx(), "../x", true); !errors.Is(err, ErrNotFound) {
 		t.Fatal("坏 id 应 404")

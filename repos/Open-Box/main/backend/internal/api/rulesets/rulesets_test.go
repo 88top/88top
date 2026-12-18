@@ -77,7 +77,7 @@ func TestPreviewPagingAndFilter(t *testing.T) {
 		t.Fatalf("limit=1(前端用来取总数): %v", m)
 	}
 	_, m = get(h, "GET", q("&offset=9999&limit=99999"))
-	if len(m["entries"].([]any)) != 0 || m["limit"] != float64(maxLimit) {
+	if len(m["entries"].([]any)) != 0 || m["limit"] != float64(maxLimit) || m["offset"] != float64(9999) {
 		t.Fatalf("越界: %v", m)
 	}
 }
@@ -88,7 +88,7 @@ func TestImportReturnsAll(t *testing.T) {
 	if code != 200 || len(m["entries"].([]any)) != 3 || m["total"] != float64(3) {
 		t.Fatalf("%d %v", code, m)
 	}
-	e := m["entries"].([]any)[1].(map[string]any)
+	e := m["entries"].([]any)[2].(map[string]any)
 	if e["type"] != "ip_cidr" || e["value"] != "10.0.0.0/8" {
 		t.Fatalf("%v", e)
 	}
@@ -103,7 +103,6 @@ func TestErrors(t *testing.T) {
 	}{
 		{"缺 url", "/api/openbox/rulesets/preview", 400},
 		{"非 http", "/api/openbox/rulesets/preview?url=" + enc("file:///etc/passwd"), 400},
-		{"空名单", "/api/openbox/rulesets/preview?url=" + enc(base+"/list"), 400},
 		{"二进制", "/api/openbox/rulesets/import?url=" + enc(base+"/bin"), 400},
 		{"对端 404", "/api/openbox/rulesets/preview?url=" + enc(base+"/nope"), 502},
 	}
@@ -112,6 +111,9 @@ func TestErrors(t *testing.T) {
 		if code != c.status || m["message"] == nil {
 			t.Errorf("%s: %d %v", c.name, code, m)
 		}
+	}
+	if code, m := get(h, "GET", "/api/openbox/rulesets/preview?url="+url.QueryEscape(base+"/list")); code != 200 || m["total"] != float64(0) || len(m["entries"].([]any)) != 0 {
+		t.Errorf("空名单应 200 空集合: %d %v", code, m)
 	}
 }
 
@@ -242,5 +244,17 @@ func TestRawKeepsOriginalText(t *testing.T) {
 	}
 	if code, _ = get(h, "GET", "/api/openbox/rulesets/raw"); code != 400 {
 		t.Fatalf("missing url should be 400, got %d", code)
+	}
+}
+
+func TestLegacyGeoRoutesGone(t *testing.T) {
+	mux := http.NewServeMux()
+	Register(mux, Deps{})
+	for _, target := range []string{"/api/openbox/rulesets/check", "/api/openbox/rulesets/refresh/status"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusGone || !strings.Contains(rec.Body.String(), "GeoSite / GeoIP 已随 Open-Box 统一更新，请使用 Open-Box 更新") {
+			t.Fatalf("%s: %d %s", target, rec.Code, rec.Body.String())
+		}
 	}
 }

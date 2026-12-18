@@ -55,6 +55,9 @@ type System struct {
 	// EntryNft 生成入口旁路 nft 的正文;由 main 注入 mihomo 的实现(两个内核共用同一份,
 	// 见 entrynft.go)。nil = 不生成(预览等不落盘的路径)。
 	EntryNft EntryNftFunc
+	// ResolveDirectCIDRs 在生成前解析节点/订阅域名的直连 IP(CIDR 列表),结果作为 directHostCidrs
+	// 交给 core(上游 resolveHostsToCidrs)。nil = 不解析。
+	ResolveDirectCIDRs func(ctx context.Context, nodes, subs []any) []string
 }
 
 // Options 是装配用的路径和平台。
@@ -162,6 +165,15 @@ type Built struct {
 	Profile    map[string]any `json:"-"`
 	Groups     []any          `json:"-"`
 	Selections map[string]any `json:"-"`
+	// PolicyMembers 是兜底 selector 此刻的成员(上游 sing-box config.meta.json 的 dnsPolicyMembers)。
+	PolicyMembers []string `json:"-"`
+	// FlipNames / FlipBypassCandidates 是 core configDetailed 随配置给出的热切换元数据输入
+	// (策略名→obflip-* tag、入口旁路 geoip-* 候选),上游 sing-box config.meta.json 的 flip 段用。
+	FlipNames            map[string]string `json:"-"`
+	FlipBypassCandidates []string          `json:"-"`
+	// LocalSubnets / SystemDNS 是这次生成时交给 core 的本机网段 / 系统 DNS(上游 buildInputs 用)。
+	LocalSubnets []string `json:"-"`
+	SystemDNS    []string `json:"-"`
 	// FirstLayer 是这次部署要写进 config.meta.json 的 firstLayer(除 DNS 转发那 7 个键之外的部分),
 	// 由 kernelgen 生成后算好;部署流程在 DNS 接管之后合并写盘。nil = 不算。
 	FirstLayer map[string]any `json:"-"`
@@ -400,18 +412,27 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 			selections = live
 		}
 	}
+	directHostCidrs := []any{}
+	if g.sys.ResolveDirectCIDRs != nil {
+		if v, ok := prof["directForNodes"].(bool); !ok || v {
+			if cidrs := g.sys.ResolveDirectCIDRs(ctx, nodes, subList); len(cidrs) > 0 {
+				directHostCidrs = strs(cidrs)
+			}
+		}
+	}
 	args := map[string]any{
-		"platform":      g.opt.Platform,
-		"cacheFilePath": g.opt.CacheFile,
-		"rulesetDir":    g.opt.RulesetDir,
-		"tlsCert":       map[string]any{"certPath": g.opt.CertPath, "keyPath": g.opt.KeyPath},
-		"selections":    selections,
-		"nodes":         nodes,
-		"userGroups":    groups,
-		"subscriptions": subsForCore(subList),
-		"profile":       p,
-		"systemDns":     strs(resolvers),
-		"localSubnets":  strs(subnets),
+		"platform":        g.opt.Platform,
+		"directHostCidrs": directHostCidrs,
+		"cacheFilePath":   g.opt.CacheFile,
+		"rulesetDir":      g.opt.RulesetDir,
+		"tlsCert":         map[string]any{"certPath": g.opt.CertPath, "keyPath": g.opt.KeyPath},
+		"selections":      selections,
+		"nodes":           nodes,
+		"userGroups":      groups,
+		"subscriptions":   subsForCore(subList),
+		"profile":         p,
+		"systemDns":       strs(resolvers),
+		"localSubnets":    strs(subnets),
 		// 订阅加速域名(上游 v0.1.509 写死的三条):route 直连 + dns 直连解析。462 没有,511 有。
 		"ghfastDirect": true,
 		"chainNodes":   chains,
@@ -423,20 +444,34 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 		args["dnsFilter"], args["filterExpectedKey"] = filterArt, filterKey
 	}
 	var res struct {
-		Config        json.RawMessage `json:"config"`
-		DNSRuleOwners any             `json:"dnsRuleOwners"`
-		DirectHosts   any             `json:"directHosts"`
-		Failover      any             `json:"failover"`
-		FlipFlags     map[string]bool `json:"flipFlags"`
-		BypassPlan    any             `json:"nativeBypassPlan"`
-		FakeIPPools   []string        `json:"fakeIpPools"`
-		Builtin       BuiltinTags     `json:"builtin"`
+		Config               json.RawMessage   `json:"config"`
+		DNSRuleOwners        any               `json:"dnsRuleOwners"`
+		DirectHosts          any               `json:"directHosts"`
+		Failover             any               `json:"failover"`
+		FlipFlags            map[string]bool   `json:"flipFlags"`
+		BypassPlan           any               `json:"nativeBypassPlan"`
+		FakeIPPools          []string          `json:"fakeIpPools"`
+		Builtin              BuiltinTags       `json:"builtin"`
+		FlipNames            map[string]string `json:"flipNames"`
+		FlipBypassCandidates []string          `json:"flipBypassCandidates"`
 	}
 	if err := g.core.CallInto(ctx, "configDetailed", []any{args}, &res); err != nil {
 		return nil, err
 	}
+	flipNames := res.FlipNames
+	if flipNames == nil {
+		flipNames = map[string]string{}
+	}
+	flipCandidates := res.FlipBypassCandidates
+	if flipCandidates == nil {
+		flipCandidates = []string{}
+	}
+	localSubnets := append([]string{}, subnets...)
+	systemDNS := append([]string{}, resolvers...)
 	b := &Built{DNSRuleOwners: res.DNSRuleOwners, DirectHosts: res.DirectHosts, Failover: res.Failover, FlipFlags: res.FlipFlags,
 		BypassPlan: res.BypassPlan, FakeIPPools: res.FakeIPPools, Builtin: res.Builtin,
+		FlipNames: flipNames, FlipBypassCandidates: flipCandidates,
+		LocalSubnets: localSubnets, SystemDNS: systemDNS,
 		NodeCount: len(nodes), ProfileSecret: secret, rawConfigBytes: []byte(res.Config),
 		Nodes: nodes, Subscriptions: subList,
 		Profile: prof, Groups: groups, Selections: selections}

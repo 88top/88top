@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -128,6 +129,11 @@ func (h *handlers) apply(w http.ResponseWriter, r *http.Request) {
 // 只预览、不保存、不应用;地址和名单内容有问题 400,拉取失败 502。
 func (h *handlers) previewList(w http.ResponseWriter, r *http.Request) {
 	httpx.NoStore(w)
+	action := r.URL.Query().Get("action")
+	if action != "" && action != "all" && action != "allow" && action != "block" {
+		httpx.Error(w, http.StatusBadRequest, "无效的规则筛选类型")
+		return
+	}
 	if h.preview == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "名单预览不可用")
 		return
@@ -135,7 +141,12 @@ func (h *handlers) previewList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	u := strings.TrimSpace(q.Get("url"))
 	if u == "" {
-		httpx.Error(w, http.StatusBadRequest, "缺少 url 参数")
+		httpx.Error(w, http.StatusBadRequest, "请填写名单网址")
+		return
+	}
+	pu, perr := url.Parse(u)
+	if perr != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Hostname() == "" || pu.User != nil {
+		httpx.Error(w, http.StatusBadRequest, "名单地址必须是 HTTP / HTTPS 网址,且不能包含用户名或密码")
 		return
 	}
 	res, err := h.preview(r.Context(), dnsfilter.PreviewQuery{
@@ -149,11 +160,11 @@ func (h *handlers) previewList(w http.ResponseWriter, r *http.Request) {
 		case errors.As(err, &in):
 			httpx.Error(w, http.StatusBadRequest, in.Msg)
 		case errors.As(err, &fe):
-			httpx.Error(w, http.StatusBadGateway, fe.Msg)
+			httpx.Error(w, http.StatusBadRequest, fe.Msg)
 		case errors.Is(err, dnsfilter.ErrNoRules), errors.Is(err, dnsfilter.ErrBinary), errors.Is(err, dnsfilter.ErrTooMany):
 			httpx.Error(w, http.StatusBadRequest, err.Error())
 		default:
-			httpx.Error(w, http.StatusBadRequest, "名单解析失败: "+err.Error())
+			httpx.Error(w, http.StatusBadRequest, err.Error())
 		}
 		return
 	}
@@ -229,7 +240,7 @@ func (h *handlers) enabled(ctx context.Context) (bool, error) {
 
 // records 对应前端 fetchDnsFilterRecords:GET ?search=&result=&page=&pageSize=。
 // 返回 dnsmasq 查询日志里最近的查询(新的在前),result 为 "" 是全部、"dnsmasq" 是 dnsmasq 自己答的(缓存和本地记录)、
-// 其余按 blocked / allowed / error / unknown / cached / local 精确匹配;每页最多 100 条。没有日志来源时回空页,不报错。
+// 其余按 blocked / allowed / error / unknown / cached / local 精确匹配;每页最多 1000 条,默认 20。没有日志来源时回空页,不报错。
 func (h *handlers) records(w http.ResponseWriter, r *http.Request) {
 	httpx.NoStore(w)
 	q := r.URL.Query()
@@ -237,6 +248,9 @@ func (h *handlers) records(w http.ResponseWriter, r *http.Request) {
 	if h.log == nil {
 		if size <= 0 {
 			size = 20
+		}
+		if size > 1000 {
+			size = 1000
 		}
 		httpx.JSON(w, http.StatusOK, dnsqlog.Page{Rows: []dnsqlog.Record{}, Page: 1, PageSize: size})
 		return

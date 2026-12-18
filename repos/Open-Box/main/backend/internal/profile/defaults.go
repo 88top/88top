@@ -213,7 +213,7 @@ func DefaultGroupsInput() []any {
 
 // Default 返回一份完整的默认档案。
 func Default() map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"region":               RegionCN,
 		"ipv6":                 false,
 		"ipv6Proxy":            "node",
@@ -225,8 +225,11 @@ func Default() map[string]any {
 		"bypassPortsMode":      "blacklist",
 		"mihomoTlsSniffPorts":  "",
 		"tun":                  map[string]any{"autoRedirect": true, "stack": "mixed", "mtu": float64(0), "tcpMss": float64(0)},
-		"dns":                  DefaultDNS(RegionCN),
-		"routing":              DefaultRouting(),
+		// 462/511 默认档案包含 bandwidth 与 nodeScoreWeights（业务优选 businessPreference 属例外 C 不加）。
+		"bandwidth":        map[string]any{"intervalHours": float64(12), "maxDownloadMB": float64(64), "endpoint": "cloudflare", "customUrl": ""},
+		"nodeScoreWeights": map[string]any{"latency": float64(40), "download": float64(30), "jitter": float64(30)},
+		"dns":              DefaultDNS(RegionCN),
+		"routing":          DefaultRouting(),
 		// 测速地址与上游 engine/test-url.mjs 的两条常量一字不差:默认 HTTP(内核侧原样保留协议)。
 		// 以前这里写的是 https 版本,和上游默认不一致,自动择优组与内置直连出站一开始就多一跳 TLS。
 		"testUrl":            DefaultTestURL,
@@ -239,14 +242,16 @@ func Default() map[string]any {
 		"clientRoutes": []any{},
 		"chainProxies": []any{},
 	}
+	// 读档案时的 effective() 会把种子里的策略默认出口 proxy 规整成具体组「所有-手动」；
+	// Default() 必须返回同一形态，否则全新档案 Get 与 Default 不一致。
+	normalizePolicyDefaults(out)
+	return out
 }
 
 // RegionDefaults 是 GET /api/openbox/profile/defaults?region=x 的 defaults 字段。
 func RegionDefaults(region string) map[string]any {
+	// 511 实测：cn 与 intl 都返回 fallbackDefault=proxy；旧实现对非 cn 写 direct 与 511 不一致。
 	fallback := "proxy"
-	if region != RegionCN {
-		fallback = "direct"
-	}
 	return map[string]any{
 		"fallbackDefault": fallback,
 		"dns":             map[string]any{"split": true},

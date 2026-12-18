@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -172,10 +174,85 @@ func fail(w http.ResponseWriter, err error, what string) {
 	}
 }
 
+func validJobURL(s string) bool {
+	t := strings.TrimSpace(s)
+	if s == "" || len(s) > 2048 || t == "" {
+		return false
+	}
+	if strings.ContainsAny(t, " \t\r\n") {
+		return false
+	}
+	lower := strings.ToLower(t)
+	if strings.HasPrefix(lower, "http://") {
+		return len(t) > len("http://")
+	}
+	if strings.HasPrefix(lower, "https://") {
+		return len(t) > len("https://")
+	}
+	return false
+}
+
 func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 	httpx.NoStore(w)
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if rerr != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(rerr, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
+		httpx.Error(w, http.StatusBadRequest, rerr.Error())
+		return
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		raw = []byte("{}")
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &env); err != nil {
+		httpx.Error(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	previewBody := false
+	for _, k := range []string{"url", "urls", "content", "loginId", "urlEntries"} {
+		if v, ok := env[k]; ok && string(v) != "null" && string(v) != `""` && string(v) != "[]" {
+			previewBody = true
+		}
+	}
+	if !previewBody {
+		jv, has := env["jobs"]
+		var arr []json.RawMessage
+		if !has || json.Unmarshal(jv, &arr) != nil || arr == nil || len(arr) == 0 {
+			httpx.Error(w, http.StatusBadRequest, "jobs must be a non-empty array")
+			return
+		}
+		if len(arr) > 1000 {
+			httpx.Error(w, http.StatusBadRequest, "too many targets (max 1000)")
+			return
+		}
+		for _, it := range arr {
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(it, &obj) != nil || obj == nil {
+				httpx.Error(w, http.StatusBadRequest, "jobs[] must be { tag, url?, record? }")
+				return
+			}
+			tv, has := obj["tag"]
+			var tag string
+			if !has || len(tv) == 0 || tv[0] != '"' || json.Unmarshal(tv, &tag) != nil || tag == "" || len([]rune(tag)) > 256 {
+				httpx.Error(w, http.StatusBadRequest, "jobs[] must be { tag, url?, record? }")
+				return
+			}
+			if uv, has := obj["url"]; has {
+				var us string
+				if len(uv) == 0 || uv[0] != '"' || json.Unmarshal(uv, &us) != nil || !validJobURL(us) {
+					httpx.Error(w, http.StatusBadRequest, "bad url for "+tag)
+					return
+				}
+			}
+		}
+	}
 	var req nodesReq
-	if !httpx.DecodeJSON(w, r, &req, maxBody) {
+	if err := json.Unmarshal(raw, &req); err != nil {
+		httpx.Error(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	ctx := r.Context()
@@ -186,11 +263,11 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 	)
 	if req.isPreview() {
 		if len(req.Tags) == 0 {
-			httpx.Error(w, http.StatusBadRequest, "tags 不能为空")
+			httpx.Error(w, http.StatusBadRequest, "tags must be a non-empty array")
 			return
 		}
-		if len(req.Tags) > probe.MaxJobs {
-			httpx.Error(w, http.StatusBadRequest, "一次测的节点太多")
+		if len(req.Tags) > 100 {
+			httpx.Error(w, http.StatusBadRequest, "too many targets (max 100)")
 			return
 		}
 		src := subs.Source{URL: req.URL, URLs: req.URLs, URLEntries: req.URLEntries, Content: req.Content, UserAgent: req.UserAgent, LoginID: req.LoginID}
@@ -446,6 +523,8 @@ func isFailedReason(reason string) bool {
 // record 把已保存节点的测速结果记进延迟历史,返回整份最新的历史;不记(没接历史 / 全都 record=false / 写盘失败)返回 nil。
 // 测速本身已经成功,记历史失败不该让它整体失败。
 // 只记真测过的:通了记耗时(至少 1),超时 / 被拒 / 失败记 0;invalid / not-found 这类「根本没测」的不记。
+// 内核 15 秒去重复用的结果(reused=true)同样要记:这个结果可能是内核后台健康检查刚测出来的,
+// 面板的延迟历史里还没有这一笔;跳过会让面板继续显示上一次的旧值(第一次手动测速后卡片残留旧成功数/旧延迟)。
 // 节点组经临时实例测出来的结果不知道当时选中了哪个节点,所以这里的样本不带 node(内核同步来的带)。
 func (h *handlers) record(ctx context.Context, jobs []storedJob, res []probe.Result) latencyhistory.History {
 	if h.History == nil || len(jobs) == 0 || len(res) != len(jobs) {
@@ -458,10 +537,6 @@ func (h *handlers) record(ctx context.Context, jobs []storedJob, res []probe.Res
 			continue
 		}
 		r := res[i]
-		// 内核拿的是别人刚测完的结果(定时测速 / 上一次手动测速):那一笔已经记过了,不再记第二笔。
-		if r.Reused {
-			continue
-		}
 		delay := 0
 		switch {
 		case r.OK:
@@ -559,7 +634,7 @@ func normalizeIPURLs(list []string) ([]string, error) {
 		raw = strings.TrimSpace(raw)
 		u, err := url.Parse(raw)
 		if err != nil || u.Scheme != "https" || u.User != nil || !ipHosts[strings.ToLower(u.Hostname())] || (u.Port() != "" && u.Port() != "443") {
-			return nil, errors.New("ipUrls 里有不支持的地址:只认 https 的 ip.net.coffee")
+			return nil, errors.New("IP 信息接口仅支持 Net.Coffee")
 		}
 		u.Fragment = ""
 		u.Host = strings.ToLower(u.Hostname()) // 主机名不分大小写、默认端口 443 省掉,「同一个地址」才能去重
@@ -575,19 +650,95 @@ func normalizeIPURLs(list []string) ([]string, error) {
 	return out, nil
 }
 
+func decodeChainReq(raw []byte) (chainReq, string) {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		raw = []byte("{}")
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return chainReq{}, err.Error()
+	}
+	str := func(k string) string {
+		v, ok := env[k]
+		if !ok || len(v) == 0 || v[0] != '"' {
+			return ""
+		}
+		var s string
+		if json.Unmarshal(v, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	var req chainReq
+	req.Link, req.Upstream, req.TestURL = str("link"), str("upstream"), str("testUrl")
+	if v, ok := env["timeoutMs"]; ok {
+		var f float64
+		if json.Unmarshal(v, &f) == nil {
+			req.TimeoutMs = int(f)
+		}
+	}
+	if v, ok := env["ipUrls"]; ok {
+		var arr []any
+		if json.Unmarshal(v, &arr) == nil {
+			for _, x := range arr {
+				if s, ok := x.(string); ok {
+					req.IPURLs = append(req.IPURLs, s)
+				} else {
+					req.IPURLs = append(req.IPURLs, fmt.Sprint(x))
+				}
+			}
+		}
+	}
+	return req, ""
+}
+
+func probeableNode(cfg map[string]any, leaf string) bool {
+	for _, k := range []string{"outbounds", "endpoints"} {
+		list, _ := cfg[k].([]any)
+		for _, item := range list {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			tag, _ := m["tag"].(string)
+			if tag != leaf {
+				continue
+			}
+			typ, _ := m["type"].(string)
+			switch typ {
+			case "selector", "urltest", "fallback", "loadbalance", "direct", "block":
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
 	httpx.NoStore(w)
-	var req chainReq
-	if !httpx.DecodeJSON(w, r, &req, 1<<20) {
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if rerr != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(rerr, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
+		httpx.Error(w, http.StatusBadRequest, rerr.Error())
+		return
+	}
+	req, derr := decodeChainReq(raw)
+	if derr != "" {
+		httpx.Error(w, http.StatusBadRequest, derr)
 		return
 	}
 	req.Link, req.Upstream = strings.TrimSpace(req.Link), strings.TrimSpace(req.Upstream)
-	if req.Link == "" {
-		httpx.Error(w, http.StatusBadRequest, "请填写链式代理的链接")
+	if _, err := sub.ParseChainNode(req.Link); err != nil {
+		httpx.Error(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.Upstream == "" {
-		httpx.Error(w, http.StatusBadRequest, "请选择上游节点或节点组")
+	if req.Upstream == "" || len([]rune(req.Upstream)) > 64 {
+		httpx.Error(w, http.StatusBadRequest, "还没有选上游")
 		return
 	}
 	ipURLs, err := normalizeIPURLs(req.IPURLs)
@@ -596,6 +747,16 @@ func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	base, err := h.Gen.Build(ctx)
+	if err != nil {
+		fail(w, err, "生成配置失败")
+		return
+	}
+	leaf := ResolveVia(base.Config, req.Upstream)
+	if !probeableNode(base.Config, leaf) {
+		httpx.Error(w, http.StatusConflict, fmt.Sprintf("上游「%s」此刻落在「%s」,不是可以测的节点", req.Upstream, leaf))
+		return
+	}
 	ov, err := singbox.ChainOverride(chainProbeTag, req.Link, req.Upstream)
 	if err != nil {
 		httpx.Error(w, http.StatusBadRequest, err.Error())

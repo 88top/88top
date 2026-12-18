@@ -97,9 +97,7 @@ func Register(mux *http.ServeMux, d Deps) {
 		http.MethodPost: d.configFile,
 	}))
 	// App 用的公开接口:路径在 /api/ 之外,不过登录鉴权(鉴权只拦 /api/)。
-	mux.HandleFunc("/client/v1/share", httpx.Methods(map[string]http.HandlerFunc{
-		http.MethodGet: d.shareGet,
-	}))
+	// 511：/client/v1/share 已无公开 GET 路由，未知 /client/v1/* 由 clientV1Fallback 返回纯文本 404。
 	mux.HandleFunc("/client/v1/{routerId}/share/{serverId}/pair", httpx.Methods(map[string]http.HandlerFunc{
 		http.MethodGet:  d.sharePairGet,
 		http.MethodPost: d.sharePairPost,
@@ -497,7 +495,7 @@ func writePairErr(w http.ResponseWriter, err error) {
 		httpx.Error(w, http.StatusTooManyRequests, "locked")
 	case errors.As(err, &bad):
 		httpx.JSON(w, http.StatusForbidden, map[string]any{"error": "bad_code", "remaining": bad.Remaining})
-	case errors.Is(err, clientapp.ErrTokenNotFound):
+	case errors.Is(err, clientapp.ErrTokenNotFound), errors.Is(err, clientapp.ErrSyncNotFound):
 		httpx.Error(w, http.StatusNotFound, "not found")
 	case errors.Is(err, clientapp.ErrSnapshotChanged):
 		httpx.Error(w, http.StatusNotFound, "snapshot changed")
