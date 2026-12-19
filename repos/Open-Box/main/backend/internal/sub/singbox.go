@@ -12,6 +12,12 @@ var singBoxNodeTypes = map[string]bool{
 	"tuic": true, "anytls": true, "socks": true, "http": true,
 }
 
+// SupportedBySingBox 报告节点类型是否由 sing-box 出站生成器认识。
+// 订阅预览/save 的内核校验只校验这些类型:511 对不认识的类型(如 snell)保留、不交给内核剔掉。
+func SupportedBySingBox(typ string) bool {
+	return typ == "wireguard" || singBoxNodeTypes[typ]
+}
+
 // 不是节点的内置出站类型,直接忽略(不算「没能导入」)。
 var singBoxNonNode = map[string]bool{
 	"direct": true, "block": true, "dns": true, "selector": true, "urltest": true,
@@ -22,20 +28,19 @@ func parseSingBox(data []byte) (*Result, error) {
 	var outs []any
 	var top any
 	if err := json.Unmarshal(data, &top); err != nil {
-		// 上游 engine/singbox-in.mjs 对坏 JSON 返回空集,不抛错。
-		return &Result{Format: FormatSingBox, Nodes: []Node{}, Skipped: []Skipped{}}, nil
+		return nil, ErrUnrecognized
 	}
 	var hints []string
-	switch v := top.(type) {
-	case map[string]any:
-		// 只有 endpoints(比如纯 wireguard)的配置也要认;两样都没有才算认不出。
-		if arr, ok := v["outbounds"].([]any); ok {
-			outs = arr
-		}
-		hints = singboxDNSHints(v)
-	case []any:
-		outs = v
+	v, ok := top.(map[string]any)
+	if !ok {
+		return nil, ErrUnrecognized
 	}
+	arr, ok := v["outbounds"].([]any)
+	if !ok {
+		return nil, ErrUnrecognized
+	}
+	outs = arr
+	hints = singboxDNSHints(v)
 	res := &Result{Format: FormatSingBox, Nodes: []Node{}, Skipped: []Skipped{}, DNSHints: hints}
 	for _, o := range outs {
 		m, ok := o.(map[string]any)
@@ -48,14 +53,14 @@ func parseSingBox(data []byte) (*Result, error) {
 			continue
 		}
 		if !singBoxNodeTypes[typ] {
-			res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: typ, Reason: ReasonUnsupportedType})
+			res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: typ})
 			continue
 		}
 		server, _ := m["server"].(string)
 		pf, _ := m["server_port"].(float64)
 		port := int(pf)
 		if strings.TrimSpace(server) == "" || port < 1 || port > 65535 {
-			res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: typ, Reason: ReasonInvalid, Detail: "缺少服务器地址或端口"})
+			res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: typ, Reason: ReasonInvalid})
 			continue
 		}
 		if t, ok := m["transport"].(map[string]any); ok {
@@ -83,7 +88,7 @@ func parseSingBox(data []byte) (*Result, error) {
 			break
 		}
 	}
-	if v, ok := top.(map[string]any); ok && len(res.Nodes) < MaxNodes {
+	if len(res.Nodes) < MaxNodes {
 		parseSingBoxEndpoints(v, res)
 	}
 	return res, nil
@@ -112,7 +117,7 @@ func parseSingBoxEndpoints(doc map[string]any, res *Result) {
 		pf, _ := peer["port"].(float64)
 		port := int(pf)
 		if strings.TrimSpace(server) == "" || port < 1 || port > 65535 {
-			res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: "wireguard", Reason: ReasonInvalid, Detail: "缺少服务器地址或端口"})
+			res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: "wireguard", Reason: ReasonInvalid})
 			continue
 		}
 		local := []any{}

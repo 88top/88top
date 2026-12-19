@@ -2,11 +2,13 @@
 package subscriptions
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
@@ -143,7 +145,7 @@ func Register(mux *http.ServeMux, d Deps) {
 	mux.HandleFunc("/api/openbox/subscriptions", httpx.Methods(map[string]http.HandlerFunc{
 		http.MethodGet: h.list, http.MethodPost: h.create,
 	}))
-	mux.HandleFunc("/api/openbox/subscriptions/preview", httpx.Methods(map[string]http.HandlerFunc{http.MethodPost: h.preview}))
+	mux.HandleFunc("/api/openbox/subscriptions/preview", httpx.Methods(map[string]http.HandlerFunc{http.MethodPost: h.preview, http.MethodPut: h.patch}))
 	mux.HandleFunc("/api/openbox/subscriptions/login", httpx.Methods(map[string]http.HandlerFunc{http.MethodPost: h.login}))
 	mux.HandleFunc("/api/openbox/subscriptions/node-share", httpx.Methods(map[string]http.HandlerFunc{http.MethodPost: h.nodeShare}))
 	mux.HandleFunc("/api/openbox/subscriptions/updates", httpx.Methods(map[string]http.HandlerFunc{http.MethodGet: h.updates}))
@@ -157,28 +159,37 @@ func Register(mux *http.ServeMux, d Deps) {
 // decode 读请求体为 JSON 对象。字段逐个检查(parse),这样能区分「没传」和「传了 null」。
 func decode(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
-	dec := json.NewDecoder(r.Body)
-	var raw map[string]any
-	if err := dec.Decode(&raw); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
 			return nil, false
 		}
-		// 511/express:空请求体当空对象,由后续必填项校验给文案(不是报 EOF)。
-		if errors.Is(err, io.EOF) {
-			raw = map[string]any{}
-		} else {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
-			return nil, false
-		}
+		httpx.Error(w, http.StatusBadRequest, err.Error())
+		return nil, false
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		httpx.Error(w, http.StatusBadRequest, "trailing data")
+	trimmed := bytes.TrimSpace(body)
+	raw := map[string]any{}
+	if len(trimmed) == 0 {
+		// 511:空请求体当空对象,由后续必填项校验给文案。
+		return raw, true
+	}
+	// 511 用 json.Unmarshal:语法错误原样返回 Go 的文案;顶层不是对象统一报 body must be a JSON object。
+	if err := json.Unmarshal(trimmed, new(json.RawMessage)); err != nil {
+		httpx.Error(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	if trimmed[0] != '{' {
+		httpx.Error(w, http.StatusBadRequest, "body must be a JSON object")
+		return nil, false
+	}
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		httpx.Error(w, http.StatusBadRequest, err.Error())
 		return nil, false
 	}
 	if raw == nil {
-		httpx.Error(w, http.StatusBadRequest, "请求体必须是 JSON 对象")
+		httpx.Error(w, http.StatusBadRequest, "body must be a JSON object")
 		return nil, false
 	}
 	return raw, true
@@ -209,7 +220,7 @@ func obj(raw map[string]any, k string) (m map[string]any, set bool, ok bool) {
 }
 
 // parse 把原始 JSON 转成 subs.Input 和预览用的来源。
-func parse(w http.ResponseWriter, raw map[string]any) (subs.Input, subs.Source, bool) {
+func parse(w http.ResponseWriter, raw map[string]any, create bool) (subs.Input, subs.Source, bool) {
 	fail := func(msg string) (subs.Input, subs.Source, bool) {
 		httpx.Error(w, http.StatusBadRequest, msg)
 		return subs.Input{}, subs.Source{}, false
@@ -286,14 +297,39 @@ func parse(w http.ResponseWriter, raw map[string]any) (subs.Input, subs.Source, 
 		in.Source = &cp
 	}
 	var ok bool
-	if in.Rename, _, ok = obj(raw, "renameOptions"); !ok {
-		return fail("renameOptions 必须是对象")
+	// 511 创建口径:直连开关类型 → name/来源 → renameOptions/autoUpdate/nodeDns/其它开关。
+	for _, k := range []string{"directWebsite", "directSubscription", "directNodes"} {
+		v, has := raw[k]
+		if !has || v == nil {
+			continue
+		}
+		b, isBool := v.(bool)
+		if !isBool {
+			return fail(k + " must be a boolean")
+		}
+		switch k {
+		case "directWebsite":
+			in.DirectWebsite = &b
+		case "directSubscription":
+			in.DirectSubscription = &b
+		default:
+			in.DirectNodes = &b
+		}
+	}
+	if in.NodeDNS, in.NodeDNSSet, ok = obj(raw, "nodeDns"); !ok {
+		return fail("nodeDns must be an object")
+	}
+	if create && in.Source != nil {
+		if err := subs.ValidateCreateSource(in.Name, src); err != nil {
+			return fail(err.Error())
+		}
+	}
+	// 511:renameOptions 非对象按未传处理(预览同样宽松),不在这里 400。
+	if m, isObj := raw["renameOptions"].(map[string]any); isObj {
+		in.Rename = m
 	}
 	if in.AutoUpdate, in.AutoSet, ok = obj(raw, "autoUpdate"); !ok {
 		return fail("autoUpdate 必须是对象或 null")
-	}
-	if in.NodeDNS, in.NodeDNSSet, ok = obj(raw, "nodeDns"); !ok {
-		return fail("nodeDns 必须是对象或 null")
 	}
 	if v, has := raw["nodeDnsAuto"]; has && v != nil {
 		b, isBool := v.(bool)
@@ -308,24 +344,6 @@ func parse(w http.ResponseWriter, raw map[string]any) (subs.Input, subs.Source, 
 			return fail("enabled 必须是布尔值")
 		}
 		in.Enabled = &b
-	}
-	for _, k := range []string{"directWebsite", "directSubscription", "directNodes"} {
-		v, has := raw[k]
-		if !has || v == nil {
-			continue
-		}
-		b, isBool := v.(bool)
-		if !isBool {
-			return fail(k + " 必须是布尔值")
-		}
-		switch k {
-		case "directWebsite":
-			in.DirectWebsite = &b
-		case "directSubscription":
-			in.DirectSubscription = &b
-		default:
-			in.DirectNodes = &b
-		}
 	}
 	if v, has := raw["bandwidthCheck"]; has && v != nil {
 		b, isBool := v.(bool)
@@ -343,7 +361,6 @@ func (h *handlers) fail(w http.ResponseWriter, err error, what string) {
 }
 
 func (h *handlers) list(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	recs, err := h.s.List(r.Context())
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "读取订阅失败: "+err.Error())
@@ -377,7 +394,7 @@ func (h *handlers) list(w http.ResponseWriter, r *http.Request) {
 			recs[i].DirectNodes = &v
 		}
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"subscriptions": recs})
+	httpx.JSONSorted(w, http.StatusOK, map[string]any{"subscriptions": recs})
 }
 
 // fillKernelStale 给每条订阅补上 KernelStale:本订阅的节点里有多少个还没进已部署的内核配置。
@@ -407,12 +424,11 @@ func (h *handlers) fillKernelStale(ctx context.Context, recs []subs.Record) {
 }
 
 func (h *handlers) create(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	raw, ok := decode(w, r)
 	if !ok {
 		return
 	}
-	in, _, ok := parse(w, raw)
+	in, _, ok := parse(w, raw, true)
 	if !ok {
 		return
 	}
@@ -422,7 +438,7 @@ func (h *handlers) create(w http.ResponseWriter, r *http.Request) {
 			h.fail(w, err, "保存订阅失败")
 			return
 		}
-		httpx.JSON(w, http.StatusOK, h.withApplied(r.Context(), res))
+		httpx.JSONSorted(w, http.StatusOK, h.withApplied(r.Context(), res))
 		return
 	}
 	st := newStream(w)
@@ -495,7 +511,6 @@ func parsePreview(raw map[string]any) (subs.Input, subs.Source) {
 }
 
 func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	raw, ok := decode(w, r)
 	if !ok {
 		return
@@ -511,7 +526,7 @@ func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
 			h.fail(w, err, "预览订阅失败")
 			return
 		}
-		httpx.JSON(w, http.StatusOK, res)
+		httpx.JSONSorted(w, http.StatusOK, res)
 		return
 	}
 	st := newStream(w)
@@ -526,7 +541,6 @@ func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
 // login 登录来源:用机场账号(Xboard / V2Board)登录,返回预览 + loginId + 账号信息。
 // 密码只在这一次请求里出现,服务端加密存进会话,之后预览 / 保存 / 定期更新只带 loginId。
 func (h *handlers) login(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	raw, ok := decode(w, r)
 	if !ok {
 		return
@@ -555,7 +569,7 @@ func (h *handlers) login(w http.ResponseWriter, r *http.Request) {
 			h.fail(w, err, "登录订阅失败")
 			return
 		}
-		httpx.JSON(w, http.StatusOK, res)
+		httpx.JSONSorted(w, http.StatusOK, res)
 		return
 	}
 	st := newStream(w)
@@ -568,26 +582,48 @@ func (h *handlers) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) patch(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
+	// 511:先确认订阅存在(不存在直接 404 subscription not found),再看请求体。
+	id := r.PathValue("id")
+	if id == "" {
+		// PUT /subscriptions/preview 这类字面路径被动态 {id} 更新捕获时,511 把字面词当 id(缺失→404 subscription not found)。
+		id = strings.TrimPrefix(r.URL.Path, "/api/openbox/subscriptions/")
+		id = strings.Trim(id, "/")
+	}
+	recs, err := h.s.List(r.Context())
+	if err != nil {
+		httpx.Error(w, http.StatusInternalServerError, "读取订阅失败: "+err.Error())
+		return
+	}
+	found := false
+	for i := range recs {
+		if recs[i].ID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		httpx.Error(w, http.StatusNotFound, subs.ErrNotFound.Error())
+		return
+	}
 	raw, ok := decode(w, r)
 	if !ok {
 		return
 	}
-	in, _, ok := parse(w, raw)
+	in, _, ok := parse(w, raw, false)
 	if !ok {
 		return
 	}
 	if !acceptsNDJSON(r) {
-		res, err := h.s.Update(r.Context(), r.PathValue("id"), in)
+		res, err := h.s.Update(r.Context(), id, in)
 		if err != nil {
 			h.fail(w, err, "修改订阅失败")
 			return
 		}
-		httpx.JSON(w, http.StatusOK, h.withApplied(r.Context(), res))
+		httpx.JSONSorted(w, http.StatusOK, h.withApplied(r.Context(), res))
 		return
 	}
 	st := newStream(w)
-	res, err := h.s.Update(subs.WithProgress(r.Context(), st.progress), r.PathValue("id"), in)
+	res, err := h.s.Update(subs.WithProgress(r.Context(), st.progress), id, in)
 	if err != nil {
 		st.fail(err, "修改订阅失败")
 		return
@@ -596,7 +632,6 @@ func (h *handlers) patch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) delete(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	changed, err := h.s.Delete(r.Context(), r.PathValue("id"))
 	if err != nil {
 		h.fail(w, err, "删除订阅失败")
@@ -606,14 +641,14 @@ func (h *handlers) delete(w http.ResponseWriter, r *http.Request) {
 	if ap := h.appliedFor(r.Context(), changed); ap != nil {
 		out["applied"] = ap
 	}
-	httpx.JSON(w, http.StatusOK, out)
+	httpx.JSONSorted(w, http.StatusOK, out)
 }
 
 func (h *handlers) order(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	raw, ok := decode(w, r)
-	if !ok {
-		return
+	// 511 实测:/order 坏 JSON 也当空对象处理,统一由 ids 校验回 ids must be an array of strings。
+	raw := map[string]any{}
+	if body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody)); err == nil {
+		_ = json.Unmarshal(bytes.TrimSpace(body), &raw)
 	}
 	arr, isArr := raw["ids"].([]any)
 	if !isArr {
@@ -638,23 +673,40 @@ func (h *handlers) order(w http.ResponseWriter, r *http.Request) {
 	if ap := h.appliedFor(r.Context(), changed); ap != nil {
 		out["applied"] = ap
 	}
-	httpx.JSON(w, http.StatusOK, out)
+	httpx.JSONSorted(w, http.StatusOK, out)
 }
 
 func (h *handlers) refresh(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
+	// 511:先确认订阅存在(不存在直接 404 subscription not found),再看请求体。
+	id := r.PathValue("id")
+	recs, err := h.s.List(r.Context())
+	if err != nil {
+		httpx.Error(w, http.StatusInternalServerError, "读取订阅失败: "+err.Error())
+		return
+	}
+	found := false
+	for i := range recs {
+		if recs[i].ID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		httpx.Error(w, http.StatusNotFound, subs.ErrNotFound.Error())
+		return
+	}
 	var req struct {
 		Rename map[string]any `json:"renameOptions"`
 	}
 	if !httpx.DecodeJSON(w, r, &req, 1<<20) {
 		return
 	}
-	res, err := h.s.Refresh(r.Context(), r.PathValue("id"), req.Rename)
+	res, err := h.s.Refresh(r.Context(), id, req.Rename)
 	if err != nil {
 		h.fail(w, err, "刷新订阅失败")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, h.withApplied(r.Context(), res))
+	httpx.JSONSorted(w, http.StatusOK, h.withApplied(r.Context(), res))
 }
 
 // updates 是订阅页的长轮询:?since=<上次拿到的 revision>。版本和 since 不同(或 since 为空)就立刻返回

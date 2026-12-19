@@ -142,40 +142,39 @@ func TestCheck(t *testing.T) {
 		{"端口中文逗号按上游口径不合法", `{"bypassPorts":"80，443"}`, "bypassPorts"},
 		{"端口空格分隔合法", `{"bypassPorts":"80 443"}`, ""},
 		{"端口越界", `{"bypassPorts":"70000"}`, "bypassPorts"},
-		{"端口范围反了", `{"bypassPorts":"200-100"}`, "端口范围"},
+		{"端口范围反了", `{"bypassPorts":"200-100"}`, "must be empty or ports"},
 		{"端口含字母", `{"bypassPortsWhitelist":"80,abc"}`, "bypassPortsWhitelist"},
 		{"端口为 0", `{"bypassPorts":"0"}`, "bypassPorts"},
 		{"Mihomo 额外嗅探端口合法", `{"mihomoTlsSniffPorts":"8443, 9443-9450"}`, ""},
 		{"Mihomo 额外嗅探端口为空合法", `{"mihomoTlsSniffPorts":""}`, ""},
 		{"Mihomo 额外嗅探端口越界", `{"mihomoTlsSniffPorts":"70000"}`, "mihomoTlsSniffPorts"},
-		{"Mihomo 额外嗅探端口范围反了", `{"mihomoTlsSniffPorts":"9450-9443"}`, "端口范围"},
+		{"Mihomo 额外嗅探端口范围反了", `{"mihomoTlsSniffPorts":"9450-9443"}`, "must be empty or ports"},
 		{"Mihomo 额外嗅探端口类型错", `{"mihomoTlsSniffPorts":8443}`, "mihomoTlsSniffPorts"},
-		{"端口过长", `{"bypassPorts":"` + strings.Repeat("1,", 300) + `"}`, "太长"},
+		{"端口过长", `{"bypassPorts":"` + strings.Repeat("1,", 300) + `"}`, "must be empty or ports"},
 		{"测速地址非 http", `{"testUrl":"ftp://a.b"}`, "testUrl"},
 		{"测速地址无主机", `{"testUrl":"http://"}`, "testUrl"},
 		{"测速地址为空合法", `{"directTestUrl":""}`, ""},
 		{"状态码合法", `{"testExpectedStatus":"200-399/204"}`, ""},
 		{"状态码星号合法", `{"testExpectedStatus":"*"}`, ""},
 		{"状态码非法", `{"testExpectedStatus":"abc"}`, "testExpectedStatus"},
-		{"状态码范围反", `{"testExpectedStatus":"399-200"}`, "起点大于终点"},
+		{"状态码范围反", `{"testExpectedStatus":"399-200"}`, "must be status codes"},
 		{"tun.stack 非法", `{"tun":{"stack":"x"}}`, "tun.stack"},
 		{"tun.mtu 过小", `{"tun":{"mtu":100}}`, "tun.mtu"},
 		{"tun.mtu 为 0 合法", `{"tun":{"mtu":0}}`, ""},
-		{"tun.mtu 小数", `{"tun":{"mtu":1500.5}}`, "整数"},
+		{"tun.mtu 小数", `{"tun":{"mtu":1500.5}}`, "must be an integer"},
 		{"tun.tcpMss 过小", `{"tun":{"tcpMss":100}}`, "tun.tcpMss"},
-		{"tun 不是对象", `{"tun":5}`, "tun 必须是对象"},
+		{"tun 不是对象", `{"tun":5}`, "tun must be an object"},
 		{"dns.mode 非法", `{"dns":{"mode":"x"}}`, "dns.mode"},
 		{"dns.region 非法", `{"dns":{"region":"us"}}`, "dns.region"},
-		{"region 非法", `{"region":"us"}`, "region"},
 		{"上游填域名", `{"dns":{"direct":"dns.example.com"}}`, "IP"},
 		{"上游填 IPv6 合法", `{"dns":{"proxy":"2606:4700:4700::1111"}}`, ""},
 		{"上游协议非法", `{"dns":{"directProtocol":"quic"}}`, "directProtocol"},
 		{"上游端口 0", `{"dns":{"proxyPort":0}}`, "proxyPort"},
-		{"备用上游 4 个", `{"dns":{"directExtras":[{"server":"1.1.1.1"},{"server":"1.0.0.1"},{"server":"8.8.8.8"},{"server":"8.8.4.4"}]}}`, "最多"},
-		{"备用上游缺 server", `{"dns":{"directExtras":[{"port":53}]}}`, "缺少 server"},
+		{"备用上游 4 个", `{"dns":{"directExtras":[{"server":"1.1.1.1"},{"server":"1.0.0.1"},{"server":"8.8.8.8"},{"server":"8.8.4.4"}]}}`, "at most 3 upstreams"},
+		{"备用上游缺 server", `{"dns":{"directExtras":[{"port":53}]}}`, "must match the DNS protocol"},
 		{"备用上游合法", `{"dns":{"proxyExtras":[{"server":"8.8.8.8","protocol":"tcp","port":53}]}}`, ""},
 		{"备用上游端口越界", `{"dns":{"proxyExtras":[{"server":"8.8.8.8","port":70000}]}}`, "port"},
-		{"更新通道非法", `{"updates":{"openbox":{"channel":"x"}}}`, "channel"},
+		{"更新通道 511 不校验（按原样放行）", `{"updates":{"openbox":{"channel":"x"}}}`, ""},
 		{"更新时刻越界", `{"updates":{"openbox":{"hour":24}}}`, "hour"},
 		{"更新天数为 0", `{"updates":{"openbox":{"days":0}}}`, "days"},
 		{"域名上游整份合法", `{"dns":{"domainUpstreams":{"enabled":true,"rules":[{"id":"du-1","enabled":true,"matchType":"domain","domains":["a.example"],"protocol":"udp","server":"8.8.8.8"}]}}}`, ""},
@@ -183,16 +182,16 @@ func TestCheck(t *testing.T) {
 		{"域名上游 DoT 域名合法", `{"dns":{"domainUpstreams":{"enabled":true,"rules":[{"matchType":"domain","domains":["a.example"],"protocol":"tls","server":"dns.google"}]}}}`, ""},
 		{"域名上游停用也校验", `{"dns":{"domainUpstreams":{"enabled":false,"rules":[]}}}`, ""},
 		{"域名上游 enabled 类型错", `{"dns":{"domainUpstreams":{"enabled":"yes"}}}`, "domainUpstreams.enabled"},
-		{"域名上游不是对象", `{"dns":{"domainUpstreams":[]}}`, "domainUpstreams 必须是对象"},
-		{"域名上游 rules 不是数组", `{"dns":{"domainUpstreams":{"rules":{}}}}`, "rules 必须是数组"},
+		{"域名上游不是对象", `{"dns":{"domainUpstreams":[]}}`, "domainUpstreams 必须为对象"},
+		{"域名上游 rules 不是数组", `{"dns":{"domainUpstreams":{"rules":{}}}}`, "rules 必须为数组"},
 		{"域名上游 matchType 非法", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"suffix","domains":["a.example"],"server":"8.8.8.8"}]}}}`, "matchType"},
-		{"域名上游缺 server", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":["a.example"]}]}}}`, "缺少 server"},
-		{"域名上游 server 是 wan", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":["a.example"],"server":"wan"}]}}}`, "不能是 wan"},
-		{"域名上游 udp 填域名", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":["a.example"],"server":"dns.google"}]}}}`, "IP"},
-		{"域名上游域名空", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":[],"server":"8.8.8.8"}]}}}`, "至少要有 1 个域名"},
-		{"域名上游域名带星", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":["a.*.example"],"server":"8.8.8.8"}]}}}`, "不合法"},
-		{"域名上游域名类型错", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":[1],"server":"8.8.8.8"}]}}}`, "只能放字符串"},
-		{"域名上游规则不是对象", `{"dns":{"domainUpstreams":{"rules":["x"]}}}`, "必须是对象"},
+		{"域名上游缺 server", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":["a.example"]}]}}}`, "不能为空"},
+		{"域名上游 server 是 wan", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":["a.example"],"server":"wan"}]}}}`, "不能使用 wan"},
+		{"域名上游 udp 填域名", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":["a.example"],"server":"dns.google"}]}}}`, "上游 DNS 地址无效"},
+		{"域名上游域名空", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":[],"server":"8.8.8.8"}]}}}`, "必须为非空数组"},
+		{"域名上游域名带星", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":["a.*.example"],"server":"8.8.8.8"}]}}}`, "域名格式无效"},
+		{"域名上游域名类型错 511 接受", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":[1],"server":"8.8.8.8"}]}}}`, ""},
+		{"域名上游规则不是对象", `{"dns":{"domainUpstreams":{"rules":["x"]}}}`, "必须为对象"},
 		{"域名上游端口越界", `{"dns":{"domainUpstreams":{"rules":[{"matchType":"domain","domains":["a.example"],"server":"8.8.8.8","port":70000}]}}}`, "port"},
 		{"监听 53 端口 开启合法", `{"dns":{"listen53":true}}`, ""},
 		{"监听 53 端口 关闭合法", `{"dns":{"listen53":false}}`, ""},
@@ -241,15 +240,22 @@ func TestCheck(t *testing.T) {
 	}
 }
 
-func TestCheckClampsKeepMonths(t *testing.T) {
-	for in, want := range map[float64]float64{0: 1, -5: 1, 12: 12, 36: 36, 99: 36} {
+func TestCheckKeepMonths(t *testing.T) {
+	for _, in := range []float64{12, 36} {
 		p := Default()
 		p["traffic"] = map[string]any{"keepMonths": in}
 		if err := Check(p); err != nil {
 			t.Fatal(err)
 		}
-		if got := p["traffic"].(map[string]any)["keepMonths"]; got != want {
-			t.Errorf("keepMonths %v → %v,期望 %v", in, got, want)
+		if got := p["traffic"].(map[string]any)["keepMonths"]; got != in {
+			t.Errorf("keepMonths %v → %v", in, got)
+		}
+	}
+	for _, in := range []float64{0, -5, 37, 99} {
+		p := Default()
+		p["traffic"] = map[string]any{"keepMonths": in}
+		if err := Check(p); err == nil || !strings.Contains(err.Error(), "traffic.keepMonths must be an integer 1-36") {
+			t.Errorf("keepMonths %v 应报 1-36,得到 %v", in, err)
 		}
 	}
 }
@@ -342,7 +348,7 @@ func TestBusinessPreferenceIsDropped(t *testing.T) {
 func TestPatchPersistsFullProfileAndKeepsUnknownKeys(t *testing.T) {
 	svc, st := newSvc(t, nil)
 	ctx := context.Background()
-	got, err := svc.Patch(ctx, j(t, `{"ipv6":true,"dns":{"mode":"hijack"},"shareRegions":[{"id":"a","name":"甲","regions":["JP"],"rules":[],"catchAll":"direct"}],"serverInfo":{"name":"家里"},"someFutureKey":{"k":"v"}}`))
+	got, err := svc.Patch(ctx, j(t, `{"ipv6":true,"dns":{"mode":"hijack"},"shareRegions":[{"id":"a","name":"甲","regions":["JP"],"rules":[],"catchAll":"direct","default":true}],"serverInfo":{"name":"家里"},"someFutureKey":{"k":"v"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}

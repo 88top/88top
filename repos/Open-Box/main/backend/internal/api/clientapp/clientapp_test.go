@@ -38,7 +38,7 @@ func TestInfoOK(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
-	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+	if cc := rec.Header().Get("Cache-Control"); cc != "" {
 		t.Errorf("Cache-Control = %q", cc)
 	}
 	var m map[string]any
@@ -96,7 +96,7 @@ func TestClientConfigGetShape(t *testing.T) {
 	f := &fakeConfig{is: clientapp.Issue{Enabled: true, PairCode: "ABCD2345", Nonce: "0123456789abcdef", LastSyncAt: 5,
 		RouterID: "0123456789abcdef0123456789abcdef", RouterName: "Open-Box", LanAddresses: []string{"192.168.5.1"}, PanelPort: 3036}}
 	rec := callPath(t, Deps{Config: f}, http.MethodGet, "/api/openbox/client-config", "")
-	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "" {
 		t.Fatalf("%d %v %s", rec.Code, rec.Header(), rec.Body)
 	}
 	var m map[string]any
@@ -124,24 +124,28 @@ func TestClientConfigEnabled(t *testing.T) {
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"enabled":false}` || *f.setArg {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
-	// 坏请求体一律 400,且不能调到服务
-	for _, bad := range []string{``, `{}`, `{"enabled":null}`, `{"enabled":"true"}`, `{"enabled":1}`, `[]`, `{"enabled":true} x`, `not json`} {
+	// 511:缺 enabled/null/坏 JSON/数组/超限 → 400 enabled must be a boolean,不调用服务
+	for _, bad := range []string{``, `{}`, `{"enabled":null}`, `[]`, `{"enabled":true} x`, `not json`, `{"enabled":true,"pad":"` + strings.Repeat("x", 2000) + `"}`} {
 		f2 := &fakeConfig{}
 		rec = callPath(t, Deps{Config: f2}, http.MethodPut, "/api/openbox/client-config/enabled", bad)
-		if rec.Code != 400 || f2.setArg != nil {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "enabled must be a boolean") || f2.setArg != nil {
 			t.Errorf("%q: %d %s called=%v", bad, rec.Code, rec.Body, f2.setArg != nil)
 		}
 	}
-	rec = callPath(t, Deps{Config: &fakeConfig{}}, http.MethodPut, "/api/openbox/client-config/enabled", `{"enabled":true,"pad":"`+strings.Repeat("x", 2000)+`"}`)
-	if rec.Code != 413 {
-		t.Errorf("过大: %d", rec.Code)
+	// 511:键存在但不是布尔值(除 null)→ 按 false 保存并回 200
+	for _, nonBool := range []string{`{"enabled":"true"}`, `{"enabled":1}`} {
+		f2 := &fakeConfig{}
+		rec = callPath(t, Deps{Config: f2}, http.MethodPut, "/api/openbox/client-config/enabled", nonBool)
+		if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"enabled":false}` || f2.setArg == nil || *f2.setArg {
+			t.Errorf("%q: %d %s called=%v", nonBool, rec.Code, rec.Body, f2.setArg != nil)
+		}
 	}
 }
 
 func TestClientConfigRotate(t *testing.T) {
 	f := &fakeConfig{is: clientapp.Issue{PairCode: "ABCD2345", LanAddresses: []string{}}}
 	rec := callPath(t, Deps{Config: f}, http.MethodPost, "/api/openbox/client-config/rotate", "")
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ROTATED2") || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ROTATED2") || rec.Header().Get("Cache-Control") != "" {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 }
@@ -191,7 +195,7 @@ func TestEgressCountryHandler(t *testing.T) {
 	const path = "/api/openbox/client-app/egress-country"
 	ok := fakeEgress{e: clientapp.EgressCountry{IP: "203.0.113.7", Country: "JP", At: 1700000000000}}
 	rec := callPath(t, Deps{Egress: ok}, http.MethodPost, path, "")
-	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "" {
 		t.Fatalf("%d %v", rec.Code, rec.Header())
 	}
 	var m map[string]any
@@ -250,7 +254,7 @@ func TestClientConfigFile(t *testing.T) {
 		Router: clientapp.BundleRouter{ID: "r", Name: "n"},
 		KDF:    clientapp.KDFParams{Alg: clientapp.SealKDF, Iterations: 200000, Salt: "s"}, Data: "d"}}
 	rec := callPath(t, Deps{File: f}, http.MethodPost, "/api/openbox/client-config/file", `{"lan":"192.168.5.1","publicBase":"https://h/"}`)
-	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "" {
 		t.Fatalf("%d %v %s", rec.Code, rec.Header(), rec.Body)
 	}
 	if f.gotLan != "192.168.5.1" || f.gotPub != "https://h/" {
@@ -280,19 +284,24 @@ func TestClientConfigFileErrors(t *testing.T) {
 	if rec := callPath(t, Deps{File: &fakeFile{}}, http.MethodGet, "/api/openbox/client-config/file", ""); rec.Code != 404 {
 		t.Errorf("GET: %d", rec.Code)
 	}
-	// 请求体不是 JSON / 后面还跟东西 / 太大:400 或 413,且没调用服务
-	f := &fakeFile{}
-	for _, body := range []string{`nope`, `{} {}`, `{"lan":"` + strings.Repeat("a", 9000) + `"}`} {
+	// 511 实测:坏 JSON / 超长 body 不报错,按空参数继续调用服务
+	f := &fakeFile{b: clientapp.Bundle{Format: clientapp.BundleFormat, Version: 1}}
+	for _, body := range []string{`nope`, `{} {}`, `[]`} {
+		f.calls, f.gotLan, f.gotPub = 0, "x", "x"
 		rec := callPath(t, Deps{File: f}, http.MethodPost, "/api/openbox/client-config/file", body)
-		if rec.Code != 400 && rec.Code != 413 {
-			t.Errorf("坏请求体 %.20q: %d", body, rec.Code)
+		if rec.Code != 200 || f.calls != 1 || f.gotLan != "" || f.gotPub != "" {
+			t.Errorf("坏请求体 %.20q: %d calls=%d lan=%q pub=%q", body, rec.Code, f.calls, f.gotLan, f.gotPub)
 		}
 	}
-	if f.calls != 0 {
-		t.Errorf("坏请求体不该调用服务: %d", f.calls)
+	// 超长合法 JSON:511 原样收下 lan(不做校验/不截断)
+	longLan := strings.Repeat("a", 9000)
+	f.calls, f.gotLan, f.gotPub = 0, "", ""
+	rec := callPath(t, Deps{File: f}, http.MethodPost, "/api/openbox/client-config/file", `{"lan":"`+longLan+`"}`)
+	if rec.Code != 200 || f.calls != 1 || f.gotLan != longLan || f.gotPub != "" {
+		t.Errorf("长 lan: %d calls=%d len=%d", rec.Code, f.calls, len(f.gotLan))
 	}
 	// 参数不合格 400,带中文原因;别的错误 500 且不回显内部细节以外的东西
-	rec := callPath(t, Deps{File: &fakeFile{err: &clientapp.InputError{Msg: "lan 必须是 IP 地址或主机名"}}}, http.MethodPost, "/api/openbox/client-config/file", `{"lan":"a b"}`)
+	rec = callPath(t, Deps{File: &fakeFile{err: &clientapp.InputError{Msg: "lan 必须是 IP 地址或主机名"}}}, http.MethodPost, "/api/openbox/client-config/file", `{"lan":"a b"}`)
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "lan 必须是") {
 		t.Errorf("InputError: %d %s", rec.Code, rec.Body)
 	}

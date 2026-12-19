@@ -256,15 +256,29 @@ func (s *Service) Get(ctx context.Context) (*Payload, error) {
 	if err != nil {
 		return nil, err
 	}
-	avail := []string{}
+	// 511 的 GET /groups 对每个组都带 iconScale / keywordMode(core 的 pristineBuiltin 默认对象
+	// 不带这两键,旧存储里落下的内置组因此会缺字段);输出时按默认值补全,不改用户存储。
+	out := make([]any, 0, len(groups))
 	for _, g := range groups {
+		if m, ok := g.(map[string]any); ok {
+			if _, has := m["iconScale"]; !has {
+				m["iconScale"] = 0
+			}
+			if _, has := m["keywordMode"]; !has {
+				m["keywordMode"] = "or"
+			}
+		}
+		out = append(out, g)
+	}
+	avail := []string{}
+	for _, g := range out {
 		if m, ok := g.(map[string]any); ok && enabled(m) {
 			if n := str(m, "name"); n != "" {
 				avail = append(avail, n)
 			}
 		}
 	}
-	return &Payload{Groups: groups, Types: Types, AvailableNodes: nodes, Subscriptions: subsList, AvailableGroups: avail}, nil
+	return &Payload{Groups: out, Types: Types, AvailableNodes: nodes, Subscriptions: subsList, AvailableGroups: avail}, nil
 }
 
 // Renamed 是一次保存里被改名的组。
@@ -284,8 +298,8 @@ type SaveResult struct {
 	OK       bool       `json:"ok"`
 	Groups   []any      `json:"groups"`
 	Dropped  []Dropped  `json:"dropped"`
-	Dangling []Dangling `json:"dangling,omitempty"`
-	Renamed  []Renamed  `json:"renamed,omitempty"`
+	Dangling []Dangling `json:"dangling"`
+	Renamed  []Renamed  `json:"renamed"`
 }
 
 // rewriteMembers 把组 m 里引用 from 的成员改成 to(去重,保持顺序),返回是否有改动。
@@ -366,9 +380,22 @@ func (s *Service) checkedGroups(ctx context.Context, in []any, tags func() (map[
 	if len(in) > MaxGroups {
 		return nil, nil, bad("节点组最多 %d 个", MaxGroups)
 	}
-	for i, g := range in {
-		if _, ok := g.(map[string]any); !ok {
-			return nil, nil, bad("第 %d 个节点组不是对象", i+1)
+	for _, g := range in {
+		m, ok := g.(map[string]any)
+		if !ok {
+			return nil, nil, bad("分组定义不是对象")
+		}
+		if t := str(m, "type"); t != "" {
+			valid := false
+			for _, x := range Types {
+				if t == x {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return nil, nil, bad("分组「%s」的类型不合法:%s", str(m, "name"), t)
+			}
 		}
 	}
 	norm, err := s.core.NormalizeGroups(ctx, in)
@@ -448,7 +475,7 @@ func (s *Service) Save(ctx context.Context, in []any) (*SaveResult, error) {
 	if err != nil && !errors.Is(err, ErrCoreUnavailable) {
 		return nil, err
 	}
-	var renamed []Renamed
+	renamed := []Renamed{}
 	for _, og := range old {
 		om, ok := og.(map[string]any)
 		if !ok {
@@ -486,7 +513,7 @@ func (s *Service) finish(ctx context.Context, norm []any, nodes []AvailableNode,
 	for _, g := range norm {
 		names[str(g.(map[string]any), "name")] = true
 	}
-	var dangling []Dangling
+	dangling := []Dangling{}
 	for _, g := range norm {
 		m := g.(map[string]any)
 		if str(m, "mode") == "dynamic" && str(m, "type") != "failover" {

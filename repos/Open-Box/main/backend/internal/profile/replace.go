@@ -21,6 +21,9 @@ func (s *Service) buildReplace(ctx context.Context, cur, in map[string]any) (map
 		}
 	}
 	clean := prepare(cur, file)
+	if err := checkLegacyPatch(clean); err != nil {
+		return nil, &ValidationError{Msg: err.Error()}
+	}
 	// normalizeClientApp 会摘掉 cur 里的旧 serverInfo;这里是整体替换,不带旧值,给它一份空的草稿即可。
 	if err := normalizeClientApp(map[string]any{}, clean); err != nil {
 		return nil, &ValidationError{Msg: err.Error()}
@@ -38,7 +41,7 @@ func (s *Service) buildReplace(ctx context.Context, cur, in map[string]any) (map
 	}
 	next := effective(clean)
 	s.migrate(ctx, next) // 旧版备份里的分流可能还带老字段
-	if err := Check(next); err != nil {
+	if err := CheckWithReserved(next, s.reservedFor(ctx)); err != nil {
 		return nil, &ValidationError{Msg: err.Error()}
 	}
 	return next, nil

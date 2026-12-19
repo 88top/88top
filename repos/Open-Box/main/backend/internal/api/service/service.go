@@ -121,7 +121,6 @@ type kernelVersionResponse struct {
 }
 
 func (d Deps) kernelVersion(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	kernel, err := system.ReadRouterKernel(d.KernelFile)
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, err.Error())
@@ -143,7 +142,7 @@ func (d Deps) kernelVersion(w http.ResponseWriter, r *http.Request) {
 		resp.MihomoAvailable = lookErr == nil
 		resp.MihomoInstalled = resp.MihomoAvailable
 	}
-	httpx.JSON(w, http.StatusOK, resp)
+	httpx.JSONSorted(w, http.StatusOK, resp)
 }
 
 // coreInfo 是服务状态里的内核项:服务信息加当前选中的内核(sing-box / mihomo;选择文件无效时不带)。
@@ -181,7 +180,6 @@ type pending struct {
 }
 
 func (d Deps) status(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	resp := statusResponse{
 		Conflicts:      []system.Conflict{},
 		Platform:       string(d.Kind),
@@ -194,7 +192,7 @@ func (d Deps) status(w http.ResponseWriter, r *http.Request) {
 	if d.Kind == system.InitNone || d.Services == nil {
 		// 没有服务管理器:不是错误,界面按「没在跑」显示,并在 raw 里说明
 		resp.Core = coreInfo{ServiceInfo: system.ServiceInfo{Raw: "unsupported"}, Kernel: d.selectedKernel()}
-		httpx.JSON(w, http.StatusOK, resp)
+		httpx.JSONSorted(w, http.StatusOK, resp)
 		return
 	}
 	core, err := d.Services.Status(r.Context(), d.CoreService)
@@ -231,7 +229,7 @@ func (d Deps) status(w http.ResponseWriter, r *http.Request) {
 	if d.Container != nil {
 		resp.Container = d.Container(r.Context())
 	}
-	httpx.JSON(w, http.StatusOK, resp)
+	httpx.JSONSorted(w, http.StatusOK, resp)
 }
 
 // selectedKernel 读选中的内核;选择文件读不了 / 无效就不带这个字段(不让它拖垮状态接口)。
@@ -254,7 +252,6 @@ type actionResponse struct {
 const dnsBudget = 2 * time.Minute
 
 func (d Deps) action(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.Kind == system.InitNone || d.Services == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, system.ErrNoInit.Error())
 		return
@@ -300,7 +297,8 @@ func (d Deps) action(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, system.ErrBadAction):
-			httpx.Error(w, http.StatusBadRequest, "不支持的操作,可选 start / stop / restart / enable / disable")
+			// 511:非法 action 回 {"message":"Invalid action: <action>"}
+			httpx.Message(w, http.StatusBadRequest, "Invalid action: "+action)
 		case errors.Is(err, system.ErrNoInit):
 			httpx.Error(w, http.StatusServiceUnavailable, err.Error())
 		default:

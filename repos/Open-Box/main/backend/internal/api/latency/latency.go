@@ -193,7 +193,6 @@ func validJobURL(s string) bool {
 }
 
 func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if rerr != nil {
 		var tooLarge *http.MaxBytesError
@@ -207,21 +206,35 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		raw = []byte("{}")
 	}
-	var env map[string]json.RawMessage
+	// 511 先解成 map[string]interface{}:顶层数组/标量的 Go 类型错误文案要与上游逐字一致。
+	var env map[string]any
 	if err := json.Unmarshal(raw, &env); err != nil {
 		httpx.Error(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	previewBody := false
 	for _, k := range []string{"url", "urls", "content", "loginId", "urlEntries"} {
-		if v, ok := env[k]; ok && string(v) != "null" && string(v) != `""` && string(v) != "[]" {
+		v, ok := env[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			if x != "" {
+				previewBody = true
+			}
+		case []any:
+			if len(x) > 0 {
+				previewBody = true
+			}
+		default:
 			previewBody = true
 		}
 	}
 	if !previewBody {
 		jv, has := env["jobs"]
-		var arr []json.RawMessage
-		if !has || json.Unmarshal(jv, &arr) != nil || arr == nil || len(arr) == 0 {
+		arr, ok := jv.([]any)
+		if !has || !ok || len(arr) == 0 {
 			httpx.Error(w, http.StatusBadRequest, "jobs must be a non-empty array")
 			return
 		}
@@ -230,20 +243,19 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, it := range arr {
-			var obj map[string]json.RawMessage
-			if json.Unmarshal(it, &obj) != nil || obj == nil {
+			obj, ok := it.(map[string]any)
+			if !ok {
 				httpx.Error(w, http.StatusBadRequest, "jobs[] must be { tag, url?, record? }")
 				return
 			}
-			tv, has := obj["tag"]
-			var tag string
-			if !has || len(tv) == 0 || tv[0] != '"' || json.Unmarshal(tv, &tag) != nil || tag == "" || len([]rune(tag)) > 256 {
+			tag, ok := obj["tag"].(string)
+			if !ok || tag == "" || len([]rune(tag)) > 256 {
 				httpx.Error(w, http.StatusBadRequest, "jobs[] must be { tag, url?, record? }")
 				return
 			}
 			if uv, has := obj["url"]; has {
-				var us string
-				if len(uv) == 0 || uv[0] != '"' || json.Unmarshal(uv, &us) != nil || !validJobURL(us) {
+				us, ok := uv.(string)
+				if !ok || !validJobURL(us) {
 					httpx.Error(w, http.StatusBadRequest, "bad url for "+tag)
 					return
 				}
@@ -552,7 +564,25 @@ func (h *handlers) record(ctx context.Context, jobs []storedJob, res []probe.Res
 		entries = append(entries, latencyhistory.Item{Name: j.Tag, Sample: latencyhistory.Sample{Time: now, Delay: delay, Src: "probe"}})
 	}
 	if len(entries) == 0 {
-		return nil
+		// 511:有可记录任务(如全是 not-found)时仍回带整份 history;全部显式 record=false 时不带 history。
+		anyRecord := false
+		for _, j := range jobs {
+			if j.Record == nil || *j.Record {
+				anyRecord = true
+				break
+			}
+		}
+		if !anyRecord {
+			return nil
+		}
+		hist, err := h.History.Record(ctx, nil)
+		if err != nil {
+			return nil
+		}
+		if hist == nil {
+			hist = latencyhistory.History{}
+		}
+		return hist
 	}
 	hist, err := h.History.Record(ctx, entries)
 	if err != nil {
@@ -654,38 +684,26 @@ func decodeChainReq(raw []byte) (chainReq, string) {
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		raw = []byte("{}")
 	}
-	var env map[string]json.RawMessage
+	// 511 解成 map[string]interface{}:顶层数组/标量的 Go 类型错误文案要与上游逐字一致。
+	var env map[string]any
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return chainReq{}, err.Error()
 	}
 	str := func(k string) string {
-		v, ok := env[k]
-		if !ok || len(v) == 0 || v[0] != '"' {
-			return ""
-		}
-		var s string
-		if json.Unmarshal(v, &s) == nil {
-			return s
-		}
-		return ""
+		v, _ := env[k].(string)
+		return v
 	}
 	var req chainReq
 	req.Link, req.Upstream, req.TestURL = str("link"), str("upstream"), str("testUrl")
-	if v, ok := env["timeoutMs"]; ok {
-		var f float64
-		if json.Unmarshal(v, &f) == nil {
-			req.TimeoutMs = int(f)
-		}
+	if f, ok := env["timeoutMs"].(float64); ok {
+		req.TimeoutMs = int(f)
 	}
-	if v, ok := env["ipUrls"]; ok {
-		var arr []any
-		if json.Unmarshal(v, &arr) == nil {
-			for _, x := range arr {
-				if s, ok := x.(string); ok {
-					req.IPURLs = append(req.IPURLs, s)
-				} else {
-					req.IPURLs = append(req.IPURLs, fmt.Sprint(x))
-				}
+	if arr, ok := env["ipUrls"].([]any); ok {
+		for _, x := range arr {
+			if s, ok := x.(string); ok {
+				req.IPURLs = append(req.IPURLs, s)
+			} else {
+				req.IPURLs = append(req.IPURLs, fmt.Sprint(x))
 			}
 		}
 	}
@@ -716,7 +734,6 @@ func probeableNode(cfg map[string]any, leaf string) bool {
 }
 
 func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if rerr != nil {
 		var tooLarge *http.MaxBytesError
@@ -734,7 +751,11 @@ func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Link, req.Upstream = strings.TrimSpace(req.Link), strings.TrimSpace(req.Upstream)
 	if _, err := sub.ParseChainNode(req.Link); err != nil {
-		httpx.Error(w, http.StatusBadRequest, err.Error())
+		msg := err.Error()
+		if strings.HasPrefix(msg, "没有解析出可用的节点") {
+			msg = sub.ErrUnrecognized.Error()
+		}
+		httpx.Error(w, http.StatusBadRequest, msg)
 		return
 	}
 	if req.Upstream == "" || len([]rune(req.Upstream)) > 64 {

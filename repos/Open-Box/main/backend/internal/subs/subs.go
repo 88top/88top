@@ -441,6 +441,9 @@ func (s *Service) fetchAndParse(ctx context.Context, rawURL, ua string) (*sub.Fe
 		if err == nil && len(res.Nodes) > 0 {
 			return f, res, nil
 		}
+		if err == nil {
+			err = errors.New(describeEmpty(res))
+		}
 		lastErr = err
 		if parseErr == nil {
 			if errors.Is(err, sub.ErrEmpty) {
@@ -537,6 +540,7 @@ func (s *Service) loadSubs() ([]Record, error) {
 		if err := json.Unmarshal(b, &out); err != nil {
 			return nil, fmt.Errorf("订阅数据格式不对: %w", err)
 		}
+		backfillUsageAt(out)
 		return out, nil
 	case map[string]any:
 		b, err := json.Marshal(v["subscriptions"])
@@ -547,9 +551,20 @@ func (s *Service) loadSubs() ([]Record, error) {
 		if err := json.Unmarshal(b, &out); err != nil {
 			return nil, fmt.Errorf("订阅数据格式不对: %w", err)
 		}
+		backfillUsageAt(out)
 		return out, nil
 	}
 	return nil, fmt.Errorf("订阅数据格式不对: 顶层的 %T 既不是数组也不是对象", raw)
+}
+
+// backfillUsageAt 给老记录补 usage.at:511 的用量时间与记录最近更新时间同源(462 的 pb(a, now)),
+// 旧数据落盘时少了这个字段,读到后按 UpdatedAt 回填(下次保存即持久化)。
+func backfillUsageAt(recs []Record) {
+	for i := range recs {
+		if recs[i].Usage != nil && recs[i].Usage.At == 0 {
+			recs[i].Usage.At = recs[i].UpdatedAt
+		}
+	}
 }
 
 func (s *Service) loadNodes() (map[string][]sub.Node, error) {
@@ -694,7 +709,7 @@ type NodeSummary struct {
 	OriginalTag string `json:"originalTag"`
 	Type        string `json:"type"`
 	Server      string `json:"server"`
-	RegionCode  string `json:"regionCode,omitempty"`
+	RegionCode  string `json:"regionCode"`
 	// Rate 是机场给的节点倍率(登录来源才有,见 attachRates);面板在原名称后面显示「2×」。
 	Rate *int64 `json:"rate,omitempty"`
 }
@@ -1037,7 +1052,30 @@ func shareFetchError(raw string, err error) string {
 }
 
 // Create 新增订阅:拉取并解析成功才保存(拉不下来时按 511 留 0 节点占位记录)。
+// ValidateCreateSource 供接口层按 511 的创建顺序先校验 name 与来源 URL/内容(在 renameOptions/autoUpdate/nodeDns 之前)。
+func ValidateCreateSource(name *string, src Source) error {
+	if name == nil {
+		return bad("name is required")
+	}
+	if _, err := validateName(*name); err != nil {
+		return err
+	}
+	if src.LoginID == "" {
+		if _, err := normalizeSource(src); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
+	if in.Source == nil {
+		return nil, bad("url or content is required")
+	}
+	src := *in.Source
+	if in.UserAgent != nil {
+		src.UserAgent = *in.UserAgent
+	}
 	if in.Name == nil {
 		return nil, bad("name is required")
 	}
@@ -1045,12 +1083,10 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if in.Source == nil {
-		return nil, bad("url or content is required")
-	}
-	src := *in.Source
-	if in.UserAgent != nil {
-		src.UserAgent = *in.UserAgent
+	if src.LoginID == "" {
+		if _, err := normalizeSource(src); err != nil {
+			return nil, err
+		}
 	}
 	if src.LoginID != "" {
 		report(ctx, Progress{Stage: "login", Host: hostOf(src.URL)})
@@ -1126,6 +1162,9 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 		return nil, err
 	}
 	ts := s.now().UnixMilli()
+	if usage != nil {
+		usage.At = ts
+	}
 	rec := Record{
 		ID: newID(), Name: name, Enabled: true, Format: res.Format, NodeCount: len(ap.Nodes),
 		Rename: in.Rename, NodeDNS: in.NodeDNS, AutoUpdate: in.AutoUpdate,
@@ -1354,6 +1393,9 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (*SaveResult,
 		}
 	}
 	rec.UpdatedAt = s.now().UnixMilli()
+	if rebuild && rec.Usage != nil {
+		rec.Usage.At = rec.UpdatedAt
+	}
 	recs[i] = rec
 	nodes[id] = after
 	report(ctx, Progress{Stage: "saving"})
@@ -1456,6 +1498,9 @@ func (s *Service) Refresh(ctx context.Context, id string, rename map[string]any)
 		return nil, err
 	}
 	rec.UpdatedAt = s.now().UnixMilli()
+	if rec.Usage != nil {
+		rec.Usage.At = rec.UpdatedAt
+	}
 	recs[i] = rec
 	nodes[id] = after
 	report(ctx, Progress{Stage: "saving"})

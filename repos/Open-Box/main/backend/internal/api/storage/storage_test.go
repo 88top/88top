@@ -73,8 +73,6 @@ func TestSettingsDropsInvalidEntries(t *testing.T) {
 	put := `{"entries":{
 		"config/ok":"1",
 		"other/key":"x",
-		"config/number":5,
-		"config/null":null,
 		"config/access-password-authenticated":"true",
 		"` + "config/" + strings.Repeat("k", 300) + `":"long"
 	}}`
@@ -84,6 +82,34 @@ func TestSettingsDropsInvalidEntries(t *testing.T) {
 	_, body := call(h, "GET", "/api/storage", "")
 	if e := body["entries"].(map[string]any); len(e) != 1 || e["config/ok"] != "1" {
 		t.Fatalf("只应保留合规条目: %v", e)
+	}
+	// 511: entries 缺失或值不是字符串 -> 400(不再静默丢弃)。
+	for _, bad := range []string{`{}`, `{"entries":null}`, `{"entries":[]}`, `{"entries":{"config/number":5}}`} {
+		if code, body := call(h, "PUT", "/api/storage", bad); code != 400 || body["message"] != "entries must be an object with string values" {
+			t.Fatalf("坏 entries %s: %d %v", bad, code, body)
+		}
+	}
+}
+
+func TestSettingsPatch(t *testing.T) {
+	h, _ := newHandler(t)
+	call(h, "PUT", "/api/storage", `{"entries":{"config/a":"1","config/b":"2"}}`)
+	code, body := call(h, "PATCH", "/api/storage", `{"entries":{"config/c":"3"},"removed":["config/a"]}`)
+	if code != 200 || body["ok"] != true || body["updated"] != float64(1) || body["removed"] != float64(1) {
+		t.Fatalf("PATCH: %d %v", code, body)
+	}
+	_, got := call(h, "GET", "/api/storage", "")
+	e := got["entries"].(map[string]any)
+	if len(e) != 2 || e["config/b"] != "2" || e["config/c"] != "3" {
+		t.Fatalf("PATCH 后内容: %v", e)
+	}
+	if code, body := call(h, "PATCH", "/api/storage", `{}`); code != 200 || body["updated"] != float64(0) || body["removed"] != float64(0) {
+		t.Fatalf("PATCH 空体: %d %v", code, body)
+	}
+	for _, bad := range []string{`{"entries":{"config/a":1}}`, `{"removed":"x"}`, `{"removed":[1]}`} {
+		if code, body := call(h, "PATCH", "/api/storage", bad); code != 400 || body["message"] != "entries must be an object with string values and removed must be an array of keys" {
+			t.Fatalf("坏 PATCH %s: %d %v", bad, code, body)
+		}
 	}
 }
 
@@ -139,18 +165,22 @@ func TestBackgroundImage(t *testing.T) {
 
 func TestBackgroundImageValidation(t *testing.T) {
 	h, _ := newHandler(t)
-	for name, body := range map[string]string{
-		"空":        `{"image":""}`,
-		"不是图片":     `{"image":"hello"}`,
-		"脚本":       `{"image":"javascript:alert(1)"}`,
-		"data 非图片": `{"image":"data:text/html;base64,PGI+"}`,
-		"缺字段":      `{}`,
-	} {
-		if code, _ := call(h, "PUT", "/api/background-image", body); code != 400 {
-			t.Errorf("%s: 应 400, 得到 %d", name, code)
+	// 511: 只要求 image 是字符串(任意字符串可保存),返回 ok+size。
+	for _, body := range []string{`{"image":""}`, `{"image":"hello"}`, `{"image":"javascript:alert(1)"}`} {
+		if code, got := call(h, "PUT", "/api/background-image", body); code != 200 || got["ok"] != true || got["size"] == nil {
+			t.Errorf("%s: 应 200, 得到 %d %v", body, code, got)
 		}
 	}
-	huge := `{"image":"data:image/png;base64,` + strings.Repeat("A", maxImageBody) + `"}`
+	for name, body := range map[string]string{
+		"缺字段":  `{}`,
+		"null": `{"image":null}`,
+		"数字":   `{"image":123}`,
+	} {
+		if code, got := call(h, "PUT", "/api/background-image", body); code != 400 || got["message"] != "image must be a string" {
+			t.Errorf("%s: 应 400 image must be a string, 得到 %d %v", name, code, got)
+		}
+	}
+	huge := `{"image":"` + strings.Repeat("A", maxImageBody) + `"}`
 	if code, _ := call(h, "PUT", "/api/background-image", huge); code != 413 {
 		t.Fatalf("过大应 413: %d", code)
 	}

@@ -62,8 +62,11 @@ export default defineConfig({
     vue(),
     vueJsx(),
     VitePWA({
+      // 511 实测:上游不用 Workbox 离线缓存,sw.js 会注销自己并清空 caches
+      // (vite-plugin-pwa 的 selfDestroying 模式);对齐它避免旧缓存滞留。
+      selfDestroying: true,
+      injectRegister: false,
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.svg', 'favicon-dark.svg'],
       manifest: {
         name: 'Open-Box',
         short_name: 'Open-Box',

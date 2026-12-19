@@ -92,7 +92,7 @@ func invalid(part string, err error) error {
 	var gi *nodegroups.InputError
 	switch {
 	case errors.As(err, &pv):
-		return bad("档案:%s", pv.Msg)
+		return bad("档案不合法:%s", pv.Msg)
 	case errors.As(err, &si):
 		return bad("订阅:%s", si.Msg)
 	case errors.As(err, &gi):
@@ -102,7 +102,7 @@ func invalid(part string, err error) error {
 }
 
 // checkFile 只看文件本身的形状:格式、版本、必须有的部分。
-func checkFile(f *ImportFile) error {
+func checkFile(f *ImportFile, mode subs.RestoreMode) error {
 	if f == nil || f.Format != Format {
 		return bad("不是 Open-Box 导出的文件")
 	}
@@ -116,6 +116,18 @@ func checkFile(f *ImportFile) error {
 	if f.Profile == nil {
 		return bad("文件里没有档案（profile）")
 	}
+	// 511 实测:格式/版本/档案存在性之后、groups 等结构校验之前检查订阅模式。
+	if mode == "" {
+		mode = subs.RestoreReplace
+	}
+	if mode != subs.RestoreReplace && mode != subs.RestoreAppend {
+		return bad("subscriptions 应为 replace / append")
+	}
+	return nil
+}
+
+// checkFileShapes 是 contentFilter 校验之后的结构校验(511/462:contentFilter 先于 groups/订阅形状)。
+func checkFileShapes(f *ImportFile) error {
 	if f.Groups == nil {
 		return bad("groups 应为数组")
 	}
@@ -154,14 +166,22 @@ func (s *Service) Import(ctx context.Context, f *ImportFile, mode subs.RestoreMo
 	}
 	defer s.importing.Unlock()
 
-	if err := checkFile(f); err != nil {
-		return nil, err
-	}
 	if mode == "" {
 		mode = subs.RestoreReplace
 	}
-	if mode != subs.RestoreReplace && mode != subs.RestoreAppend {
-		return nil, bad("subscriptions 应为 replace / append")
+	if err := checkFile(f, mode); err != nil {
+		return nil, err
+	}
+	if len(f.ContentFilter) > 0 {
+		if s.ContentFilter == nil {
+			return nil, bad("内容过滤:内容过滤未接入")
+		}
+		if err := s.ContentFilter.CheckBackup(f.ContentFilter); err != nil {
+			return nil, bad("内容过滤备份格式或大小不合法")
+		}
+	}
+	if err := checkFileShapes(f); err != nil {
+		return nil, err
 	}
 
 	// ---- 一、整份校验(不写任何东西)----
@@ -221,14 +241,6 @@ func (s *Service) Import(ctx context.Context, f *ImportFile, mode subs.RestoreMo
 		}
 	}
 	hasContentFilter := len(f.ContentFilter) > 0
-	if hasContentFilter {
-		if s.ContentFilter == nil {
-			return nil, bad("内容过滤:内容过滤未接入")
-		}
-		if err := s.ContentFilter.CheckBackup(f.ContentFilter); err != nil {
-			return nil, invalid("内容过滤", err)
-		}
-	}
 
 	// ---- 二、按顺序写 ----
 	res := &ImportResult{OK: true}

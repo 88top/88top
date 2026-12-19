@@ -7,6 +7,7 @@ package profile
 import (
 	_ "embed"
 	"encoding/json"
+	"strings"
 	"sync"
 )
 
@@ -214,7 +215,6 @@ func DefaultGroupsInput() []any {
 // Default 返回一份完整的默认档案。
 func Default() map[string]any {
 	out := map[string]any{
-		"region":               RegionCN,
 		"ipv6":                 false,
 		"ipv6Proxy":            "node",
 		"directForNodes":       true,
@@ -250,8 +250,12 @@ func Default() map[string]any {
 
 // RegionDefaults 是 GET /api/openbox/profile/defaults?region=x 的 defaults 字段。
 func RegionDefaults(region string) map[string]any {
-	// 511 实测：cn 与 intl 都返回 fallbackDefault=proxy；旧实现对非 cn 写 direct 与 511 不一致。
+	// 511 实测:cn / intl / 非法值回落 proxy;other / hkmo(忽略大小写)返回 direct。
+	r := strings.ToLower(strings.TrimSpace(region))
 	fallback := "proxy"
+	if r == "other" || r == "hkmo" {
+		fallback = "direct"
+	}
 	return map[string]any{
 		"fallbackDefault": fallback,
 		"dns":             map[string]any{"split": true},

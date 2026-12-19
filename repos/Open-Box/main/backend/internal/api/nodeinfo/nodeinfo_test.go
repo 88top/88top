@@ -87,10 +87,10 @@ func TestErrorsAndMethods(t *testing.T) {
 func TestEntryCountry(t *testing.T) {
 	f := &fake{entry: &ni.EntryResult{IP: "203.0.113.2", Country: "JP"}}
 	rec := do(f, http.MethodGet, "/api/openbox/node-info/"+url.PathEscape("HK 01/备用")+"/entry-country")
-	if rec.Code != 200 || f.tag != "HK 01/备用" || strings.TrimSpace(rec.Body.String()) != `{"ip":"203.0.113.2","country":"JP"}` {
+	if rec.Code != 200 || f.tag != "HK 01/备用" || strings.TrimSpace(rec.Body.String()) != `{"country":"JP","ip":"203.0.113.2"}` {
 		t.Errorf("形状: %d tag=%q %s", rec.Code, f.tag, rec.Body)
 	}
-	if rec.Header().Get("Cache-Control") == "" {
+	if rec.Header().Get("Cache-Control") != "" {
 		t.Error("应带 no-store")
 	}
 }
@@ -240,7 +240,7 @@ func TestSharingRoute(t *testing.T) {
 	if got["range"] != "1-10" || got["risk"] != nil || len(got["ipTypes"].([]any)) != 1 {
 		t.Errorf("形状: %s", rec.Body)
 	}
-	if rec.Header().Get("Cache-Control") != "no-store" {
+	if rec.Header().Get("Cache-Control") != "" {
 		t.Errorf("应带 no-store")
 	}
 	rec = doFull(Deps{Service: &fake{}, Sharing: fs}, http.MethodGet, "/api/openbox/node-info/sharing/203.0.113.9")

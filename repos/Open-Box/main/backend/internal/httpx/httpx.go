@@ -6,10 +6,12 @@
 package httpx
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 )
 
 // JSON 写出 JSON 响应。
@@ -18,9 +20,56 @@ func JSON(w http.ResponseWriter, status int, v any) {
 	if err != nil {
 		status, body = http.StatusInternalServerError, []byte(`{"error":"响应编码失败"}`)
 	}
+	writeJSON(w, status, body)
+}
+
+// JSONSorted 与 JSON 相同，但先把任意值转成通用 JSON 值再编码，让顶层与嵌套对象按键名字典序输出。
+func JSONSorted(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "响应编码失败"})
+		return
+	}
+	var generic any
+	if err := json.Unmarshal(body, &generic); err != nil {
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "响应编码失败"})
+		return
+	}
+	out, err := json.Marshal(generic)
+	if err != nil {
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "响应编码失败"})
+		return
+	}
+	writeJSON(w, status, out)
+}
+
+// JSONTopSorted 与 JSON 相同，但只让顶层对象的键按键名字典序输出，嵌套对象保持原有字段顺序。
+// 用于 511 顶层是 map、嵌套是结构体（字段顺序固定）的响应，例如 traffic/month|day|drill。
+func JSONTopSorted(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "响应编码失败"})
+		return
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "响应编码失败"})
+		return
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		JSON(w, http.StatusInternalServerError, map[string]string{"error": "响应编码失败"})
+		return
+	}
+	writeJSON(w, status, out)
+}
+
+func writeJSON(w http.ResponseWriter, status int, body []byte) {
+	body = append(body, '\n')
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_, _ = w.Write(append(body, '\n'))
+	_, _ = w.Write(body)
 }
 
 // Error 写出统一错误响应 {"error":"..."}。
@@ -93,25 +142,45 @@ func DecodeJSONMessage(w http.ResponseWriter, r *http.Request, v any, maxBytes i
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any, maxBytes int64, writeErr func(http.ResponseWriter, int, string)) bool {
+	return decodeJSONMsg(w, r, v, maxBytes, writeErr, "body must be a JSON object")
+}
+
+// DecodeJSONObject 同 DecodeJSON,顶层不是对象时用调用方给的文案(上游各接口口径不完全一致)。
+func DecodeJSONObject(w http.ResponseWriter, r *http.Request, v any, maxBytes int64, objMsg string) bool {
+	return decodeJSONMsg(w, r, v, maxBytes, Error, objMsg)
+}
+
+func decodeJSONMsg(w http.ResponseWriter, r *http.Request, v any, maxBytes int64, writeErr func(http.ResponseWriter, int, string), objMsg string) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	dec := json.NewDecoder(r.Body)
-	err := dec.Decode(v)
-	if err == nil {
-		// 不允许 JSON 后面还跟着别的内容
-		if _, extra := dec.Token(); !errors.Is(extra, io.EOF) {
-			err = errors.New("trailing data")
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return false
 		}
-	}
-	if err == nil {
-		return true
-	}
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
-		writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大")
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return false
 	}
-	writeErr(w, http.StatusBadRequest, "请求体不是有效的 JSON")
-	return false
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		// 511:空请求体当空对象/零值,由后续必填项校验给文案。
+		return true
+	}
+	// 511 用 json.Unmarshal:语法错误原样返回 Go 的文案;顶层不是对象时统一报这个。
+	if err := json.Unmarshal(trimmed, new(json.RawMessage)); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	if trimmed[0] != '{' {
+		writeErr(w, http.StatusBadRequest, objMsg)
+		return false
+	}
+	if err := json.Unmarshal(trimmed, v); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
 }
 
 // DecodeJSONTolerant 与 DecodeJSON 一样读请求体,但解析失败时不写响应、直接返回 false,

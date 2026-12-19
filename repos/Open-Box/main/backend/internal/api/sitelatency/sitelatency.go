@@ -4,8 +4,11 @@ package sitelatency
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
 	"github.com/timeflysoon/Open-Box/backend/internal/sitelatency"
@@ -45,7 +48,6 @@ type handlers struct {
 
 // runDefault 是 GET /api/openbox/site-latency:站点取面板设置(或上游那四个默认站点)。
 func (h *handlers) runDefault(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	list := sitelatency.DefaultSites()
 	if h.sites != nil {
 		if custom := h.sites(r.Context()); len(custom) > 0 {
@@ -56,24 +58,64 @@ func (h *handlers) runDefault(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) history(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	res, err := h.s.History(r.Context())
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	httpx.JSON(w, http.StatusOK, res)
+	httpx.JSONTopSorted(w, http.StatusOK, res)
+}
+
+const badSitesMsg = "站点表不合法(1–8 个,id 为小写字母数字横线)"
+
+// decodeSitesBody 按 511 口径宽松解析 POST 请求体:坏 JSON、数组、null、sites 非数组或元素非对象
+// 一律返回 nil(false),由调用方回统一的「站点表不合法」,而不是 Go 解码原文。
+func decodeSitesBody(w http.ResponseWriter, r *http.Request) ([]sitelatency.Site, bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+		} else {
+			httpx.Error(w, http.StatusBadRequest, err.Error())
+		}
+		return nil, false
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, false
+	}
+	var env map[string]any
+	if err := json.Unmarshal(raw, &env); err != nil || env == nil {
+		return nil, false
+	}
+	arr, ok := env["sites"].([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]sitelatency.Site, 0, len(arr))
+	for _, it := range arr {
+		obj, ok := it.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		id, _ := obj["id"].(string)
+		u, _ := obj["url"].(string)
+		out = append(out, sitelatency.Site{ID: id, URL: u})
+	}
+	return out, true
 }
 
 func (h *handlers) run(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	var in struct {
-		Sites []sitelatency.Site `json:"sites"`
-	}
-	if !httpx.DecodeJSON(w, r, &in, maxBody) {
+	list, ok := decodeSitesBody(w, r)
+	if !ok {
+		httpx.Error(w, http.StatusBadRequest, badSitesMsg)
 		return
 	}
-	h.replyRun(w, r, in.Sites)
+	if _, err := sitelatency.ParseSites(list); err != nil {
+		httpx.Error(w, http.StatusBadRequest, badSitesMsg)
+		return
+	}
+	h.replyRun(w, r, list)
 }
 
 func (h *handlers) replyRun(w http.ResponseWriter, r *http.Request, list []sitelatency.Site) {
@@ -90,5 +132,5 @@ func (h *handlers) replyRun(w http.ResponseWriter, r *http.Request, list []sitel
 		}
 		return
 	}
-	httpx.JSON(w, http.StatusOK, res)
+	httpx.JSONTopSorted(w, http.StatusOK, res)
 }

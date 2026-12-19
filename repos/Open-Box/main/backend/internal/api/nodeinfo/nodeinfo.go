@@ -79,7 +79,6 @@ type handlers struct {
 }
 
 func (h *handlers) get(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	info, err := h.s.Get(r.Context(), r.PathValue("tag"))
 	if err != nil {
 		if errors.Is(err, ni.ErrNotFound) {
@@ -89,12 +88,11 @@ func (h *handlers) get(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	httpx.JSON(w, http.StatusOK, info)
+	httpx.JSONTopSorted(w, http.StatusOK, info)
 }
 
 // entryCountry:节点没有 → 404;没有可查的入口地址或第三方都查不到 → 502(前端遇到错误只是不显示国旗)。
 func (h *handlers) entryCountry(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	res, err := h.s.EntryCountry(r.Context(), r.PathValue("first"))
 	if err != nil {
 		var noAddr *ni.ErrNoAddress
@@ -108,19 +106,24 @@ func (h *handlers) entryCountry(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	httpx.JSON(w, http.StatusOK, res)
+	httpx.JSONTopSorted(w, http.StatusOK, res)
 }
 
 // exit:body 可以没有;{"refresh":true} 跳过缓存重查(15 秒内刚查过的仍按缓存答)。
 // 节点没有可探测的出站 404;内核或 sing-box 不可用 503;经节点连不上 / 接口都没答 502。
 // 只有出口 IP 拿到了才是 200,第三方两路各自没查到只记在 errors 里。
 func (h *handlers) exit(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	var req struct {
 		Refresh bool `json:"refresh"`
 	}
 	if r.ContentLength != 0 && !httpx.DecodeJSON(w, r, &req, 4<<10) {
 		return
+	}
+	if _, err := h.s.Get(r.Context(), r.PathValue("first")); err != nil {
+		if errors.Is(err, ni.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, err.Error())
+			return
+		}
 	}
 	res, err := h.x.Query(r.Context(), r.PathValue("first"), req.Refresh)
 	if err != nil {
@@ -147,12 +150,17 @@ func (h *handlers) exit(w http.ResponseWriter, r *http.Request) {
 // unlock:body 可以没有;{"refresh":true} 跳过缓存重查(15 秒内刚查过的仍按缓存答),与 exit 同一口径。
 // 节点没有可探测的出站 404;内核或 sing-box 不可用 503;经节点一个都没探通 502;否则 200(每项自己在 status 里说明)。
 func (h *handlers) unlock(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	var req struct {
 		Refresh bool `json:"refresh"`
 	}
 	if r.ContentLength != 0 && !httpx.DecodeJSON(w, r, &req, 4<<10) {
 		return
+	}
+	if _, err := h.s.Get(r.Context(), r.PathValue("first")); err != nil {
+		if errors.Is(err, ni.ErrNotFound) {
+			httpx.Error(w, http.StatusNotFound, err.Error())
+			return
+		}
 	}
 	res, err := h.u.Query(r.Context(), r.PathValue("first"), req.Refresh)
 	if err != nil {
@@ -176,7 +184,6 @@ func (h *handlers) unlock(w http.ResponseWriter, r *http.Request) {
 // sharing:GET /api/openbox/node-info/sharing/{ip}[?refresh=1]。IP 不合法 400;其余一律 200
 // (ping0.cc 没答、页面不对、不是公网地址都是「什么也没查到」的空报告,要人工验证时带 error:"challenge")。
 func (h *handlers) sharing(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if h.sh == nil {
 		httpx.NotFound(w, r)
 		return

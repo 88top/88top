@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/dnsfilter"
 	"github.com/timeflysoon/Open-Box/backend/internal/dnsrewrite"
 	"github.com/timeflysoon/Open-Box/backend/internal/fakeipfilter"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodeport"
@@ -22,7 +24,7 @@ var (
 	portsModes     = []string{"blacklist", "whitelist"}
 	tunStacks      = []string{"mixed", "gvisor", "system"}
 	dnsModes       = []string{"off", "hijack", "dnsmasq"}
-	dnsProtocols   = []string{"udp", "tcp", "https", "tls"}
+	dnsProtocols   = []string{"udp", "tcp", "tls", "https"}
 	updateChannels = []string{"auto", "direct", "mirror"}
 
 	statusSegment = regexp.MustCompile(`^[1-5][0-9]{2}(-[1-5][0-9]{2})?$`)
@@ -38,9 +40,13 @@ const (
 
 // Check 校验合并后的完整档案。只检查「已知字段」,未知字段原样放行。
 // 唯一会改动入参的是 traffic.keepMonths:超出 1~36 时夹到范围内(前端的约定),而不是报错。
-func Check(p map[string]any) error {
+func Check(p map[string]any) error { return checkAll(p, nil) }
+
+func CheckWithReserved(p map[string]any, reserved []string) error { return checkAll(p, reserved) }
+
+func checkAll(p map[string]any, reserved []string) error {
 	// clientSystemDns:客户端直连 DNS 是否用当前网络(默认开,对齐上游 v0.1.509 的同名档案字段)
-	for _, k := range []string{"ipv6", "directForNodes", "directBypass", "rejectQuic", "clientSystemDns"} {
+	for _, k := range []string{"ipv6", "directForNodes", "directBypass", "rejectQuic", "clientSystemDns", "restartOnFlip", "restartOnClassFlip"} {
 		if err := wantBool(p, k, k); err != nil {
 			return err
 		}
@@ -48,15 +54,18 @@ func Check(p map[string]any) error {
 	if err := wantEnum(p, "ipv6Proxy", "ipv6Proxy", ipv6ProxyModes); err != nil {
 		return err
 	}
-	if err := wantEnum(p, "bypassPortsMode", "bypassPortsMode", portsModes); err != nil {
-		return err
-	}
-	if err := wantRegion(p, "region", "region"); err != nil {
+	if err := checkTun(p); err != nil {
 		return err
 	}
 	for _, k := range []string{"bypassPorts", "bypassPortsWhitelist", "mihomoTlsSniffPorts"} {
 		if err := checkPorts(p, k); err != nil {
 			return err
+		}
+	}
+	if v, ok := p["bypassPortsMode"]; ok {
+		str, isStr := v.(string)
+		if !isStr || (str != "blacklist" && str != "whitelist") {
+			return fmt.Errorf(`bypassPortsMode must be "blacklist" or "whitelist"`)
 		}
 	}
 	for _, k := range []string{"testUrl", "directTestUrl"} {
@@ -67,25 +76,31 @@ func Check(p map[string]any) error {
 	if err := checkExpectedStatus(p, "testExpectedStatus"); err != nil {
 		return err
 	}
-	if err := checkTun(p); err != nil {
-		return err
-	}
-	if err := checkDNS(p); err != nil {
-		return err
-	}
-	if err := checkNodePorts(p); err != nil {
-		return err
-	}
-	if err := checkEntryDNS(p); err != nil {
+	if err := checkPolicyRuleUrls(p); err != nil {
 		return err
 	}
 	if err := checkTraffic(p); err != nil {
 		return err
 	}
+	if err := checkUpdates(p); err != nil {
+		return err
+	}
+	if err := checkClientRoutes(p); err != nil {
+		return err
+	}
+	if err := checkEntryDNS(p); err != nil {
+		return err
+	}
 	if err := checkChainProxies(p); err != nil {
 		return err
 	}
-	return checkUpdates(p)
+	if err := checkDNS(p); err != nil {
+		return err
+	}
+	if err := checkRoutingWithReserved(p, reserved); err != nil {
+		return err
+	}
+	return checkNodePorts(p)
 }
 
 func wantBool(m map[string]any, key, label string) error {
@@ -94,7 +109,7 @@ func wantBool(m map[string]any, key, label string) error {
 		return nil
 	}
 	if _, isBool := v.(bool); !isBool {
-		return fmt.Errorf("%s 必须是 true 或 false", label)
+		return fmt.Errorf("%s must be a boolean", label)
 	}
 	return nil
 }
@@ -106,7 +121,7 @@ func wantString(m map[string]any, key, label string) (string, bool, error) {
 	}
 	s, isStr := v.(string)
 	if !isStr {
-		return "", true, fmt.Errorf("%s 必须是字符串", label)
+		return "", true, fmt.Errorf("%s must be a string", label)
 	}
 	return s, true, nil
 }
@@ -121,7 +136,7 @@ func wantEnum(m map[string]any, key, label string, allowed []string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%s 的取值只能是 %s", label, strings.Join(allowed, " / "))
+	return fmt.Errorf("%s must be one of %s", label, strings.Join(allowed, ", "))
 }
 
 func wantRegion(m map[string]any, key, label string) error {
@@ -130,7 +145,7 @@ func wantRegion(m map[string]any, key, label string) error {
 		return err
 	}
 	if !ValidRegion(s) {
-		return fmt.Errorf("%s 的取值只能是 cn / intl", label)
+		return fmt.Errorf("%s must be one of cn, intl", label)
 	}
 	return nil
 }
@@ -143,7 +158,7 @@ func wantInt(m map[string]any, key, label string) (n int, present bool, err erro
 	}
 	f, isNum := v.(float64)
 	if !isNum || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || math.Abs(f) > 1<<31 {
-		return 0, true, fmt.Errorf("%s 必须是整数", label)
+		return 0, true, fmt.Errorf("%s must be an integer", label)
 	}
 	return int(f), true, nil
 }
@@ -155,7 +170,7 @@ func wantObject(m map[string]any, key, label string) (map[string]any, error) {
 	}
 	o, isObj := v.(map[string]any)
 	if !isObj {
-		return nil, fmt.Errorf("%s 必须是对象", label)
+		return nil, fmt.Errorf("%s must be an object", label)
 	}
 	return o, nil
 }
@@ -167,7 +182,7 @@ func checkPorts(m map[string]any, key string) error {
 		return err
 	}
 	if len(s) > maxPortsLen {
-		return fmt.Errorf("%s 太长(上限 %d 字符)", key, maxPortsLen)
+		return fmt.Errorf(`%s must be empty or ports / ranges like "21114-21119, 2233"`, key)
 	}
 	// 与上游 parsePortSpec 同一口径:逗号或空白分隔,只认 ASCII 的「,」。
 	// 全角逗号 / 全角连字符不在分隔符里,会整条落到「不是有效端口」——上游也是这么拒的
@@ -180,14 +195,14 @@ func checkPorts(m map[string]any, key string) error {
 		lo, hi, isRange := strings.Cut(part, "-")
 		a, errA := parsePort(strings.TrimSpace(lo))
 		if errA != nil {
-			return fmt.Errorf("%s 里的「%s」不是有效端口(写法如 21114-21119, 2233)", key, part)
+			return fmt.Errorf(`%s must be empty or ports / ranges like "21114-21119, 2233"`, key)
 		}
 		if !isRange {
 			continue
 		}
 		b, errB := parsePort(strings.TrimSpace(hi))
 		if errB != nil || a > b {
-			return fmt.Errorf("%s 里的「%s」不是有效端口范围", key, part)
+			return fmt.Errorf(`%s must be empty or ports / ranges like "21114-21119, 2233"`, key)
 		}
 	}
 	return nil
@@ -215,11 +230,11 @@ func checkHTTPURL(m map[string]any, key string) error {
 		return err
 	}
 	if len(s) > maxURLLen {
-		return fmt.Errorf("%s 太长", key)
+		return fmt.Errorf("%s must be an http(s) URL", key)
 	}
 	u, perr := url.Parse(s)
 	if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("%s 必须是 http:// 或 https:// 开头的地址", key)
+		return fmt.Errorf("%s must be an http(s) URL", key)
 	}
 	return nil
 }
@@ -236,15 +251,15 @@ func checkExpectedStatus(m map[string]any, key string) error {
 	}
 	segs := strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == ',' })
 	if len(segs) == 0 {
-		return fmt.Errorf("%s 的写法不对(例如 200-399 或 204,多段用 / 连接)", key)
+		return fmt.Errorf(`%s must be status codes or ranges joined by "/", like 200-399 or 204`, key)
 	}
 	for _, seg := range segs {
 		seg = strings.TrimSpace(seg)
 		if !statusSegment.MatchString(seg) {
-			return fmt.Errorf("%s 的写法不对(例如 200-399 或 204,多段用 / 连接)", key)
+			return fmt.Errorf(`%s must be status codes or ranges joined by "/", like 200-399 or 204`, key)
 		}
 		if lo, hi, isRange := strings.Cut(seg, "-"); isRange && lo > hi {
-			return fmt.Errorf("%s 里的范围「%s」起点大于终点", key, seg)
+			return fmt.Errorf(`%s must be status codes or ranges joined by "/", like 200-399 or 204`, key)
 		}
 	}
 	return nil
@@ -255,6 +270,61 @@ func splitPortTokens(s string) []string {
 	return strings.FieldsFunc(s, func(r rune) bool {
 		return r == ',' || unicode.IsSpace(r)
 	})
+}
+
+func checkRoutingWithReserved(p map[string]any, reserved []string) error {
+	routing, err := wantObject(p, "routing", "routing")
+	if err != nil || routing == nil {
+		return err
+	}
+	if v, ok := routing["fallbackDefault"]; ok {
+		if _, isStr := v.(string); !isStr {
+			return fmt.Errorf("routing.fallbackDefault must be a string")
+		}
+	}
+	if v, ok := routing["fallbackName"]; ok {
+		s, isStr := v.(string)
+		if !isStr || strings.TrimSpace(s) == "" {
+			return fmt.Errorf("routing.fallbackName must be a non-empty string")
+		}
+	}
+	if v, ok := routing["fallbackIcon"]; ok {
+		if _, isStr := v.(string); !isStr {
+			return fmt.Errorf("routing.fallbackIcon must be a string")
+		}
+	}
+	if v, ok := routing["fallbackIconScale"]; ok {
+		f, isNum := v.(float64)
+		if !isNum || f != math.Trunc(f) || f < -20 || f > 20 {
+			return fmt.Errorf("routing.fallbackIconScale must be an integer within ±20")
+		}
+	}
+	if v, ok := routing["displayOrder"]; ok {
+		list, isArr := v.([]any)
+		if !isArr {
+			return fmt.Errorf("routing.displayOrder must be an array of strings")
+		}
+		for _, it := range list {
+			if _, isStr := it.(string); !isStr {
+				return fmt.Errorf("routing.displayOrder must be an array of strings")
+			}
+		}
+	}
+	if v, has := routing["custom"]; has {
+		if err := validateCustomPolicy(v); err != nil {
+			return err
+		}
+	}
+	if v, has := routing["policies"]; has {
+		fallback := ""
+		if s, ok := routing["fallbackName"].(string); ok {
+			fallback = strings.TrimSpace(s)
+		}
+		if err := validatePolicies(v, fallback, reserved); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func checkTun(p map[string]any) error {
@@ -272,12 +342,12 @@ func checkTun(p map[string]any) error {
 	if n, ok, err := wantInt(tun, "mtu", "tun.mtu"); err != nil {
 		return err
 	} else if ok && n != 0 && (n < 1280 || n > 65535) {
-		return fmt.Errorf("tun.mtu 只能是 0(内核默认)或 1280~65535")
+		return fmt.Errorf("tun.mtu must be 0 (kernel default) or an integer between 1280 and 65535")
 	}
 	if n, ok, err := wantInt(tun, "tcpMss", "tun.tcpMss"); err != nil {
 		return err
 	} else if ok && n != 0 && (n < 536 || n > 65495) {
-		return fmt.Errorf("tun.tcpMss 只能是 0(不钳制)或 536~65495")
+		return fmt.Errorf("tun.tcpMss must be 0 (off) or an integer between 536 and 65495")
 	}
 	return nil
 }
@@ -310,11 +380,17 @@ func checkDNS(p map[string]any) error {
 	if err := checkDNSRewrite(dns); err != nil {
 		return err
 	}
+	if fv, has := dns["filter"]; has && fv != nil {
+		b, _ := json.Marshal(fv)
+		if _, err := dnsfilter.ParseSettings(b); err != nil {
+			return err
+		}
+	}
 	for _, side := range []string{"direct", "proxy"} {
 		if err := wantEnum(dns, side+"Protocol", "dns."+side+"Protocol", dnsProtocols); err != nil {
 			return err
 		}
-		if err := checkPortField(dns, side+"Port", "dns."+side+"Port"); err != nil {
+		if err := checkDNSUpstreamPort(dns, side+"Port", "dns."+side+"Port"); err != nil {
 			return err
 		}
 		if err := checkUpstream(dns, side, "dns."+side); err != nil {
@@ -464,10 +540,12 @@ func checkDomainUpstreams(dns map[string]any) error {
 	}
 	du, isObj := v.(map[string]any)
 	if !isObj {
-		return fmt.Errorf("dns.domainUpstreams 必须是对象")
+		return fmt.Errorf("dns.domainUpstreams 必须为对象")
 	}
-	if err := wantBool(du, "enabled", "dns.domainUpstreams.enabled"); err != nil {
-		return err
+	if ev, has := du["enabled"]; has {
+		if _, isBool := ev.(bool); !isBool {
+			return fmt.Errorf("dns.domainUpstreams.enabled 必须为布尔值")
+		}
 	}
 	list, hasList := du["rules"]
 	if !hasList || list == nil {
@@ -475,17 +553,14 @@ func checkDomainUpstreams(dns map[string]any) error {
 	}
 	rules, isList := list.([]any)
 	if !isList {
-		return fmt.Errorf("dns.domainUpstreams.rules 必须是数组")
-	}
-	if len(rules) > maxDomainUpstreamRules {
-		return fmt.Errorf("dns.domainUpstreams.rules 最多 %d 条", maxDomainUpstreamRules)
+		return fmt.Errorf("dns.domainUpstreams.rules 必须为数组")
 	}
 	for i, e := range rules {
 		item, isItem := e.(map[string]any)
 		if !isItem {
-			return fmt.Errorf("dns.domainUpstreams.rules 第 %d 条必须是对象", i+1)
+			return fmt.Errorf("dns.domainUpstreams.rules[%d] 必须为对象", i)
 		}
-		if err := checkDomainUpstreamRule(item, fmt.Sprintf("dns.domainUpstreams.rules 第 %d 条", i+1)); err != nil {
+		if err := checkDomainUpstreamRule(item, fmt.Sprintf("dns.domainUpstreams.rules[%d]", i)); err != nil {
 			return err
 		}
 	}
@@ -493,14 +568,19 @@ func checkDomainUpstreams(dns map[string]any) error {
 }
 
 func checkDomainUpstreamRule(r map[string]any, label string) error {
-	if err := wantBool(r, "enabled", label+"的 enabled"); err != nil {
-		return err
+	if ev, has := r["enabled"]; has {
+		if _, isBool := ev.(bool); !isBool {
+			return fmt.Errorf("%s.enabled 必须为布尔值", label)
+		}
 	}
-	if err := wantEnum(r, "matchType", label+"的 matchType", []string{"domain", "domainSuffix"}); err != nil {
-		return err
+	if v, has := r["matchType"]; has {
+		mt, isStr := v.(string)
+		if !isStr || (mt != "domain" && mt != "domainSuffix") {
+			return fmt.Errorf("%s.matchType 必须为 domain 或 domainSuffix", label)
+		}
 	}
-	matchType, _, _ := wantString(r, "matchType", label+"的 matchType")
-	proto, _, err := wantString(r, "protocol", label+"的 protocol")
+	matchType, _, _ := wantString(r, "matchType", label+".matchType")
+	proto, _, err := wantString(r, "protocol", label+".protocol")
 	if err != nil {
 		return err
 	}
@@ -508,43 +588,43 @@ func checkDomainUpstreamRule(r map[string]any, label string) error {
 		proto = "udp"
 	}
 	if !slices.Contains(dnsProtocols, proto) {
-		return fmt.Errorf("%s的 protocol 只能是 %s", label, strings.Join(dnsProtocols, " / "))
+		return fmt.Errorf("%s.protocol 上游 DNS 协议无效", label)
 	}
-	server, present, err := wantString(r, "server", label+"的 server")
+	server, present, err := wantString(r, "server", label+".server")
 	if err != nil {
 		return err
 	}
 	if !present || strings.TrimSpace(server) == "" {
-		return fmt.Errorf("%s缺少 server", label)
+		return fmt.Errorf("%s.server 不能为空", label)
 	}
 	if strings.EqualFold(strings.TrimSpace(server), WAN) {
-		return fmt.Errorf("%s的 server 不能是 wan(域名指定上游要用具体地址)", label)
+		return fmt.Errorf("%s.server 不能使用 wan", label)
 	}
-	if err := validUpstreamAddr(server, proto, label+"的 server"); err != nil {
-		return err
+	if err := validUpstreamAddr(server, proto, label+".server"); err != nil {
+		return fmt.Errorf("%s.server 上游 DNS 地址无效", label)
 	}
-	if err := checkPortField(r, "port", label+"的 port"); err != nil {
-		return err
+	if err := checkDNSUpstreamPort(r, "port", label+".port"); err != nil {
+		return fmt.Errorf("%s.port 端口无效", label)
 	}
-	if err := checkBootstrap(r, "bootstrap", label+"的 bootstrap"); err != nil {
+	if err := checkBootstrap(r, "bootstrap", label); err != nil {
 		return err
 	}
 	// 域名为空时这条规则不会生效,与其让用户以为改了,不如直接告诉他。
 	rawDomains, hasDomains := r["domains"]
 	domains, isList := rawDomains.([]any)
 	if !hasDomains || !isList || len(domains) == 0 {
-		return fmt.Errorf("%s的 domains 至少要有 1 个域名", label)
+		return fmt.Errorf("%s.domains 必须为非空数组", label)
 	}
 	if len(domains) > 64 {
-		return fmt.Errorf("%s的 domains 最多 64 个域名", label)
+		return fmt.Errorf("%s.domains 最多 64 个域名", label)
 	}
-	for _, d := range domains {
+	for i, d := range domains {
 		str, isStr := d.(string)
 		if !isStr {
-			return fmt.Errorf("%s的 domains 里只能放字符串", label)
+			continue
 		}
 		if normalizeDomainUpstreamHost(str, matchType == "domainSuffix") == "" {
-			return fmt.Errorf("%s的域名 %q 不合法(不能为空、不能带 *)", label, str)
+			return fmt.Errorf("%s.domains[%d] 域名格式无效", label, i)
 		}
 	}
 	return nil
@@ -587,7 +667,7 @@ func checkFakeIPRange(m map[string]any) error {
 	}
 	p, perr := netip.ParsePrefix(s)
 	if perr != nil || !p.Addr().Is4() || p.Bits() < 15 || p.Bits() > 24 {
-		return fmt.Errorf("dns.fakeIpRange 只能是掩码 /15~/24 的 IPv4 网段(例如 198.20.0.0/16),留空用内核默认")
+		return fmt.Errorf("dns.fakeIpRange 必须是 IPv4 CIDR 网段（如 198.20.0.0/16，掩码范围 /15～/24）")
 	}
 	return nil
 }
@@ -622,6 +702,17 @@ func validUpstreamAddr(s, proto, label string) error {
 }
 
 // checkBootstrap:解析 DoH / 域名 DoT 主机名用的 DNS(null / 缺省 = 用上游 DNS)。
+func checkDNSUpstreamPort(m map[string]any, key, label string) error {
+	n, ok, err := wantInt(m, key, label)
+	if err != nil {
+		return fmt.Errorf("%s must be an integer between 1 and 65535", label)
+	}
+	if ok && (n < 1 || n > 65535) {
+		return fmt.Errorf("%s must be an integer between 1 and 65535", label)
+	}
+	return nil
+}
+
 func checkBootstrap(m map[string]any, key, label string) error {
 	v, ok := m[key]
 	if !ok || v == nil {
@@ -629,25 +720,32 @@ func checkBootstrap(m map[string]any, key, label string) error {
 	}
 	item, isObj := v.(map[string]any)
 	if !isObj {
-		return fmt.Errorf("%s 必须是对象或 null", label)
+		return fmt.Errorf("%s: bootstrap must be an object", label)
 	}
-	server, present, err := wantString(item, "server", label+".server")
+	server, present, err := wantString(item, "server", label+": bootstrap.server")
 	if err != nil {
-		return err
+		return fmt.Errorf(`%s: bootstrap.server must be an IP address or "wan"`, label)
 	}
 	server = strings.TrimSpace(server)
 	if !present || server == "" {
-		return fmt.Errorf("%s 缺少 server", label)
+		return fmt.Errorf(`%s: bootstrap.server must be an IP address or "wan"`, label)
 	}
 	if server != WAN {
 		if _, err := netip.ParseAddr(server); err != nil {
-			return fmt.Errorf("%s.server 只能是 IP 或 wan", label)
+			return fmt.Errorf(`%s: bootstrap.server must be an IP address or "wan"`, label)
 		}
 	}
-	if err := wantEnum(item, "protocol", label+".protocol", []string{"udp", "tcp"}); err != nil {
-		return err
+	if v, has := item["protocol"]; has {
+		pr, isStr := v.(string)
+		if !isStr || (pr != "udp" && pr != "tcp") {
+			return fmt.Errorf("%s: bootstrap.protocol must be udp or tcp", label)
+		}
 	}
-	return checkPortField(item, "port", label+".port")
+	n, has, err := wantInt(item, "port", label+": bootstrap.port")
+	if err != nil || (has && (n < 1 || n > 65535)) {
+		return fmt.Errorf("%s: bootstrap.port must be 1-65535", label)
+	}
+	return nil
 }
 
 func checkExtras(m map[string]any, key, label string) error {
@@ -656,38 +754,45 @@ func checkExtras(m map[string]any, key, label string) error {
 		return nil
 	}
 	list, isList := v.([]any)
-	if !isList {
-		return fmt.Errorf("%s 必须是数组", label)
+	if !isList || len(list) > maxExtras {
+		return fmt.Errorf("%s must be an array of at most %d upstreams", label, maxExtras)
 	}
-	if len(list) > maxExtras {
-		return fmt.Errorf("%s 最多 %d 个", label, maxExtras)
+	seen := map[string]bool{}
+	if primary, _, _ := wantString(m, strings.TrimSuffix(key, "Extras"), ""); strings.TrimSpace(primary) != "" {
+		seen[strings.ToLower(strings.TrimSpace(primary))] = true
 	}
-	for i, e := range list {
+	for _, e := range list {
 		item, isObj := e.(map[string]any)
 		if !isObj {
-			return fmt.Errorf("%s 第 %d 项必须是对象", label, i+1)
+			return fmt.Errorf("%s[] must be objects", label)
 		}
-		l := fmt.Sprintf("%s 第 %d 项", label, i+1)
-		server, present, err := wantString(item, "server", l+"的 server")
-		if err != nil {
+		l := label + "[].server"
+		server, present, err := wantString(item, "server", l)
+		if err != nil || !present || strings.TrimSpace(server) == "" {
+			return fmt.Errorf(`%s must match the DNS protocol (IP address, DoT host, DoH URL or "wan")`, l)
+		}
+		proto, _, _ := wantString(item, "protocol", label+"[].protocol")
+		if v, has := item["protocol"]; has {
+			pr, isStr := v.(string)
+			if !isStr || !slices.Contains(dnsProtocols, pr) {
+				return fmt.Errorf("%s[].protocol must be one of %s", label, strings.Join(dnsProtocols, ", "))
+			}
+			proto = pr
+		}
+		if err := validUpstreamAddr(server, proto, l); err != nil {
+			return fmt.Errorf(`%s must match the DNS protocol (IP address, DoT host, DoH URL or "wan")`, l)
+		}
+		if err := checkDNSUpstreamPort(item, "port", label+"[].port"); err != nil {
 			return err
 		}
-		if !present {
-			return fmt.Errorf("%s缺少 server", l)
-		}
-		if err := wantEnum(item, "protocol", l+"的 protocol", dnsProtocols); err != nil {
+		if err := checkBootstrap(item, "bootstrap", label+"[]"); err != nil {
 			return err
 		}
-		proto, _, _ := wantString(item, "protocol", l+"的 protocol")
-		if err := validUpstreamAddr(server, proto, l+"的 server"); err != nil {
-			return err
+		norm := strings.ToLower(strings.TrimSpace(server))
+		if seen[norm] {
+			return fmt.Errorf("%s[] must not repeat an upstream address", label)
 		}
-		if err := checkPortField(item, "port", l+"的 port"); err != nil {
-			return err
-		}
-		if err := checkBootstrap(item, "bootstrap", l+"的 bootstrap"); err != nil {
-			return err
-		}
+		seen[norm] = true
 	}
 	return nil
 }
@@ -698,10 +803,15 @@ func checkTraffic(p map[string]any) error {
 		return err
 	}
 	n, ok, err := wantInt(tr, "keepMonths", "traffic.keepMonths")
-	if err != nil || !ok {
-		return err
+	if err != nil {
+		return fmt.Errorf("traffic.keepMonths must be an integer 1-36")
 	}
-	tr["keepMonths"] = float64(min(max(n, minKeepMonths), maxKeepMonths))
+	if ok {
+		if n < minKeepMonths || n > maxKeepMonths {
+			return fmt.Errorf("traffic.keepMonths must be an integer 1-36")
+		}
+		tr["keepMonths"] = float64(n)
+	}
 	return nil
 }
 
@@ -710,93 +820,156 @@ func checkUpdates(p map[string]any) error {
 	if err != nil || up == nil {
 		return err
 	}
-	ob, err := wantObject(up, "openbox", "updates.openbox")
-	if err != nil || ob == nil {
-		return err
-	}
-	if err := wantBool(ob, "auto", "updates.openbox.auto"); err != nil {
-		return err
-	}
-	for _, k := range []string{"channel"} {
-		if err := wantEnum(ob, k, "updates.openbox."+k, updateChannels); err != nil {
+	if obRaw, ok := up["openbox"]; ok {
+		ob, isObj := obRaw.(map[string]any)
+		if !isObj {
+			return fmt.Errorf("updates.openbox must be an object")
+		}
+		if err := wantBool(ob, "auto", "updates.openbox.auto"); err != nil {
 			return err
 		}
+		if n, ok, err := wantInt(ob, "hour", "updates.openbox.hour"); err != nil {
+			return fmt.Errorf("updates.openbox.hour must be an integer 0-23")
+		} else if ok && (n < 0 || n > 23) {
+			return fmt.Errorf("updates.openbox.hour must be an integer 0-23")
+		}
+		if n, ok, err := wantInt(ob, "days", "updates.openbox.days"); err != nil {
+			return fmt.Errorf("updates.openbox.days must be an integer 1-30")
+		} else if ok && (n < 1 || n > 30) {
+			return fmt.Errorf("updates.openbox.days must be an integer 1-30")
+		}
 	}
-	if n, ok, err := wantInt(ob, "hour", "updates.openbox.hour"); err != nil {
-		return err
-	} else if ok && (n < 0 || n > 23) {
-		return fmt.Errorf("updates.openbox.hour 只能是 0~23")
-	}
-	if n, ok, err := wantInt(ob, "days", "updates.openbox.days"); err != nil {
-		return err
-	} else if ok && (n < 1 || n > 365) {
-		return fmt.Errorf("updates.openbox.days 只能是 1~365")
+	if geoRaw, ok := up["geo"]; ok {
+		geo, isObj := geoRaw.(map[string]any)
+		if !isObj {
+			return fmt.Errorf("updates.geo must be an object")
+		}
+		if err := wantBool(geo, "auto", "updates.geo.auto"); err != nil {
+			return err
+		}
+		if n, ok, err := wantInt(geo, "hour", "updates.geo.hour"); err != nil {
+			return fmt.Errorf("updates.geo.hour must be an integer 0-23")
+		} else if ok && (n < 0 || n > 23) {
+			return fmt.Errorf("updates.geo.hour must be an integer 0-23")
+		}
+		if n, ok, err := wantInt(geo, "days", "updates.geo.days"); err != nil {
+			return fmt.Errorf("updates.geo.days must be an integer 1-30")
+		} else if ok && (n < 1 || n > 30) {
+			return fmt.Errorf("updates.geo.days must be an integer 1-30")
+		}
 	}
 	return nil
 }
 
-// checkEntryDNS 校验链式代理和终端分流条目里的自定义 DNS({ url, bootstrap? },对齐上游 v0.1.473 的面板):
-// url 是 https:// tls:// tcp:// udp:// 地址;主机是域名时要有 IP 形式的 bootstrap。没有这个字段或 url 为空 = 沿用默认。
+// checkEntryDNS 校验链式代理和终端分流条目里的自定义 DNS（{ url, bootstrap? }，对齐上游
+// engine/node-dns.mjs validateNodeDns）：url 只收 https:// DoH，主机是域名时必须有 IP 形式的 bootstrap。
 func checkEntryDNS(p map[string]any) error {
-	for _, key := range []string{"chainProxies", "clientRoutes"} {
+	for _, key := range []string{"clientRoutes", "chainProxies"} {
 		list, ok := p[key].([]any)
 		if !ok {
 			continue
 		}
-		for i, e := range list {
+		for _, e := range list {
 			m, isObj := e.(map[string]any)
-			if !isObj {
+			if !isObj || m == nil {
 				continue
 			}
-			if err := checkEntryDNSValue(m, fmt.Sprintf("%s[%d].dns", key, i)); err != nil {
-				return err
+			raw, has := m["dns"]
+			if !has || raw == nil {
+				continue
+			}
+			prefix := ""
+			if key == "clientRoutes" {
+				prefix = "clientRoutes[].dns: "
+			}
+			if err := validateEntryDNSValue(raw); err != nil {
+				return fmt.Errorf("%s%s", prefix, err.Error())
 			}
 		}
 	}
 	return nil
 }
 
-func checkEntryDNSValue(entry map[string]any, label string) error {
-	raw, ok := entry["dns"]
-	if !ok || raw == nil {
-		return nil
-	}
+func validateEntryDNSValue(raw any) error {
 	m, isObj := raw.(map[string]any)
-	if !isObj {
-		return fmt.Errorf("%s 必须是对象", label)
+	if !isObj || m == nil {
+		return fmt.Errorf("nodeDns must be an object")
 	}
-	addr, _, err := wantString(m, "url", label+".url")
-	if err != nil {
-		return err
-	}
-	bootstrap, _, err := wantString(m, "bootstrap", label+".bootstrap")
-	if err != nil {
-		return err
-	}
-	addr, bootstrap = strings.TrimSpace(addr), strings.TrimSpace(bootstrap)
-	if addr == "" {
-		return nil
-	}
-	if len(addr) > maxURLLen {
-		return fmt.Errorf("%s.url 太长", label)
-	}
-	u, perr := url.Parse(addr)
-	if perr != nil || u.Host == "" || u.User != nil || u.Fragment != "" || !slices.Contains(dnsProtocols, u.Scheme) {
-		return fmt.Errorf("%s.url 必须是 https:// tls:// tcp:// 或 udp:// 开头的地址", label)
-	}
-	if port := u.Port(); port != "" {
-		if n, perr := strconv.Atoi(port); perr != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("%s.url 的端口只能是 1~65535", label)
+	urlVal, hasURL := m["url"]
+	if hasURL {
+		if _, ok := urlVal.(string); !ok {
+			return fmt.Errorf("nodeDns.url must be a string")
 		}
 	}
-	if _, perr := netip.ParseAddr(u.Hostname()); perr == nil {
+	bootVal, hasBoot := m["bootstrap"]
+	if hasBoot {
+		if _, ok := bootVal.(string); !ok {
+			return fmt.Errorf("nodeDns.bootstrap must be a string")
+		}
+	}
+	addr, _ := urlVal.(string)
+	bootstrap, _ := bootVal.(string)
+	addr, bootstrap = strings.TrimSpace(addr), strings.TrimSpace(bootstrap)
+	if addr == "" {
+		if bootstrap != "" {
+			return fmt.Errorf("nodeDns.url is required when bootstrap is set")
+		}
 		return nil
 	}
-	if u.Scheme == "udp" || u.Scheme == "tcp" {
-		return fmt.Errorf("%s.url 的 udp / tcp 地址只能是 IP", label)
+	if len(addr) > 2048 {
+		return fmt.Errorf("nodeDns.url is too long")
 	}
-	if _, perr := netip.ParseAddr(bootstrap); perr != nil {
-		return fmt.Errorf("%s.bootstrap 必须是 IP 地址(服务器是域名时用它来解析)", label)
+	scheme := ""
+	if i := strings.Index(addr, "://"); i > 0 {
+		scheme = strings.ToLower(addr[:i])
+	}
+	if scheme != "https" && scheme != "tls" && scheme != "tcp" && scheme != "udp" {
+		return fmt.Errorf("nodeDns.url must be an https:// DoH address")
+	}
+	u, perr := url.Parse(addr)
+	badHTTPS := fmt.Errorf("nodeDns.url must be an https:// DoH address")
+	badTLS := fmt.Errorf("nodeDns.url must be a tls:// DoT address with a valid port")
+	badUDP := fmt.Errorf("nodeDns.url must be an udp:// or tcp:// IP address with a valid port")
+	if perr != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		switch scheme {
+		case "https":
+			return badHTTPS
+		case "tls":
+			return badTLS
+		default:
+			return badUDP
+		}
+	}
+	host := u.Hostname()
+	if ps := u.Port(); ps != "" {
+		n, err := strconv.Atoi(ps)
+		if err != nil || n < 1 || n > 65535 {
+			switch scheme {
+			case "https":
+				return badHTTPS
+			case "tls":
+				return badTLS
+			default:
+				return badUDP
+			}
+		}
+	}
+	if scheme == "tcp" || scheme == "udp" {
+		a, err := netip.ParseAddr(host)
+		if err != nil || a.Zone() != "" {
+			return badUDP
+		}
+	}
+	if bootstrap != "" {
+		a, err := netip.ParseAddr(bootstrap)
+		if err != nil || a.Zone() != "" {
+			return fmt.Errorf("nodeDns.bootstrap must be an IP address")
+		}
+	}
+	if bootstrap == "" {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return fmt.Errorf("nodeDns.bootstrap is required when the DNS address is a domain")
+		}
 	}
 	return nil
 }

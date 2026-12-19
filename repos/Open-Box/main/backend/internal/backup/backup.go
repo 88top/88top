@@ -48,14 +48,16 @@ type Includes struct {
 }
 
 // Node 是备份里的一个订阅节点:订阅 id 加上节点本身(字段摊平在同一层)。
+// 导出按上游格式:节点的订阅键是 subscriptionId(sub.Node 自带),source 是订阅来源格式(clash 等);
+// Subscription 只在导入时承接旧版 main 备份的 `subscription` 键,不写回文件。
 type Node struct {
-	Subscription string `json:"subscription"`
+	Subscription string `json:"-"`
+	Source       string `json:"source,omitempty"`
 	sub.Node
 }
 
-// UnmarshalJSON 同时认 `subscription`(本后端导出的)和 `subscriptionId`(上游导出的备份里节点所属订阅的键,
-// 2026-12-02 用 v0.1.494 导出的真实备份核对:节点的键是 fields、originalTag、regionCode、regionName、server、
-// server_port、source、subscriptionId、tag、type)。两个都有时以 `subscription` 为准;`source` 等不认识的键忽略。
+// UnmarshalJSON 同时认 `subscriptionId`(上游/511 导出的备份里节点所属订阅的键)和 `subscription`
+// (旧版 main 导出的键);两个都有时以 `subscription` 为准。`source` 等字段由 plain 解析后忽略。
 func (n *Node) UnmarshalJSON(b []byte) error {
 	type plain Node // 去掉方法,免得递归
 	if err := json.Unmarshal(b, (*plain)(n)); err != nil {
@@ -63,12 +65,17 @@ func (n *Node) UnmarshalJSON(b []byte) error {
 	}
 	if n.Subscription == "" {
 		var alt struct {
+			Subscription   string `json:"subscription"`
 			SubscriptionID string `json:"subscriptionId"`
 		}
 		if err := json.Unmarshal(b, &alt); err != nil {
 			return err
 		}
-		n.Subscription = alt.SubscriptionID
+		if alt.Subscription != "" {
+			n.Subscription = alt.Subscription
+		} else {
+			n.Subscription = alt.SubscriptionID
+		}
 	}
 	return nil
 }
@@ -88,6 +95,27 @@ type Backup struct {
 	ContentFilter  json.RawMessage   `json:"contentFilter,omitempty"`
 	PanelSettings  map[string]string `json:"panelSettings"`
 	BackgroundImg  string            `json:"backgroundImage"`
+}
+
+// MarshalJSON 让备份顶层按 511 的口径按键名字典序输出。
+func (b Backup) MarshalJSON() ([]byte, error) {
+	type plain Backup
+	raw, err := json.Marshal(plain(b))
+	if err != nil {
+		return nil, err
+	}
+	var v map[string]any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, err
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return nil, err
+	}
+	if cf, ok := rawMap["contentFilter"]; ok && len(cf) > 0 {
+		v["contentFilter"] = cf
+	}
+	return json.Marshal(v)
 }
 
 // 依赖(测试里换假的)。
@@ -191,7 +219,8 @@ func (s *Service) Export(ctx context.Context, opts Options) (*Backup, error) {
 		nodes := []Node{}
 		for _, r := range recs {
 			for _, n := range byID[r.ID] {
-				nodes = append(nodes, Node{Subscription: r.ID, Node: n})
+				n.SubscriptionID = r.ID
+				nodes = append(nodes, Node{Subscription: r.ID, Source: r.Format, Node: n})
 			}
 		}
 		if recs == nil {

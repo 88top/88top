@@ -18,6 +18,7 @@
 package icons
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -49,9 +50,10 @@ const (
 	icons8Size      = 96
 	icons8Language  = "zh"
 
-	iconifySearchURL = "https://api.iconify.design/search"
-	iconifySVGBase   = "https://api.iconify.design"
-	iconifyHeight    = 96
+	iconifySearchURL     = "https://api.iconify.design/search"
+	iconifySVGBase       = "https://api.iconify.design"
+	iconifyHeight        = 96
+	iconifyPreviewHeight = 24
 
 	maxIconBytes = 2 << 20 // 单个图标 2 MiB:icons8 的 96px PNG 一般 2–4 KB
 	maxSearch    = 100
@@ -241,7 +243,6 @@ func collect(v any, label string, out map[string][]string) {
 // ---------------------------------------------------------------- custom
 
 func (h *handlers) listCustom(w http.ResponseWriter, _ *http.Request) {
-	httpx.NoStore(w)
 	icons, err := h.load()
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, err.Error())
@@ -268,8 +269,12 @@ func (h *handlers) findCustom(id string) (CustomIcon, bool, error) {
 func (h *handlers) getCustom(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/api/openbox/icons/custom/")
 	id = strings.Trim(id, "/")
+	if id == "" || strings.Contains(id, "/") {
+		http.NotFound(w, r)
+		return
+	}
 	if !iconIDRe.MatchString(id) {
-		httpx.Error(w, http.StatusNotFound, "图标不存在")
+		httpx.Error(w, http.StatusBadRequest, "无效的图标 ID")
 		return
 	}
 	ic, ok, err := h.findCustom(id)
@@ -297,10 +302,13 @@ func (h *handlers) getCustom(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) deleteCustom(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/openbox/icons/custom/"), "/")
+	if id == "" || strings.Contains(id, "/") {
+		http.NotFound(w, r)
+		return
+	}
 	if !iconIDRe.MatchString(id) {
-		httpx.Error(w, http.StatusNotFound, "图标不存在")
+		httpx.Error(w, http.StatusBadRequest, "无效的图标 ID")
 		return
 	}
 	icons, err := h.load()
@@ -398,13 +406,12 @@ type igoutuItem struct {
 }
 
 type igoutuSearchResp struct {
+	Items []igoutuItem `json:"items"`
 	Query string       `json:"query"`
 	Total int          `json:"total"`
-	Items []igoutuItem `json:"items"`
 }
 
 func (h *handlers) igoutuSearch(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
 		httpx.JSON(w, http.StatusOK, igoutuSearchResp{Query: "", Total: 0, Items: []igoutuItem{}})
@@ -474,10 +481,47 @@ type downloadReq struct {
 	Query          string `json:"query"`
 }
 
+// decodeDownloadReq 按 511 口径解析下载请求:空体当零值;JSON 语法错误或顶层不是对象
+// 统一回 {"error":"请求格式无效"};字段不是字符串时按空串处理(随后由 ID 校验报错)。
+func decodeDownloadReq(w http.ResponseWriter, r *http.Request) (downloadReq, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return downloadReq{}, false
+		}
+		httpx.Error(w, http.StatusBadRequest, err.Error())
+		return downloadReq{}, false
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return downloadReq{}, true
+	}
+	var m map[string]any
+	if err := json.Unmarshal(trimmed, &m); err != nil || m == nil {
+		httpx.Error(w, http.StatusBadRequest, "请求格式无效")
+		return downloadReq{}, false
+	}
+	str := func(k string) string {
+		v, _ := m[k].(string)
+		return v
+	}
+	return downloadReq{
+		ID:             str("id"),
+		Name:           str("name"),
+		CommonName:     str("commonName"),
+		Platform:       str("platform"),
+		CollectionName: str("collectionName"),
+		Category:       str("category"),
+		Query:          str("query"),
+	}, true
+}
+
 func (h *handlers) igoutuDownload(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	var req downloadReq
-	if !httpx.DecodeJSON(w, r, &req, 8<<10) {
+	req, ok := decodeDownloadReq(w, r)
+	if !ok {
 		return
 	}
 	id := strings.TrimSpace(req.ID)
@@ -621,13 +665,12 @@ type iconifyItem struct {
 }
 
 type iconifySearchResp struct {
+	Items []iconifyItem `json:"items"`
 	Query string        `json:"query"`
 	Total int           `json:"total"`
-	Items []iconifyItem `json:"items"`
 }
 
 func (h *handlers) iconifySearch(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
 		httpx.JSON(w, http.StatusOK, iconifySearchResp{Query: "", Total: 0, Items: []iconifyItem{}})
@@ -691,15 +734,14 @@ var igoutuIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var iconifyNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 func (h *handlers) iconifyDownload(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	var req downloadReq
-	if !httpx.DecodeJSON(w, r, &req, 8<<10) {
+	req, ok := decodeDownloadReq(w, r)
+	if !ok {
 		return
 	}
 	full := strings.TrimSpace(req.ID)
 	prefix, name, ok := strings.Cut(full, ":")
 	if !ok || !iconifyNameRe.MatchString(prefix) || !iconifyNameRe.MatchString(name) {
-		httpx.Error(w, http.StatusBadRequest, "无效的 iconify 图标 ID")
+		httpx.Error(w, http.StatusBadRequest, "无效的 Iconify 图标 ID")
 		return
 	}
 	raw, err := h.getBytes(r.Context(), fmt.Sprintf("%s/%s/%s.svg?height=%d", iconifySVGBase, prefix, name, iconifyHeight))
@@ -738,13 +780,15 @@ func (h *handlers) iconifyPreview(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	raw, err := h.getBytes(r.Context(), fmt.Sprintf("%s/%s/%s.svg?height=%d", iconifySVGBase, prefix, name, iconifyHeight))
+	raw, err := h.getBytes(r.Context(), fmt.Sprintf("%s/%s/%s.svg?height=%d", iconifySVGBase, prefix, name, iconifyPreviewHeight))
 	if err != nil {
 		var ue *upstreamHTTPError
 		if errors.As(err, &ue) && ue.Status == http.StatusNotFound {
+			httpx.NoStore(w)
 			httpx.Error(w, http.StatusNotFound, "未找到该 Iconify 图标")
 			return
 		}
+		httpx.NoStore(w)
 		httpx.Error(w, http.StatusBadGateway, err.Error())
 		return
 	}

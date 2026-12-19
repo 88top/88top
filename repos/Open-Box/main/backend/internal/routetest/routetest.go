@@ -73,9 +73,14 @@ func (in *Input) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	in.Target, in.Method, in.SourceIP = raw.Target, raw.Method, raw.SourceIP
-	in.Port = 0
-	switch v := raw.Port.(type) {
+	*in = InputFromFields(raw.Target, raw.Port, raw.Method, raw.SourceIP)
+	return nil
+}
+
+// InputFromFields 把原始字段(port 可能是数字/数字字符串/其它)按统一端口口径组装成 Input。
+func InputFromFields(target string, port any, method, sourceIP string) Input {
+	in := Input{Target: target, Method: method, SourceIP: sourceIP}
+	switch v := port.(type) {
 	case float64:
 		if v == float64(int64(v)) && v >= 1 && v <= 65535 {
 			in.Port = int(v)
@@ -85,7 +90,7 @@ func (in *Input) UnmarshalJSON(data []byte) error {
 			in.Port = int(n)
 		}
 	}
-	return nil
+	return in
 }
 
 // Context 对应前端 OpenboxRouteTest.context:DNS 判定是按这台终端预测的,解析和访问不是它自己发的。
@@ -181,6 +186,20 @@ type Result struct {
 	Resolve *Resolve `json:"resolve,omitempty"` // 目标是域名时才有
 	Exit6   *Exit6   `json:"exit6,omitempty"`   // 有 AAAA 答案时才有,见 exit6.go
 	Exit    Exit     `json:"exit"`
+}
+
+// MarshalJSON 让响应对象按 511 的口径按键名字典序输出(顶层与嵌套对象都一致)。
+func (r Result) MarshalJSON() ([]byte, error) {
+	type plain Result
+	b, err := json.Marshal(plain(r))
+	if err != nil {
+		return nil, err
+	}
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
 }
 
 // Service 做一次真实路由探测。

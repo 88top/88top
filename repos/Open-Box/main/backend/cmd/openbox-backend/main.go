@@ -777,7 +777,6 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	profileSvc := profile.New(st, coreAPI, log)
 	subsSvc := subs.New(st, nil)
-	profileapi.Register(srv.Mux(), profileapi.Deps{Profile: profileSvc})
 	groupsSvc := nodegroups.New(st, groupsCore, subsSvc, nodegroups.ChainsFromProfile(profileSvc))
 	profileSvc.SetNameGuard(func(ctx context.Context, next map[string]any) error {
 		nodes, err := subsSvc.PoolNodes(ctx)
@@ -791,14 +790,22 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		}
 		return nameguard.Check(next, tags, groups)
 	})
-	groupsapi.Register(srv.Mux(), groupsapi.Deps{Groups: groupsSvc, Bandwidth: func(ctx context.Context) any {
-		p, err := profileSvc.Get(ctx)
+	profileSvc.SetReservedNames(func(ctx context.Context) ([]string, error) {
+		groups, err := groupsSvc.Groups(ctx)
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		return p["bandwidth"]
-	}})
-
+		names := make([]string, 0, len(groups)+1)
+		names = append(names, "dnsmasq")
+		for _, it := range groups {
+			if m, ok := it.(map[string]any); ok {
+				if name, _ := m["name"].(string); strings.TrimSpace(name) != "" {
+					names = append(names, strings.TrimSpace(name))
+				}
+			}
+		}
+		return names, nil
+	})
 	subShareSvc := &subshare.Service{
 		Store: st,
 		SubscriptionIDs: func(ctx context.Context) ([]string, error) {
@@ -826,6 +833,17 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	if coreClient != nil && cfg.SingBox != "" {
 		subsSvc.SetVetter(func(ctx context.Context, nodes []subpkg.Node) ([]subs.NodeRejection, string, error) {
+			// 511:只让内核校验它认识的协议类型;不认识的(如 snell)原样保留。
+			known := make([]subpkg.Node, 0, len(nodes))
+			for _, n := range nodes {
+				if subpkg.SupportedBySingBox(n.Type) {
+					known = append(known, n)
+				}
+			}
+			nodes = known
+			if len(nodes) == 0 {
+				return nil, "", nil
+			}
 			var out struct {
 				Outbounds []map[string]any `json:"outbounds"`
 				Endpoints []map[string]any `json:"endpoints"`
@@ -1028,6 +1046,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		_, statErr := os.Stat(cfg.KernelConfigFile())
 		return running, statErr == nil
 	}
+	// 档案 PUT 触及 chainProxies / testUrl / testExpectedStatus / routing 时同步热更新并回带 applied(462/511)。
+	profileapi.Register(srv.Mux(), profileapi.Deps{
+		Profile: profileSvc,
+		Apply: func(ctx context.Context) profileapi.ApplyResult {
+			r := hotSvc.RunNow(ctx)
+			return profileapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+		},
+		Pending: pendingRestart,
+	})
 	// 列表接口要算「本订阅有多少节点还没进内核」:直接从**已部署的配置文件**解析出站 tag。
 	// 不用 KernelProxies(那个要问正在运行的内核的 Clash API,内核没在跑就读不到,而
 	// 「节点没同步进内核」恰恰就是内核没跟上配置的场景)。
@@ -1070,6 +1097,23 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			return subsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
 		},
 		DeployedNodes: deployedNodes,
+	})
+
+	groupsapi.Register(srv.Mux(), groupsapi.Deps{
+		Groups: groupsSvc,
+		Bandwidth: func(ctx context.Context) any {
+			p, err := profileSvc.Get(ctx)
+			if err != nil {
+				return nil
+			}
+			return p["bandwidth"]
+		},
+		// 462 groups PUT:存完节点组同步做一轮在线换出站,响应带 applied(以及 dangling/renamed)。
+		Apply: func(ctx context.Context) groupsapi.ApplyResult {
+			r := hotSvc.RunNow(ctx)
+			return groupsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+		},
+		Pending: pendingRestart,
 	})
 
 	// 节点测速和 DNS 上游测试共用的临时目录:临时配置放在数据目录下的 tmp(0700),用完即删
@@ -1226,6 +1270,20 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Kernel: func(ctx context.Context) ([]singbox.KernelProxy, error) {
 			return kctl.Proxies(ctx)
 		},
+	}
+	// 511 的组样本带该自动组的测速 url / 期望状态;从当前内核配置读组定义补上。
+	nodeHistory.GroupTest = func(name string) (string, string) {
+		kernel, _ := kernelOf()
+		groups, err := latencyprobe.ReadGroups(cfg.KernelConfigFile(), kernel)
+		if err != nil {
+			return "", ""
+		}
+		for _, g := range groups {
+			if g.Tag == name {
+				return g.URL, g.Expected
+			}
+		}
+		return "", ""
 	}
 	bandwidthSvc := &bandwidth.Service{
 		Store:   st,
@@ -1651,6 +1709,75 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		}
 		if err := selectionsStore.Set(next); err != nil {
 			log.Warn("组改名后同步选中项快照失败", "error", err)
+		}
+		// 462 api/groups.mjs:组名一改,站点集默认出口、终端分流按组名引用的地方一起迁移。
+		ren := map[string]string{}
+		for _, r := range renamed {
+			ren[r.From] = r.To
+		}
+		ctx := context.Background()
+		prof, err := profileSvc.Get(ctx)
+		if err != nil {
+			return
+		}
+		patch := map[string]any{}
+		if routing, ok := prof["routing"].(map[string]any); ok {
+			rpatch := map[string]any{}
+			if policies, ok := routing["policies"].([]any); ok {
+				changed := false
+				np := make([]any, len(policies))
+				for i, p := range policies {
+					if m, ok := p.(map[string]any); ok {
+						if def, isStr := m["default"].(string); isStr && ren[def] != "" {
+							cp := make(map[string]any, len(m))
+							for k, v := range m {
+								cp[k] = v
+							}
+							cp["default"] = ren[def]
+							np[i] = cp
+							changed = true
+							continue
+						}
+					}
+					np[i] = p
+				}
+				if changed {
+					rpatch["policies"] = np
+				}
+			}
+			if fb, ok := routing["fallbackDefault"].(string); ok && ren[fb] != "" {
+				rpatch["fallbackDefault"] = ren[fb]
+			}
+			if len(rpatch) > 0 {
+				patch["routing"] = rpatch
+			}
+		}
+		if routes, ok := prof["clientRoutes"].([]any); ok {
+			changed := false
+			nr := make([]any, len(routes))
+			for i, rv := range routes {
+				if m, ok := rv.(map[string]any); ok {
+					if ob, isStr := m["outbound"].(string); isStr && ren[ob] != "" {
+						cp := make(map[string]any, len(m))
+						for k, v := range m {
+							cp[k] = v
+						}
+						cp["outbound"] = ren[ob]
+						nr[i] = cp
+						changed = true
+						continue
+					}
+				}
+				nr[i] = rv
+			}
+			if changed {
+				patch["clientRoutes"] = nr
+			}
+		}
+		if len(patch) > 0 {
+			if _, err := profileSvc.Patch(ctx, patch); err != nil {
+				log.Warn("组改名后同步档案引用失败", "error", err)
+			}
 		}
 	})
 	kg := kernelgen.New(kernelgen.Deps{

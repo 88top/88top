@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/probe"
@@ -45,25 +46,28 @@ func (e *UnavailableError) Error() string { return e.Msg }
 
 // Request 与前端 OpenboxDnsUpstreamTestPayload 一致。
 type Request struct {
-	Side     string `json:"side"`
-	Server   string `json:"server"`
-	Protocol string `json:"protocol"`
-	Port     int    `json:"port"`
-	portSet  bool
+	Side      string          `json:"side"`
+	Server    string          `json:"server"`
+	Protocol  string          `json:"protocol"`
+	Port      int             `json:"port"`
+	Bootstrap json.RawMessage `json:"-"`
+	portSet   bool
 }
 
 // UnmarshalJSON 记录 port 是否显式给出（511:缺省为 53，显式 0/越界是 400）。
 func (r *Request) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Side     string          `json:"side"`
-		Server   string          `json:"server"`
-		Protocol string          `json:"protocol"`
-		Port     json.RawMessage `json:"port"`
+		Side      string          `json:"side"`
+		Server    string          `json:"server"`
+		Protocol  string          `json:"protocol"`
+		Port      json.RawMessage `json:"port"`
+		Bootstrap json.RawMessage `json:"bootstrap"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	r.Side, r.Server, r.Protocol = raw.Side, raw.Server, raw.Protocol
+	r.Bootstrap = raw.Bootstrap
 	r.Port, r.portSet = 0, false
 	if len(raw.Port) > 0 && string(raw.Port) != "null" {
 		var n int
@@ -73,6 +77,34 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 		r.Port, r.portSet = n, true
 	}
 	return nil
+}
+
+// RequestFromMap 按 511 的口径从 map[string]interface{} 组装请求:字段类型不符按零值处理
+// (port 非数字字符串按显式给出但非法,交给 Test 报「端口填 1~65535」),而不是让整个请求体解码失败。
+func RequestFromMap(m map[string]any) Request {
+	var r Request
+	r.Side, _ = m["side"].(string)
+	r.Server, _ = m["server"].(string)
+	r.Protocol, _ = m["protocol"].(string)
+	if v, ok := m["port"]; ok && v != nil {
+		r.portSet = true
+		switch x := v.(type) {
+		case float64:
+			if x == float64(int(x)) {
+				r.Port = int(x)
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
+				r.Port = n
+			}
+		}
+	}
+	if v, ok := m["bootstrap"]; ok && v != nil {
+		if b, err := json.Marshal(v); err == nil {
+			r.Bootstrap = b
+		}
+	}
+	return r
 }
 
 // Result 与前端 OpenboxDnsUpstreamTestResult 一致。
@@ -130,6 +162,31 @@ func (t *Tester) Test(ctx context.Context, req Request) (Result, error) {
 	if port < 1 || port > 65535 {
 		return Result{}, &InputError{"端口填 1~65535"}
 	}
+	if len(req.Bootstrap) > 0 && strings.TrimSpace(string(req.Bootstrap)) != "null" {
+		var b map[string]any
+		if err := json.Unmarshal(req.Bootstrap, &b); err != nil || b == nil {
+			return Result{}, &InputError{"bootstrap must be an object"}
+		}
+		if v, has := b["server"]; has && v != nil {
+			s, ok := v.(string)
+			ip := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(s), "["), "]")
+			if !ok || (strings.TrimSpace(s) != "wan" && (net.ParseIP(ip) == nil || net.ParseIP(ip).IsUnspecified())) {
+				return Result{}, &InputError{`bootstrap.server must be an IP address or "wan"`}
+			}
+		}
+		if v, has := b["protocol"]; has && v != nil {
+			s, ok := v.(string)
+			if !ok || (s != "udp" && s != "tcp") {
+				return Result{}, &InputError{"bootstrap.protocol must be udp or tcp"}
+			}
+		}
+		if v, has := b["port"]; has && v != nil {
+			f, ok := v.(float64)
+			if !ok || f < 1 || f > 65535 || f != float64(int(f)) {
+				return Result{}, &InputError{"bootstrap.port must be 1-65535"}
+			}
+		}
+	}
 
 	res := Result{Protocol: proto, Port: port}
 	server := strings.TrimSpace(req.Server)
@@ -141,9 +198,17 @@ func (t *Tester) Test(ctx context.Context, req Request) (Result, error) {
 		res.Wan, res.Protocol, res.Port = true, "udp", defaultPort
 		res.Server, res.Note = t.wanServer(ctx)
 	default:
+		if proto == "https" {
+			u, err := url.Parse(server)
+			if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+				return Result{}, &InputError{"DoH 地址需为有效 HTTPS URL"}
+			}
+		}
 		ip := strings.TrimSuffix(strings.TrimPrefix(server, "["), "]")
 		if p := net.ParseIP(ip); p == nil || p.IsUnspecified() {
-			return Result{}, &InputError{"只填 IP 地址"}
+			if proto != "https" {
+				return Result{}, &InputError{"只填 IP 地址"}
+			}
 		}
 		res.Server = ip
 		if side == "proxy" {

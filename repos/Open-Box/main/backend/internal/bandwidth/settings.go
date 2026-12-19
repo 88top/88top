@@ -37,24 +37,26 @@ type Settings struct {
 }
 
 // MarshalJSON 按 511 口径输出 settings:intervalUnit/startHour 仅在档案里显式给出(或非默认)时才带。
+// 字段顺序按 511:intervalHours、maxDownloadMB、intervalUnit、startHour、endpoint、customUrl。
 func (s Settings) MarshalJSON() ([]byte, error) {
-	m := map[string]any{
-		"intervalHours": s.IntervalHours,
-		"maxDownloadMB": s.MaxDownloadMB,
+	type settingsJSON struct {
+		IntervalHours int     `json:"intervalHours"`
+		MaxDownloadMB int     `json:"maxDownloadMB"`
+		IntervalUnit  *string `json:"intervalUnit,omitempty"`
+		StartHour     *int    `json:"startHour,omitempty"`
+		Endpoint      string  `json:"endpoint,omitempty"`
+		CustomURL     string  `json:"customUrl,omitempty"`
 	}
+	out := settingsJSON{IntervalHours: s.IntervalHours, MaxDownloadMB: s.MaxDownloadMB, Endpoint: s.Endpoint, CustomURL: s.CustomURL}
 	if s.hasUnit || (s.IntervalUnit != "" && s.IntervalUnit != UnitHours) {
-		m["intervalUnit"] = s.IntervalUnit
+		v := s.IntervalUnit
+		out.IntervalUnit = &v
 	}
 	if s.hasStart || s.StartHour != DefaultStartHour {
-		m["startHour"] = s.StartHour
+		v := s.StartHour
+		out.StartHour = &v
 	}
-	if s.Endpoint != "" {
-		m["endpoint"] = s.Endpoint
-	}
-	if s.CustomURL != "" {
-		m["customUrl"] = s.CustomURL
-	}
-	return json.Marshal(m)
+	return json.Marshal(out)
 }
 
 // 测速站点预设,取值与上游面板一致。
@@ -113,7 +115,7 @@ func NormalizeSettings(v any) (Settings, error) {
 	if x, ok := m["intervalHours"]; ok {
 		n, err := asInt(x)
 		if err != nil || n < minIntervalHours || n > maxIntervalHours {
-			return Settings{}, fmt.Errorf("intervalHours must be an integer between %d and %d", minIntervalHours, maxIntervalHours)
+			return Settings{}, fmt.Errorf("bandwidth.intervalHours must be a positive whole number of hours representable in milliseconds")
 		}
 		out.IntervalHours = n
 	}
@@ -121,14 +123,14 @@ func NormalizeSettings(v any) (Settings, error) {
 		out.hasUnit = true
 		u, isStr := x.(string)
 		if !isStr || (u != UnitHours && u != UnitDays) {
-			return Settings{}, fmt.Errorf("intervalUnit must be %q or %q", UnitHours, UnitDays)
+			return Settings{}, fmt.Errorf("bandwidth.intervalUnit must be hours or days")
 		}
 		out.IntervalUnit = u
 	}
 	if x, ok := m["maxDownloadMB"]; ok {
 		n, err := asInt(x)
 		if err != nil || n < minDownloadMB || n > maxDownloadMB {
-			return Settings{}, fmt.Errorf("maxDownloadMB must be an integer between %d and %d", minDownloadMB, maxDownloadMB)
+			return Settings{}, fmt.Errorf("bandwidth.maxDownloadMB must be an integer 1-1024")
 		}
 		out.MaxDownloadMB = n
 	}
@@ -136,7 +138,7 @@ func NormalizeSettings(v any) (Settings, error) {
 		out.hasStart = true
 		n, err := asInt(x)
 		if err != nil || n < 0 || n > 23 {
-			return Settings{}, fmt.Errorf("startHour must be an integer between 0 and 23")
+			return Settings{}, fmt.Errorf("bandwidth.startHour must be an integer 0-23")
 		}
 		out.StartHour = n
 	}
@@ -144,11 +146,11 @@ func NormalizeSettings(v any) (Settings, error) {
 	if x, ok := m["endpoint"]; ok {
 		e, isStr := x.(string)
 		if !isStr {
-			return Settings{}, fmt.Errorf("endpoint must be a string")
+			return Settings{}, fmt.Errorf("bandwidth.endpoint must be a string")
 		}
 		e = strings.TrimSpace(e)
 		if e != "" && !validEndpoint(e) {
-			return Settings{}, fmt.Errorf("endpoint must be one of %s, %s, %s, %s", EndpointCloudflare, EndpointApple, EndpointCachefly, EndpointCustom)
+			return Settings{}, fmt.Errorf("bandwidth.endpoint must be one of cloudflare, apple, cachefly, custom")
 		}
 		if e != "" {
 			out.Endpoint = e
@@ -162,7 +164,7 @@ func NormalizeSettings(v any) (Settings, error) {
 	if ok {
 		u, isStr := x.(string)
 		if !isStr {
-			return Settings{}, fmt.Errorf("customUrl must be a string")
+			return Settings{}, fmt.Errorf("bandwidth.customUrl must be a string")
 		}
 		out.CustomURL = strings.TrimSpace(u)
 	}
@@ -188,9 +190,9 @@ func validEndpoint(e string) bool {
 // 规则与面板 helper/bandwidthUrl.ts 一致。
 func validCustomURL(raw string) error {
 	if raw == "" {
-		return fmt.Errorf("customUrl is required when endpoint is %q", EndpointCustom)
+		return fmt.Errorf("bandwidth.customUrl is required when endpoint is custom")
 	}
-	invalid := fmt.Errorf("customUrl must be a public https URL")
+	invalid := fmt.Errorf("bandwidth.customUrl must be a valid https:// URL")
 	if len(raw) > 2048 || strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return invalid
 	}
@@ -203,7 +205,7 @@ func validCustomURL(raw string) error {
 			return invalid
 		}
 	}
-	local := fmt.Errorf("customUrl must not point to a local or private address")
+	local := fmt.Errorf("bandwidth.customUrl must point to a public IP address")
 	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	if strings.Contains(host, "%") {
 		return local

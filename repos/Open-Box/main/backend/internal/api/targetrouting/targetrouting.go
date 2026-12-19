@@ -38,6 +38,7 @@ func Register(mux *http.ServeMux, d Deps) {
 	mux.HandleFunc("/api/openbox/profile/target-routing", httpx.Methods(map[string]http.HandlerFunc{
 		http.MethodGet:    h.get,
 		http.MethodPost:   h.post,
+		http.MethodPut:    h.post, // 511:PUT 与 POST 同一校验/处理(空体→400 Invalid destination or routing policy)
 		http.MethodDelete: h.del,
 	}))
 }
@@ -62,7 +63,6 @@ func fail(w http.ResponseWriter, err error, what string) {
 }
 
 func (h *handlers) get(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	q := r.URL.Query()
 	first := q.Get("first") == "1"
 	res, err := h.s.Find(r.Context(), q.Get("target"), q.Get("type"), first)
@@ -87,7 +87,7 @@ func (h *handlers) get(w http.ResponseWriter, r *http.Request) {
 		httpx.JSON(w, http.StatusOK, map[string]any{"name": name})
 		return
 	}
-	httpx.JSON(w, http.StatusOK, res.Lookup)
+	httpx.JSONTopSorted(w, http.StatusOK, res.Lookup)
 }
 
 type addBody struct {
@@ -149,7 +149,6 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any, errMsg string) bo
 }
 
 func (h *handlers) post(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	var b addBody
 	if !decodeBody(w, r, &b, "Invalid destination or routing policy") {
 		return
@@ -159,7 +158,6 @@ func (h *handlers) post(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) del(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	var b targetrouting.RemoveRequest
 	if !decodeBody(w, r, &b, "Invalid rule") {
 		return
