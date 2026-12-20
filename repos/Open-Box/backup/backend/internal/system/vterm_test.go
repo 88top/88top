@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/timeflysoon/Open-Box/backend/internal/store"
 )
 
 // fakeIP 在内存里模拟 ip 命令用到的那几个子命令:命名空间、veth(成对)、网桥从属、命名空间里的进程。
@@ -143,11 +145,27 @@ func (f *fakeIP) run(_ context.Context, name string, args ...string) (RunResult,
 		}
 		l.up = true
 		return ok("")
+	case len(args) == 7 && args[0] == "-n" && args[2] == "link" && args[3] == "set" && args[5] == "address":
+		// 固定 MAC(上游在建的过程中 set address)。fake 不存 MAC,只要设备在就算成功;
+		// 读回由下面的 show 固定返回,测试不依赖具体值。
+		if _, in := f.nsLinks[args[1]][args[4]]; !in {
+			return bad("Cannot find device")
+		}
+		return ok("")
 	case len(args) == 7 && args[0] == "-n" && args[2] == "-o" && args[3] == "link" && args[4] == "show" && args[5] == "dev":
 		if _, in := f.nsLinks[args[1]][args[6]]; !in {
 			return bad("Cannot find device")
 		}
-		return ok("5: " + args[6] + "@if4: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000\\    link/ether 02:aa:bb:cc:dd:ee brd ff:ff:ff:ff:ff:ff link-netnsid 0")
+		return ok("5: " + args[6] + "@if4: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000\\    link/ether " + VTermMAC + " brd ff:ff:ff:ff:ff:ff link-netnsid 0")
+	case len(args) == 5 && args[0] == "-d" && args[1] == "link" && args[2] == "show" && args[3] == "dev":
+		l, in := f.links[args[4]]
+		if !in {
+			return bad(`Device "` + args[4] + `" does not exist.`)
+		}
+		if l.peer != "" {
+			return ok(args[4] + ": <BROADCAST,MULTICAST,UP> mtu 1500\n    link/ether " + VTermMAC + "\n    veth")
+		}
+		return ok(args[4] + ": <BROADCAST,MULTICAST,UP> mtu 1500\n    link/ether " + VTermMAC + "")
 	case len(args) == 4 && args[0] == "link" && args[1] == "del" && args[2] == "dev":
 		l, in := f.links[args[3]]
 		if !in {
@@ -194,12 +212,23 @@ func (f *fakeIP) clean() bool {
 
 func newVTerm(t *testing.T) (*VTermNet, *fakeIP, string) {
 	t.Helper()
+	return newVTermWithStore(t, t.TempDir())
+}
+
+// newVTermWithStore 用一个指定的目录当数据目录,方便测试直接读写库。
+func newVTermWithStore(t *testing.T, dir string) (*VTermNet, *fakeIP, string) {
+	t.Helper()
 	f := newFakeIP()
-	dir := t.TempDir()
-	state := filepath.Join(dir, "terminal-net.json")
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	const state = "terminal-net"
 	return &VTermNet{
 		Run:       f.run,
 		StateFile: state,
+		Store:     st,
 		IsBridge:  func(d string) bool { return d == "br-lan" },
 		Sleep:     func(time.Duration) {},
 		Kill:      func(int, syscall.Signal) error { return nil },
@@ -208,28 +237,53 @@ func newVTerm(t *testing.T) (*VTermNet, *fakeIP, string) {
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
+// mustStore 把接口换回具体类型:测试里存的都是 *store.Store。
+func mustStore(t *testing.T, n *VTermNet) *store.Store {
+	t.Helper()
+	st, ok := n.Store.(*store.Store)
+	if !ok {
+		t.Fatal("测试里的 Store 应该是 *store.Store")
+	}
+	return st
+}
+
+// putState 直接写一条记账(模拟「上次留下的」「被改坏的」)。
+func putState(t *testing.T, n *VTermNet, raw string) {
+	t.Helper()
+	if err := store.PutRaw(mustStore(t, n).Dir(), string(n.StateFile), raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// hasState 判断记账还在不在(现在是 SQLite 里的一条记录,不再是文件)。
+// 内容坏了也算「在」—— 这条断言只关心有没有,不关心能不能解析。
+func hasState(t *testing.T, n *VTermNet) bool {
+	t.Helper()
+	return store.RawValue(mustStore(t, n).Dir(), string(n.StateFile)) != ""
+}
+
 func TestVTermEnsureAndTeardown(t *testing.T) {
-	n, f, state := newVTerm(t)
+	n, f, _ := newVTerm(t)
 	ctx := context.Background()
 	v, err := n.Ensure(ctx, "br-lan")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Namespace != "obterm" || v.HostIf != "obtv-h" || v.PeerIf != "obtv-t" || v.LANDevice != "br-lan" {
+	if v.Namespace != "openbox-probe" || v.HostIf != "obprobe0" || v.PeerIf != "obprobe1" || v.LANDevice != "br-lan" {
 		t.Fatalf("名字不对:%+v", v)
 	}
-	if v.MAC != "02:aa:bb:cc:dd:ee" || v.Reused {
+	if v.MAC != VTermMAC || v.Reused {
 		t.Fatalf("MAC / Reused 不对:%+v", v)
 	}
-	if !f.netns["obterm"] || f.links["obtv-h"] == nil || f.links["obtv-h"].master != "br-lan" || !f.links["obtv-h"].up {
-		t.Fatalf("没建好:netns=%v host=%+v", f.netns, f.links["obtv-h"])
+	if !f.netns["openbox-probe"] || f.links["obprobe0"] == nil || f.links["obprobe0"].master != "br-lan" || !f.links["obprobe0"].up {
+		t.Fatalf("没建好:netns=%v host=%+v", f.netns, f.links["obprobe0"])
 	}
-	if l := f.nsLinks["obterm"]["obtv-t"]; l == nil || !l.up {
+	if l := f.nsLinks["openbox-probe"]["obprobe1"]; l == nil || !l.up {
 		t.Fatalf("命名空间里的一头没起来:%+v", l)
 	}
-	b, err := os.ReadFile(state)
-	if err != nil || !strings.Contains(string(b), `"phase":"ready"`) || !strings.Contains(string(b), `"lanDevice":"br-lan"`) {
-		t.Fatalf("记账不对:%s %v", b, err)
+	b := store.RawValue(mustStore(t, n).Dir(), string(n.StateFile))
+	if b == "" || !strings.Contains(b, `"phase":"ready"`) || !strings.Contains(b, `"lanDevice":"br-lan"`) {
+		t.Fatalf("记账不对:%s", b)
 	}
 
 	// 再要一次:沿用,不再动系统。
@@ -245,8 +299,8 @@ func TestVTermEnsureAndTeardown(t *testing.T) {
 	if err := n.Teardown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !f.clean() || exists(state) {
-		t.Fatalf("没拆干净:netns=%v links=%v state=%v", f.netns, f.links, exists(state))
+	if !f.clean() || hasState(t, n) {
+		t.Fatalf("没拆干净:netns=%v links=%v state=%v", f.netns, f.links, hasState(t, n))
 	}
 	if err := n.Teardown(ctx); err != nil { // 幂等
 		t.Fatalf("重复拆应该没事:%v", err)
@@ -261,7 +315,7 @@ func TestVTermEnsureRebuildsWhenGone(t *testing.T) {
 	}
 	// 有人(比如重启了网络)把命名空间弄没了:不能说「沿用」。
 	f.mu.Lock()
-	delete(f.netns, "obterm")
+	delete(f.netns, "openbox-probe")
 	f.mu.Unlock()
 	v, err := n.Ensure(ctx, "br-lan")
 	if err != nil {
@@ -270,7 +324,7 @@ func TestVTermEnsureRebuildsWhenGone(t *testing.T) {
 	if v.Reused {
 		t.Fatal("命名空间没了还说沿用")
 	}
-	if !f.netns["obterm"] {
+	if !f.netns["openbox-probe"] {
 		t.Fatal("没有重建")
 	}
 }
@@ -284,64 +338,118 @@ func TestVTermLANDeviceChangeRebuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	v, err := n.Ensure(ctx, "br-guest")
-	if err != nil || v.Reused || f.links["obtv-h"].master != "br-guest" {
+	if err != nil || v.Reused || f.links["obprobe0"].master != "br-guest" {
 		t.Fatalf("换 LAN 口应该重建:%+v %v", v, err)
 	}
 }
 
 func TestVTermRefusesNonBridge(t *testing.T) {
-	n, f, state := newVTerm(t)
+	n, f, _ := newVTerm(t)
 	f.links["eth1"] = &fakeLink{}
 	_, err := n.Ensure(context.Background(), "eth1")
 	if err == nil || !strings.Contains(err.Error(), "不是网桥") {
 		t.Fatalf("err=%v", err)
 	}
-	if len(f.mutating()) != 0 || exists(state) {
-		t.Fatalf("不该动任何东西:%v state=%v", f.mutating(), exists(state))
+	if len(f.mutating()) != 0 || hasState(t, n) {
+		t.Fatalf("不该动任何东西:%v state=%v", f.mutating(), hasState(t, n))
 	}
 }
 
 func TestVTermRefusesTakenNames(t *testing.T) {
 	ctx := context.Background()
 	t.Run("命名空间被别人占了", func(t *testing.T) {
-		n, f, state := newVTerm(t)
-		f.netns["obterm"] = true
+		n, f, _ := newVTerm(t)
+		f.netns["openbox-probe"] = true
 		_, err := n.Ensure(ctx, "br-lan")
 		if err == nil || !strings.Contains(err.Error(), "已被占用") {
 			t.Fatalf("err=%v", err)
 		}
-		if !f.netns["obterm"] || len(f.mutating()) != 0 || exists(state) {
+		if !f.netns["openbox-probe"] || len(f.mutating()) != 0 || hasState(t, n) {
 			t.Fatalf("别人的命名空间不能碰:%v", f.mutating())
 		}
 	})
 	t.Run("网卡被别人占了", func(t *testing.T) {
-		n, f, state := newVTerm(t)
-		f.links["obtv-h"] = &fakeLink{}
+		n, f, _ := newVTerm(t)
+		f.links["obprobe0"] = &fakeLink{}
 		_, err := n.Ensure(ctx, "br-lan")
 		if err == nil || !strings.Contains(err.Error(), "已被占用") {
 			t.Fatalf("err=%v", err)
 		}
-		if f.links["obtv-h"] == nil || len(f.mutating()) != 0 || exists(state) {
+		if f.links["obprobe0"] == nil || len(f.mutating()) != 0 || hasState(t, n) {
 			t.Fatalf("别人的网卡不能碰:%v", f.mutating())
 		}
 	})
 }
 
+// 记账丢了、命名空间和 veth 还在(重置数据库、换数据目录、/tmp 下另起过隔离实例):确认是我们的就自己拆掉重建,
+// 不能一直卡在「已被占用,且不是本程序建的」。真机 2026-12-04 就是这样卡住的。
+func TestVTermAdoptsLeftoverNamespace(t *testing.T) {
+	n, f, _ := newVTerm(t)
+	ctx := context.Background()
+	// 上一次留下的:命名空间里是我们的对端网卡,主命名空间里是我们的那半个 veth,记账已经没了。
+	f.netns["openbox-probe"] = true
+	f.nsLinks["openbox-probe"] = map[string]*fakeLink{"obprobe1": {peer: "obprobe0", up: true}}
+	f.links["obprobe0"] = &fakeLink{peer: "obprobe1", master: "br-lan", up: true}
+
+	v, err := n.Ensure(ctx, "br-lan")
+	if err != nil {
+		t.Fatalf("应该认回自己的残留:%v", err)
+	}
+	if v.Reused || v.MAC != VTermMAC || !f.netns["openbox-probe"] || f.links["obprobe0"] == nil {
+		t.Fatalf("没重建:%+v netns=%v host=%+v", v, f.netns, f.links["obprobe0"])
+	}
+	b := store.RawValue(mustStore(t, n).Dir(), string(n.StateFile))
+	if !strings.Contains(b, `"phase":"ready"`) {
+		t.Fatalf("记账没写回:%s", b)
+	}
+	// 拆过才建:先删残留的 veth / 命名空间,再建新的。
+	mut := f.mutating()
+	if len(mut) < 3 || !strings.Contains(strings.Join(mut, "\n"), "netns del openbox-probe") {
+		t.Fatalf("没有先拆残留:%v", mut)
+	}
+}
+
+// 命名空间里没看到对端网卡,但主命名空间里那半个 veth 还在:同样算我们的残留。
+func TestVTermAdoptsLeftoverNamespaceByHostLink(t *testing.T) {
+	n, f, _ := newVTerm(t)
+	f.netns["openbox-probe"] = true
+	f.nsLinks["openbox-probe"] = map[string]*fakeLink{}
+	f.links["obprobe0"] = &fakeLink{peer: "obprobe1"} // veth 的另一半,还没接网桥
+	if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
+		t.Fatalf("应该认回自己的残留:%v", err)
+	}
+	if !f.netns["openbox-probe"] || f.links["obprobe0"] == nil || f.links["obprobe0"].master != "br-lan" {
+		t.Fatalf("没重建:%v %+v", f.netns, f.links["obprobe0"])
+	}
+}
+
+// 记账丢了、只剩那半个 veth(建到一半就崩了):是 veth 就拆掉重建。
+func TestVTermAdoptsLingeringVeth(t *testing.T) {
+	n, f, _ := newVTerm(t)
+	f.links["obprobe0"] = &fakeLink{peer: "obprobe1", up: true}
+	if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
+		t.Fatalf("应该认回自己的残留:%v", err)
+	}
+	if !f.netns["openbox-probe"] || f.links["obprobe0"] == nil || f.links["obprobe0"].master != "br-lan" {
+		t.Fatalf("没重建:%v %+v", f.netns, f.links["obprobe0"])
+	}
+}
+
 // 每一步失败都要把已建的拆干净,并把原因带回去。
 func TestVTermRollbackOnEveryStep(t *testing.T) {
 	steps := []string{
-		"netns add obterm",
-		"link add obtv-h type veth peer name obtv-t",
-		"link set obtv-t netns obterm",
-		"link set obtv-h master br-lan",
-		"link set obtv-h up",
-		"-n obterm link set lo up",
-		"-n obterm link set obtv-t up",
-		"-n obterm -o link show dev obtv-t",
+		"netns add openbox-probe",
+		"link add obprobe0 type veth peer name obprobe1",
+		"link set obprobe1 netns openbox-probe",
+		"link set obprobe0 master br-lan",
+		"link set obprobe0 up",
+		"-n openbox-probe link set lo up",
+		"-n openbox-probe link set obprobe1 address " + VTermMAC,
+		"-n openbox-probe link set obprobe1 up",
 	}
 	for _, step := range steps {
 		t.Run(step, func(t *testing.T) {
-			n, f, state := newVTerm(t)
+			n, f, _ := newVTerm(t)
 			f.fail = func(a string) (int, string) {
 				if a == step {
 					return 2, "boom"
@@ -352,20 +460,20 @@ func TestVTermRollbackOnEveryStep(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "boom") {
 				t.Fatalf("应带着原因失败:%v", err)
 			}
-			if !f.clean() || exists(state) {
-				t.Fatalf("回滚后应该干净:netns=%v links=%v state=%v", f.netns, f.links, exists(state))
+			if !f.clean() || hasState(t, n) {
+				t.Fatalf("回滚后应该干净:netns=%v links=%v state=%v", f.netns, f.links, hasState(t, n))
 			}
 		})
 	}
 }
 
 func TestVTermRollbackThatFailsKeepsLedger(t *testing.T) {
-	n, f, state := newVTerm(t)
+	n, f, _ := newVTerm(t)
 	f.fail = func(a string) (int, string) {
-		if a == "link set obtv-h up" {
+		if a == "link set obprobe0 up" {
 			return 2, "boom"
 		}
-		if a == "link del dev obtv-h" {
+		if a == "link del dev obprobe0" {
 			return 3, "busy"
 		}
 		return 0, ""
@@ -374,22 +482,22 @@ func TestVTermRollbackThatFailsKeepsLedger(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "没拆干净") {
 		t.Fatalf("err=%v", err)
 	}
-	if !exists(state) {
+	if !hasState(t, n) {
 		t.Fatal("拆不干净要保留记账")
 	}
 	// 故障消失后,Recover 能拆干净。
 	f.fail = nil
 	did, err := n.Recover(context.Background())
-	if err != nil || !did || !f.clean() || exists(state) {
+	if err != nil || !did || !f.clean() || hasState(t, n) {
 		t.Fatalf("did=%v err=%v clean=%v", did, err, f.clean())
 	}
 }
 
 func TestVTermRollbackSurvivesCancelledContext(t *testing.T) {
-	n, f, state := newVTerm(t)
+	n, f, _ := newVTerm(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	f.fail = func(a string) (int, string) {
-		if a == "link set obtv-h up" {
+		if a == "link set obprobe0 up" {
 			cancel() // 请求被取消了
 			return 2, "boom"
 		}
@@ -399,7 +507,7 @@ func TestVTermRollbackSurvivesCancelledContext(t *testing.T) {
 	var seenCancelled bool
 	inner := n.Run
 	n.Run = func(c context.Context, name string, args ...string) (RunResult, error) {
-		if c.Err() != nil && strings.Join(args, " ") != "link set obtv-h up" {
+		if c.Err() != nil && strings.Join(args, " ") != "link set obprobe0 up" {
 			seenCancelled = true
 		}
 		return inner(c, name, args...)
@@ -408,7 +516,7 @@ func TestVTermRollbackSurvivesCancelledContext(t *testing.T) {
 	if seenCancelled {
 		t.Fatal("回滚用了已取消的 ctx")
 	}
-	if !f.clean() || exists(state) {
+	if !f.clean() || hasState(t, n) {
 		t.Fatal("取消后回滚应该照样拆干净")
 	}
 }
@@ -422,14 +530,14 @@ func TestVTermRecover(t *testing.T) {
 		}
 	})
 	t.Run("上次崩溃遗留的被拆掉", func(t *testing.T) {
-		n, f, state := newVTerm(t)
+		n, f, _ := newVTerm(t)
 		if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 			t.Fatal(err)
 		}
 		// 模拟进程重启:新的管理器,同一个记账文件。
-		n2 := &VTermNet{Run: f.run, StateFile: state, IsBridge: n.IsBridge, Sleep: n.Sleep, Kill: n.Kill}
+		n2 := &VTermNet{Run: f.run, StateFile: n.StateFile, Store: n.Store, IsBridge: n.IsBridge, Sleep: n.Sleep, Kill: n.Kill}
 		did, err := n2.Recover(context.Background())
-		if err != nil || !did || !f.clean() || exists(state) {
+		if err != nil || !did || !f.clean() || hasState(t, n) {
 			t.Fatalf("did=%v err=%v", did, err)
 		}
 		// 再 Recover 一次:没东西了。
@@ -439,24 +547,24 @@ func TestVTermRecover(t *testing.T) {
 		}
 	})
 	t.Run("只记了账、什么都没建出来也能清", func(t *testing.T) {
-		n, f, state := newVTerm(t)
-		_ = os.WriteFile(state, []byte(`{"namespace":"obterm","hostIf":"obtv-h","peerIf":"obtv-t","lanDevice":"br-lan","phase":"creating"}`), 0o600)
+		n, f, _ := newVTerm(t)
+		putState(t, n, `{"namespace":"openbox-probe","hostIf":"obprobe0","peerIf":"obprobe1","lanDevice":"br-lan","phase":"creating"}`)
 		did, err := n.Recover(context.Background())
-		if err != nil || !did || exists(state) || len(f.mutating()) != 0 {
+		if err != nil || !did || hasState(t, n) || len(f.mutating()) != 0 {
 			t.Fatalf("did=%v err=%v mutating=%v", did, err, f.mutating())
 		}
 	})
 }
 
 func TestVTermLedgerWithForeignNamesIsNotTrusted(t *testing.T) {
-	n, f, state := newVTerm(t)
+	n, f, _ := newVTerm(t)
 	// 记账被改成指向用户自己的网桥:一个字都不能动。
-	_ = os.WriteFile(state, []byte(`{"namespace":"obterm","hostIf":"br-lan","peerIf":"obtv-t","lanDevice":"br-lan","phase":"ready"}`), 0o600)
+	putState(t, n, `{"namespace":"openbox-probe","hostIf":"br-lan","peerIf":"obprobe1","lanDevice":"br-lan","phase":"ready"}`)
 	_, err := n.Recover(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "不一致") {
 		t.Fatalf("err=%v", err)
 	}
-	if f.links["br-lan"] == nil || len(f.mutating()) != 0 || !exists(state) {
+	if f.links["br-lan"] == nil || len(f.mutating()) != 0 || !hasState(t, n) {
 		t.Fatalf("不能动 br-lan:%v", f.mutating())
 	}
 	if _, err := n.Ensure(context.Background(), "br-lan"); err == nil {
@@ -465,22 +573,27 @@ func TestVTermLedgerWithForeignNamesIsNotTrusted(t *testing.T) {
 }
 
 func TestVTermCorruptLedger(t *testing.T) {
-	n, f, state := newVTerm(t)
-	_ = os.WriteFile(state, []byte(`{not json`), 0o600)
+	n, f, _ := newVTerm(t)
+	putState(t, n, `{not json`)
 	if _, err := n.Ensure(context.Background(), "br-lan"); err == nil || !strings.Contains(err.Error(), "损坏") {
 		t.Fatalf("err=%v", err)
 	}
 	if _, err := n.Recover(context.Background()); err == nil {
 		t.Fatal("损坏的记账 Recover 也要报错")
 	}
-	if len(f.mutating()) != 0 || !exists(state) {
+	if len(f.mutating()) != 0 || !hasState(t, n) {
 		t.Fatal("不能在记账损坏时动系统或删记账")
 	}
 }
 
+// failingStore 让记账写失败,用来验证「记不了账就不要动系统」。
+type failingStore struct{ VTermStore }
+
+func (failingStore) Save(string, any) error { return errors.New("磁盘满") }
+
 func TestVTermLedgerWriteFailureMeansNoChange(t *testing.T) {
 	n, f, _ := newVTerm(t)
-	n.WriteFile = func(string, []byte, os.FileMode) error { return errors.New("磁盘满") }
+	n.Store = failingStore{n.Store}
 	_, err := n.Ensure(context.Background(), "br-lan")
 	if err == nil || !strings.Contains(err.Error(), "磁盘满") {
 		t.Fatalf("err=%v", err)
@@ -491,7 +604,7 @@ func TestVTermLedgerWriteFailureMeansNoChange(t *testing.T) {
 }
 
 func TestVTermTeardownVerifiesGone(t *testing.T) {
-	n, f, state := newVTerm(t)
+	n, f, _ := newVTerm(t)
 	if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +612,7 @@ func TestVTermTeardownVerifiesGone(t *testing.T) {
 	f.fail = func(a string) (int, string) { return 0, "" }
 	orig := n.Run
 	n.Run = func(c context.Context, name string, args ...string) (RunResult, error) {
-		if strings.Join(args, " ") == "link del dev obtv-h" {
+		if strings.Join(args, " ") == "link del dev obprobe0" {
 			return RunResult{}, nil // 假装成功,什么都没删
 		}
 		return orig(c, name, args...)
@@ -508,18 +621,18 @@ func TestVTermTeardownVerifiesGone(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "还在") {
 		t.Fatalf("err=%v", err)
 	}
-	if !exists(state) {
+	if !hasState(t, n) {
 		t.Fatal("没确认拆干净就不能删记账")
 	}
 }
 
 func TestVTermUnknownLinkErrorIsNotTreatedAsAbsent(t *testing.T) {
-	n, f, state := newVTerm(t)
+	n, f, _ := newVTerm(t)
 	if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 		t.Fatal(err)
 	}
 	f.fail = func(a string) (int, string) {
-		if a == "link show dev obtv-h" {
+		if a == "link show dev obprobe0" {
 			return 1, "RTNETLINK answers: Operation not permitted"
 		}
 		return 0, ""
@@ -527,7 +640,7 @@ func TestVTermUnknownLinkErrorIsNotTreatedAsAbsent(t *testing.T) {
 	if err := n.Teardown(context.Background()); err == nil {
 		t.Fatal("查不清网卡在不在,不能当不在")
 	}
-	if !exists(state) || f.links["obtv-h"] == nil {
+	if !hasState(t, n) || f.links["obprobe0"] == nil {
 		t.Fatal("不确定就不动")
 	}
 }
@@ -538,12 +651,12 @@ func TestVTermKillsNamespaceProcesses(t *testing.T) {
 		if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 			t.Fatal(err)
 		}
-		f.pids["obterm"] = []int{4242}
+		f.pids["openbox-probe"] = []int{4242}
 		var sigs []string
 		n.Kill = func(pid int, s syscall.Signal) error {
 			sigs = append(sigs, fmt.Sprintf("%d:%d", pid, s))
 			f.mu.Lock()
-			f.pids["obterm"] = nil
+			f.pids["openbox-probe"] = nil
 			f.mu.Unlock()
 			return nil
 		}
@@ -559,13 +672,13 @@ func TestVTermKillsNamespaceProcesses(t *testing.T) {
 		if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 			t.Fatal(err)
 		}
-		f.pids["obterm"] = []int{4242}
+		f.pids["openbox-probe"] = []int{4242}
 		var sigs []syscall.Signal
 		n.Kill = func(pid int, s syscall.Signal) error {
 			sigs = append(sigs, s)
 			if s == syscall.SIGKILL {
 				f.mu.Lock()
-				f.pids["obterm"] = nil
+				f.pids["openbox-probe"] = nil
 				f.mu.Unlock()
 			}
 			return nil
@@ -578,13 +691,13 @@ func TestVTermKillsNamespaceProcesses(t *testing.T) {
 		}
 	})
 	t.Run("杀不掉就报错且保留记账", func(t *testing.T) {
-		n, f, state := newVTerm(t)
+		n, f, _ := newVTerm(t)
 		if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 			t.Fatal(err)
 		}
-		f.pids["obterm"] = []int{4242}
+		f.pids["openbox-probe"] = []int{4242}
 		err := n.Teardown(context.Background())
-		if err == nil || !strings.Contains(err.Error(), "杀不掉") || !exists(state) {
+		if err == nil || !strings.Contains(err.Error(), "杀不掉") || !hasState(t, n) {
 			t.Fatalf("err=%v", err)
 		}
 	})
@@ -593,7 +706,7 @@ func TestVTermKillsNamespaceProcesses(t *testing.T) {
 		if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 			t.Fatal(err)
 		}
-		f.pids["obterm"] = []int{os.Getpid()}
+		f.pids["openbox-probe"] = []int{os.Getpid()}
 		n.Kill = func(pid int, s syscall.Signal) error {
 			t.Fatalf("不该给自己发信号:%d", pid)
 			return nil
@@ -648,58 +761,58 @@ func TestVTermGuard(t *testing.T) {
 		}
 	})
 	t.Run("启动时清掉上次遗留的,Guard 返回时就已经清完", func(t *testing.T) {
-		n, f, state := newVTerm(t)
+		n, f, _ := newVTerm(t)
 		if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 			t.Fatal(err)
 		}
 		// 模拟进程重启:新的管理器,同一个记账文件。
-		n2 := &VTermNet{Run: f.run, StateFile: state, IsBridge: n.IsBridge, Sleep: n.Sleep, Kill: n.Kill}
+		n2 := &VTermNet{Run: f.run, StateFile: n.StateFile, Store: n.Store, IsBridge: n.IsBridge, Sleep: n.Sleep, Kill: n.Kill}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		wait := n2.Guard(ctx, discardLog())
-		if !f.clean() || exists(state) {
+		if !f.clean() || hasState(t, n) {
 			t.Fatal("Guard 返回时遗留应已清掉")
 		}
 		cancel()
 		wait()
 	})
 	t.Run("退出时拆掉本进程建的", func(t *testing.T) {
-		n, f, state := newVTerm(t)
+		n, f, _ := newVTerm(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		wait := n.Guard(ctx, discardLog())
 		if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 			t.Fatal(err)
 		}
-		if f.clean() || !exists(state) {
+		if f.clean() || !hasState(t, n) {
 			t.Fatal("建好后应有东西和记账")
 		}
 		cancel() // 进程要退出:ctx 已经取消,拆除仍要做完
 		wait()
-		if !f.clean() || exists(state) {
+		if !f.clean() || hasState(t, n) {
 			t.Fatal("退出后命名空间、veth、记账都该没了")
 		}
 	})
 	t.Run("启动清理失败不挡启动,记账保留,退出时再试", func(t *testing.T) {
-		n, f, state := newVTerm(t)
+		n, f, _ := newVTerm(t)
 		if _, err := n.Ensure(context.Background(), "br-lan"); err != nil {
 			t.Fatal(err)
 		}
-		n2 := &VTermNet{Run: f.run, StateFile: state, IsBridge: n.IsBridge, Sleep: n.Sleep, Kill: n.Kill}
+		n2 := &VTermNet{Run: f.run, StateFile: n.StateFile, Store: n.Store, IsBridge: n.IsBridge, Sleep: n.Sleep, Kill: n.Kill}
 		f.fail = func(a string) (int, string) {
-			if a == "link del dev obtv-h" {
+			if a == "link del dev obprobe0" {
 				return 3, "busy"
 			}
 			return 0, ""
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		wait := n2.Guard(ctx, discardLog()) // 不能 panic、不能卡住
-		if !exists(state) {
+		if !hasState(t, n) {
 			t.Fatal("拆不干净要保留记账")
 		}
 		f.fail = nil // 故障消失
 		cancel()
 		wait()
-		if !f.clean() || exists(state) {
+		if !f.clean() || hasState(t, n) {
 			t.Fatal("退出时应把遗留拆干净")
 		}
 	})
@@ -780,7 +893,7 @@ func TestVTermRealNamespace(t *testing.T) {
 	if err := exec.Command("ip", "link", "show", "dev", "obtt-h").Run(); err == nil {
 		t.Fatal("接网桥的一头还在")
 	}
-	if exists(state) {
+	if hasState(t, n) {
 		t.Fatal("记账没删")
 	}
 	if err := exec.Command("ip", "link", "show", "dev", br).Run(); err != nil {

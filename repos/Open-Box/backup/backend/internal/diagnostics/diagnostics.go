@@ -1,6 +1,8 @@
 // Package diagnostics 实现 GET /api/openbox/diagnostics:把版本、固件、服务状态、脱敏后的运行配置和档案、
-// 最近日志打成一份 JSON,反馈问题时一键附上。内容格式前端没有规定(浏览器只是把它存成文件),是自己设计的,
-// 没有参照上游。
+// 最近日志打成一份 JSON,反馈问题时一键附上。
+//
+// 对外接口用 CollectUpstream(与上游 v0.1.511 的 diagnostics 顶层结构一致);Collect 是 main 早期的
+// 自有形状,保留给内部测试和旧调用,不再作为接口输出。
 //
 // 每一块独立收集:某一块读不到只在那一块里写明原因,不影响其余;整个过程只读,不改系统任何状态。
 // 凭据和订阅链接的脱敏见 redact.go;诊断包由用户自己下载、检查后再发出去。
@@ -42,7 +44,20 @@ type Service struct {
 	ReadFile func(path string) ([]byte, error)
 	// Run 运行命令读日志(输出要够长,见 LogCap);nil = system.ExecRunnerCap(LogCap)。
 	Run system.Runner
-	Now func() time.Time
+	// ConfigMeta 读部署元数据(<配置目录>/config.meta.json,上游 api/diagnostics.mjs 的 kernel.configMeta):
+	// 这次部署时 DNS 转发是怎么定的、DNS 模式是什么,排查「局域网解析不对」时一眼能看见。nil = 不带这一节。
+	ConfigMeta func() (map[string]any, error)
+	// DNSHolders 列出占着 53 端口的其它进程(上游 detectDnsHolders):只记录,不拦截。nil = 这一节不出现。
+	DNSHolders func(ctx context.Context) []system.DNSHolder
+	// KernelFlip 生成 kernel.flip(flip 开关/旁路状态与文件对照);nil 或返回空 = {}。
+	KernelFlip func(ctx context.Context) map[string]any
+	// 下面五个由 main 注入 511 诊断包的对应段;nil 时用诊断包自己的兜底值。
+	Versions      func(ctx context.Context) map[string]any
+	Settings      func(ctx context.Context) map[string]any
+	Subscriptions func() []any
+	Measurements  func() map[string]any
+	LastDeploy    func() any
+	Now           func() time.Time
 }
 
 func (s *Service) now() time.Time {
@@ -85,7 +100,21 @@ func (s *Service) Collect(ctx context.Context) map[string]any {
 	if s.KernelVersion != nil {
 		kernel["version"] = s.KernelVersion(ctx)
 	}
+	if s.ConfigMeta != nil {
+		if m, err := s.ConfigMeta(); err == nil && m != nil {
+			kernel["configMeta"] = m
+		}
+	}
 	out["kernel"] = kernel
+	// 谁占着 53 端口:只如实记录(AdGuard Home、固件的「覆盖所有客户端 DNS」这类东西抢了 53,
+	// 终端的查询就不经内核,现象是「域名分流不生效」)。放进诊断包,排查时一眼能看见。
+	if s.DNSHolders != nil {
+		holders := s.DNSHolders(ctx)
+		if holders == nil {
+			holders = []system.DNSHolder{}
+		}
+		out["dnsPort53"] = holders
+	}
 	return out
 }
 

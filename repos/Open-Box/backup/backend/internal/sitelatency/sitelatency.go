@@ -41,7 +41,10 @@ const (
 
 	maxURLLen   = 2048
 	maxBodyRead = 1 << 20 // 响应正文最多读 1 MiB 就不读了(读不完这条连接就不能复用)
-	chainSep    = " → "
+	// secondRoundCap 是第二次请求最多再等这么久(上游 SECOND_ROUND_MS = 2000):
+	// 对端答完第一次就关连接、不理第二个请求时,等满这个时间就用第一次的耗时,不能拖到整轮超时。
+	secondRoundCap = 2 * time.Second
+	chainSep       = " → "
 )
 
 var idRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
@@ -50,6 +53,17 @@ var idRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 type Site struct {
 	ID  string `json:"id"`
 	URL string `json:"url"`
+}
+
+// DefaultSites 是面板设置里「测试站点」没改过时的四个,与上游 v0.1.462 / v0.1.509 的
+// SITES 常量逐条一致(GET /api/openbox/site-latency 不带参数时测的就是这四个)。
+func DefaultSites() []Site {
+	return []Site{
+		{ID: "baidu", URL: "https://www.baidu.com/favicon.ico"},
+		{ID: "google", URL: "https://www.google.com/generate_204"},
+		{ID: "openai", URL: "https://api.openai.com/v1/models"},
+		{ID: "telegram", URL: "https://telegram.org/favicon.ico"},
+	}
 }
 
 // InputError 是请求的内容有问题(400)。
@@ -128,8 +142,9 @@ func (s *Service) History(ctx context.Context) (*History, error) {
 	return &History{History: h, TimeoutMS: int(s.timeout() / time.Millisecond)}, nil
 }
 
-// ParseSites 校验请求里的站点表:最多 8 个,id 只认小写字母数字和横线且不重复,地址是 http(s) 且不带账号密码。
-// 任何一条不合法整批拒绝。id 和地址原样保留(前端靠它们对上结果)。
+// ParseSites 校验请求里的站点表(对齐 511/462 的 normalizeSites):最多 8 个,id 去空白后
+// 只认小写字母数字和横线且不重复,地址去空白后不超过 2048 个字符。不合法整批拒绝。
+// 地址本身是否可用不在这里校验:511 会照测,由 measure 把失败写进该站点的 error。
 func ParseSites(in []Site) ([]Site, error) {
 	if len(in) == 0 {
 		return nil, &InputError{Msg: "没有要测的站点"}
@@ -138,39 +153,22 @@ func ParseSites(in []Site) ([]Site, error) {
 		return nil, &InputError{Msg: fmt.Sprintf("一次最多测 %d 个站点", MaxSites)}
 	}
 	seen := map[string]bool{}
+	out := make([]Site, 0, len(in))
 	for i, x := range in {
-		if !idRe.MatchString(x.ID) {
+		id, u := strings.TrimSpace(x.ID), strings.TrimSpace(x.URL)
+		if !idRe.MatchString(id) {
 			return nil, &InputError{Msg: fmt.Sprintf("第 %d 个站点的 id 不合法(只能是小写字母、数字和横线,最长 32 个字符)", i+1)}
 		}
-		if seen[x.ID] {
-			return nil, &InputError{Msg: "站点 id 重复:" + x.ID}
+		if seen[id] {
+			return nil, &InputError{Msg: "站点 id 重复:" + id}
 		}
-		seen[x.ID] = true
-		if err := checkURL(strings.TrimSpace(x.URL)); err != nil {
-			return nil, &InputError{Msg: fmt.Sprintf("第 %d 个站点的地址不合法:%s", i+1, err)}
+		seen[id] = true
+		if len(u) > maxURLLen {
+			return nil, &InputError{Msg: fmt.Sprintf("第 %d 个站点的地址太长(最多 %d 个字符)", i+1, maxURLLen)}
 		}
+		out = append(out, Site{ID: id, URL: u})
 	}
-	return in, nil
-}
-
-func checkURL(s string) error {
-	if s == "" {
-		return errors.New("不能为空")
-	}
-	if len(s) > maxURLLen {
-		return fmt.Errorf("太长(最多 %d 个字符)", maxURLLen)
-	}
-	u, err := url.Parse(s)
-	if err != nil || u.Hostname() == "" {
-		return errors.New("不是有效的网址")
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return errors.New("只支持 http / https")
-	}
-	if u.User != nil {
-		return errors.New("不要在网址里带账号密码")
-	}
-	return nil
+	return out, nil
 }
 
 type probe struct {
@@ -198,7 +196,9 @@ func (s *Service) Run(ctx context.Context, sites []Site) (*Run, error) {
 	wg.Wait()
 	defer func() {
 		for _, p := range probes {
-			p.tr.CloseIdleConnections()
+			if p.tr != nil {
+				p.tr.CloseIdleConnections()
+			}
 		}
 	}()
 	if ctx.Err() != nil {
@@ -232,6 +232,12 @@ func (s *Service) Run(ctx context.Context, sites []Site) (*Run, error) {
 // measure 测一个站点:第一次请求量 openMs,同一条连接上第二次请求量 ms。
 func (s *Service) measure(ctx context.Context, site Site) *probe {
 	p := &probe{res: Result{ID: site.ID, URL: site.URL, Chain: []string{}}}
+	// 511:地址不是合法的 http(s) 网址时不发请求,该站点直接报「网址无效」。
+	if u, err := url.Parse(strings.TrimSpace(site.URL)); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		msg := "网址无效"
+		p.res.Error = &msg
+		return p
+	}
 	var mu sync.Mutex
 	p.tr = &http.Transport{
 		// 没有 Proxy:隧道由下面的 DialContext 自己建(对 http 和 https 一视同仁)
@@ -253,8 +259,8 @@ func (s *Service) measure(ctx context.Context, site Site) *probe {
 		Transport:     p.tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	do := func() (time.Duration, error) {
-		cctx, cancel := context.WithTimeout(ctx, s.timeout())
+	do := func(limit time.Duration) (time.Duration, error) {
+		cctx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, strings.TrimSpace(site.URL), nil)
 		if err != nil {
@@ -273,7 +279,7 @@ func (s *Service) measure(ctx context.Context, site Site) *probe {
 		return took, nil
 	}
 
-	open, err := do()
+	open, err := do(s.timeout())
 	if err != nil {
 		msg := s.describe(err)
 		p.res.Error = &msg
@@ -281,8 +287,9 @@ func (s *Service) measure(ctx context.Context, site Site) *probe {
 	}
 	openMS := ms(open)
 	p.res.OpenMS = &openMS
-	// 第二次请求:连接复用时才是「连接建好之后的往返」;复用不了(服务器关了连接、正文太大)就用第一次的耗时
-	second, err := do()
+	// 第二次请求:连接复用时才是「连接建好之后的往返」;复用不了(服务器关了连接、正文太大)就用第一次的耗时。
+	// 最多等 secondRoundCap,不占满整轮超时。
+	second, err := do(min(s.timeout(), secondRoundCap))
 	if err == nil {
 		v := ms(second)
 		p.res.MS = &v
@@ -319,7 +326,7 @@ func (s *Service) fillRoutes(ctx context.Context, probes []*probe) {
 		}
 		chain := make([]string, 0, len(found.Chains))
 		for i := len(found.Chains) - 1; i >= 0; i-- { // Clash API 的链是出口在前、路由选中的在最后;前端要的是反过来
-			chain = append(chain, found.Chains[i])
+			chain = append(chain, siteChainName(found.Chains[i]))
 		}
 		via := chain[0]
 		p.res.Via, p.res.Chain = &via, chain
@@ -391,9 +398,29 @@ func (s *Service) dialTunnel(ctx context.Context, addr string) (net.Conn, string
 
 // DialTunnel 连到面板入站 proxyAddr,发 CONNECT addr,收到 200 后把这条连接交出去;同时返回本地端口(用来认线路)。
 // 注意:200 只说明内核接了这个请求,不说明它已经连上了目标——目标连不上时内核之后才关连接。
+// DialNetwork 按要连的地址选网络名:IPv4 字面量用 tcp4、IPv6 字面量用 tcp6、主机名用 tcp。
+//
+// 只影响 Go 错误原文里的网络名(`read tcp4 127.0.0.1:x->127.0.0.1:7891: …`)。上游 v0.1.511 的
+// exit.error 就是这个原文(2026-12-11 真机:被拒绝 / 查不到的目标上给的是 `read tcp4 …`),
+// 用 "tcp" 时 Go 写的是 `read tcp …`,界面上错误文案和上游对不上。
+func DialNetwork(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "tcp"
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "tcp"
+	}
+	if ip.To4() != nil {
+		return "tcp4"
+	}
+	return "tcp6"
+}
+
 func DialTunnel(ctx context.Context, proxyAddr string, timeout time.Duration, addr string) (net.Conn, string, error) {
 	d := &net.Dialer{Timeout: timeout}
-	c, err := d.DialContext(ctx, "tcp", proxyAddr)
+	c, err := d.DialContext(ctx, DialNetwork(proxyAddr), proxyAddr)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, "", err
@@ -437,3 +464,14 @@ type bufConn struct {
 }
 
 func (b *bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+// Clash API 的 chains 用内核内置 tag(DIRECT/REJECT)，511 的 site-latency 展示为本地化名。
+func siteChainName(tag string) string {
+	switch tag {
+	case "DIRECT":
+		return "直连"
+	case "REJECT":
+		return "拒绝"
+	}
+	return tag
+}

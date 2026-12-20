@@ -235,20 +235,20 @@ type Query struct {
 
 // Page 是一页记录。
 type Page struct {
-	Rows     []Record `json:"rows"`
-	Total    int      `json:"total"`
 	Page     int      `json:"page"`
 	PageSize int      `json:"pageSize"`
+	Rows     []Record `json:"rows"`
+	Total    int      `json:"total"`
 }
 
-// Records 返回一页记录,新的在前。页码和每页条数收回到合理范围(每页最多 100,默认 20)。
+// Records 返回一页记录,新的在前。页码和每页条数收回到合理范围(每页最多 1000,默认 20,对齐 511)。
 func (l *Log) Records(q Query) Page {
 	size := q.PageSize
 	if size <= 0 {
 		size = 20
 	}
-	if size > 100 {
-		size = 100
+	if size > 1000 {
+		size = 1000
 	}
 	search := strings.ToLower(strings.TrimSpace(q.Search))
 	want := strings.TrimSpace(q.Result)
@@ -318,6 +318,8 @@ type Summary struct {
 	Queries    int      `json:"queries"`
 	Blocked    int      `json:"blocked"`
 	AverageMs  *float64 `json:"averageMs"`
+	Elapsed    float64  `json:"elapsed"`
+	Timed      int      `json:"timed"`
 	Hourly     []Hour   `json:"hourly"`
 	TopDomains []Domain `json:"topDomains"`
 }
@@ -349,6 +351,7 @@ func (l *Log) Summarize(now time.Time) Summary {
 		timed += row.Timed
 		out.Hourly = append(out.Hourly, row)
 	}
+	out.Elapsed, out.Timed = elapsed, timed
 	if timed > 0 {
 		avg := elapsed / float64(timed)
 		out.AverageMs = &avg

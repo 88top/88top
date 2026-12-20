@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -44,6 +45,7 @@ type Block struct {
 // Artifact 是一次应用编出来的全部内容。
 type Artifact struct {
 	Key            string
+	ContentKey     string
 	Groups         []Group
 	Blocks         []Block
 	Allow          []string
@@ -77,7 +79,7 @@ func SettingsKey(s Settings) string {
 // Compile 把各份名单的解析结果和设置里的放行域名编成产物。parsed 的键是名单 id,没有数据的名单直接略过。
 // 按设置里名单的顺序处理,结果与 map 遍历顺序无关。
 func Compile(s Settings, parsed map[string]*Parsed) *Artifact {
-	a := &Artifact{Key: SettingsKey(s), Groups: []Group{}, Blocks: []Block{}, Allow: []string{}, AllowImportant: []string{}, UserAllow: []string{}}
+	a := &Artifact{Key: SettingsKey(s), ContentKey: contentKey(s, parsed), Groups: []Group{}, Blocks: []Block{}, Allow: []string{}, AllowImportant: []string{}, UserAllow: []string{}}
 	seen := map[string]bool{}
 	add := func(g Group) bool {
 		if g.N == 0 || seen[g.Tag] {
@@ -128,14 +130,16 @@ func Compile(s Settings, parsed map[string]*Parsed) *Artifact {
 			}
 		}
 	}
-	// 用户放行:"*.x" 是 x 和它所有子域名(domain_suffix),其余是精确域名。
+	// 用户放行:511 的文案是「*.example.com 只匹配子域名」,所以泛域名不能写成
+	// domain_suffix(那会把根域也放行),和 462 的 allowDomainCondition 一样用正则。
 	user := map[string][]string{}
 	for _, d := range s.AllowDomains {
 		d = strings.ToLower(strings.TrimSpace(d))
 		switch {
 		case d == "":
 		case strings.HasPrefix(d, "*."):
-			user[TypeDomainSuffix] = append(user[TypeDomainSuffix], strings.TrimPrefix(d, "*."))
+			base := strings.TrimPrefix(d, "*.")
+			user[TypeDomainRegex] = append(user[TypeDomainRegex], `^.+\.`+strings.ReplaceAll(base, ".", `\.`)+`$`)
 		default:
 			user[TypeDomain] = append(user[TypeDomain], d)
 		}
@@ -143,7 +147,97 @@ func Compile(s Settings, parsed map[string]*Parsed) *Artifact {
 	if g := makeGroup("user", kindUser, user); add(g) {
 		a.UserAllow = append(a.UserAllow, g.Tag)
 	}
+	chunkArtifact(a)
 	return a
+}
+
+// ChunkEntries 是单份规则集的条目上限(与上游 DNS_FILTER_SET_ENTRIES 一致),
+// 控制内核编译时的峰值内存。只切单字段名单;多字段规则原样保留。
+const ChunkEntries = 25000
+
+func chunkArtifact(a *Artifact) {
+	renamed := map[string][]string{}
+	groups := make([]Group, 0, len(a.Groups))
+	for _, g := range a.Groups {
+		if g.N <= ChunkEntries {
+			groups = append(groups, g)
+			renamed[g.Tag] = []string{g.Tag}
+			continue
+		}
+		parts := splitGroup(g)
+		groups = append(groups, parts...)
+		tags := make([]string, len(parts))
+		for i := range parts {
+			tags[i] = parts[i].Tag
+		}
+		renamed[g.Tag] = tags
+	}
+	a.Groups = groups
+	if len(renamed) == 0 {
+		return
+	}
+	expand := func(tag string) []string {
+		if v, ok := renamed[tag]; ok {
+			return v
+		}
+		return []string{tag}
+	}
+	if len(a.Blocks) > 0 {
+		blocks := make([]Block, 0, len(a.Blocks))
+		for _, b := range a.Blocks {
+			for _, tag := range expand(b.Tag) {
+				blocks = append(blocks, Block{Tag: tag, Important: b.Important})
+			}
+		}
+		a.Blocks = blocks
+	}
+	a.Allow = expandList(a.Allow, expand)
+	a.AllowImportant = expandList(a.AllowImportant, expand)
+	a.UserAllow = expandList(a.UserAllow, expand)
+}
+
+// splitGroup 按条目上限切分一条规则:按 domain / domain_suffix / domain_regex 顺序
+// 依次填满一份,附加条件不变。旧 Node 的 chunkRules 也是同样的「保留附加条件」。
+func splitGroup(g Group) []Group {
+	out := []Group{}
+	cur := map[string][]string{}
+	n := 0
+	flush := func() {
+		if n == 0 {
+			return
+		}
+		tag := g.Tag
+		if len(out) > 0 {
+			tag = fmt.Sprintf("%s-%d", g.Tag, len(out)+1)
+		}
+		rule := map[string]any{}
+		for k, v := range cur {
+			rule[k] = v
+		}
+		out = append(out, Group{Tag: tag, Rule: rule, N: n})
+		cur = map[string][]string{}
+		n = 0
+	}
+	for _, f := range []string{TypeDomain, TypeDomainSuffix, TypeDomainRegex} {
+		vals, _ := g.Rule[f].([]string)
+		for _, v := range vals {
+			cur[f] = append(cur[f], v)
+			n++
+			if n == ChunkEntries {
+				flush()
+			}
+		}
+	}
+	flush()
+	return out
+}
+
+func expandList(in []string, expand func(string) []string) []string {
+	out := make([]string, 0, len(in))
+	for _, tag := range in {
+		out = append(out, expand(tag)...)
+	}
+	return out
 }
 
 // makeGroup 把一组条目排序去重后拼成一条规则;tag 由 id、种类和内容决定,内容不变 tag 就不变(文件不用重编)。
@@ -188,6 +282,40 @@ func uniqSorted(in []string) []string {
 	return out[:j]
 }
 
+// contentKey 是名单正文的指纹(设置相同时,名单内容变了 key 也会变)。
+// 对应旧 Node dns-filter.mjs 的 contentKey:sha256 前 16 位十六进制。
+func contentKey(s Settings, parsed map[string]*Parsed) string {
+	h := sha256.New()
+	h.Write([]byte(SettingsKey(s)))
+	for _, l := range s.Lists {
+		if !l.Enabled {
+			continue
+		}
+		p := parsed[l.ID]
+		if p == nil {
+			continue
+		}
+		for _, e := range p.Entries {
+			h.Write([]byte{0})
+			h.Write([]byte(e.Type))
+			h.Write([]byte{0})
+			h.Write([]byte(e.Value))
+			h.Write([]byte{0})
+			h.Write([]byte(e.Action))
+			if e.Important {
+				h.Write([]byte{1})
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+// contentHash16 是名单内容的 sha256 前 16 位(511 缓存文件名与 hash 字段的口径)。
+func contentHash16(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
 // ForCore 拼成 core 的 dnsFilter 入参。dir 是规则集目录:每个规则集是 <dir>/<tag>.srs。
 // 所有数组都不为 nil。
 func (a *Artifact) ForCore(dir string) map[string]any {
@@ -207,7 +335,30 @@ func (a *Artifact) ForCore(dir string) map[string]any {
 		return out
 	}
 	return map[string]any{
-		"key": a.Key, "sets": sets, "blocks": blocks,
+		"key": a.Key, "contentKey": a.ContentKey, "sets": sets, "blocks": blocks,
 		"allow": strs(a.Allow), "allowImportant": strs(a.AllowImportant), "userAllow": strs(a.UserAllow),
 	}
+}
+
+// SettingsKey511 是 511 config.meta.json 的 dnsFilter.key：完整设置（不含 autoUpdate）的 JSON
+// 规范化串做 sha256 取前 16 位（与 462 engine/dns-filter.mjs 的 filterKey 一致）。
+func SettingsKey511(s Settings) string {
+	type listKey struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		URL     string `json:"url"`
+		Enabled bool   `json:"enabled"`
+	}
+	v := struct {
+		Enabled      bool      `json:"enabled"`
+		Lists        []listKey `json:"lists"`
+		AllowDomains []string  `json:"allowDomains"`
+	}{Enabled: s.Enabled, Lists: []listKey{}, AllowDomains: []string{}}
+	for _, l := range s.Lists {
+		v.Lists = append(v.Lists, listKey{l.ID, l.Name, l.URL, l.Enabled})
+	}
+	v.AllowDomains = append(v.AllowDomains, s.AllowDomains...)
+	b, _ := json.Marshal(v)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
 }

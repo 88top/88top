@@ -12,7 +12,7 @@ openbox-core 交接笔记(第 7 版,只管 core;后端另见 backend/HANDOFF.md)
 # 零、先读这一节
 
 - core 是什么:自己写的、开源的 Go 程序 openbox-core(目录 core/)。无状态的 stdin/stdout JSON 程序,不是服务;调用方每次拉起它一次。
-  协议、方法表、目录结构以 core/README.md 为准。共 20 个方法加 hello(第 16-20 个 mihomoProxies / mihomoGroups / mihomoTargetRules / mihomoCompatibility / mihomoDnsUpstreams 见第三节)。
+  协议、方法表、目录结构以 core/README.md 为准。共 21 个方法加 hello(第 16-20 个 mihomoProxies / mihomoGroups / mihomoTargetRules / mihomoCompatibility / mihomoDnsUpstreams 见第三节；第 21 个 emitOutbounds 是后端订阅 vetting 用的节点 outbound/endpoint 转换)。
 - 谁调用它:自研后端(backend/,另一个独立项目,见 backend/HANDOFF.md)以子进程方式调用。core 本身不含 HTTP、存储、订阅解析、部署,这些都在后端。
 - 不加激活机制。授权相关的三个方法保留为"未限制"的固定返回,新后端不调用。
 - 正确性靠"金标准":同一份输入喂一个标准答案程序,得到的输入输出存成 testdata/*.json,Go 测试逐条对照;再用变异测试证明测试有效。
@@ -53,7 +53,7 @@ openbox-core 交接笔记(第 7 版,只管 core;后端另见 backend/HANDOFF.md)
 
 图例:[x] 完成  [~] 代码完成、待真机或待云端确认  [ ] 未做
 
-20 个方法加 hello 全部实现(routing 8、groups 3、config 1、mihomo 5、authz 3),`go vet ./...`、`go test ./...` 在 main 上全绿。
+21 个方法加 hello 全部实现(routing 8、groups 3、config 2、mihomo 5、authz 3),`go vet ./...`、`go test ./...` 在 main 上全绿。
 
 [x] 协议、hello、大小限制、panic 恢复
 [x] routing:normalizePolicy、normalizeRouting、routingFingerprint、migrateStoredRouting、classes、forwardPlan、bypassPlan、entryPlan
@@ -97,7 +97,7 @@ openbox-core 交接笔记(第 7 版,只管 core;后端另见 backend/HANDOFF.md)
 
 7. 前后端对齐的核对方法与结论:
    - 方法(上游出新版时重做;只读,不看上游 index.mjs):取 main 的 `panel/src` 和上游 `panel/dist` 里所有 `/api/...` 字面量,按后端 `HandleFunc` 注册的路径逐个匹配(`{x}` 当通配,不含兜底路由);再对三语文案键集和引用。
-   - 结论(2026-11-25):面板调用的接口后端全部有路由(`overview-links` 除外,例外 B)。原先列的缺口都已做完:`profile/target-routing`、`node-info/sharing/{ip}`、`kernel/switch/preflight` 与内核切换、`subscriptions/updates`。上游侧边栏 `OverviewCarousel` 写死的两条外链文案,已按例外 B 改成 Open-Box Latest 和魔改 sing-box 最新版本号。
+   - 结论(2026-11-25):面板调用的接口后端全部有路由(`overview-links` 除外,例外 B)。原先列的缺口都已做完:`profile/target-routing`、`node-info/sharing/{ip}`、`kernel/switch/preflight` 与内核切换、`subscriptions/updates`。上游侧边栏 `OverviewCarousel` 写死的两条外链文案,已按例外 B 换成本机安装的 Open-Box 版本和当前运行内核版本(现行口径见下面例外清单 B)。
    - 没覆盖到的范围:上游面板里不以 `/api/` 开头拼出来的请求(字面量法看不到拼接),以及运行时行为(真机)。
 
 
@@ -109,20 +109,33 @@ openbox-core 交接笔记(第 7 版,只管 core;后端另见 backend/HANDOFF.md)
 
 产品边界(与对齐无关)
 - 不加激活机制;授权三个方法固定返回「未限制」。
-- 有意不与上游一致、同步时不要改回、也不要补回的(2026-11-23 维护者给出的完整清单;除 A / B / C 外,main 里没有别的自有键,也没有别的有意缺失的键):
+- 有意不与上游一致、同步时不要改回、也不要补回的(2026-11-23 维护者给出的完整清单;除 A~G 外,main 里没有别的自有键,也没有别的有意缺失的键):
   A. 键保留,main 有意不引用:
     - 激活码类、comingSoon 的键;
     - 教程类的键:后端设置页顶部的「使用教程」按钮(YouTube 图标,tutorialButton / tutorialHint / tutorialChecking / tutorialCheckFailed)。main 不放这个按钮,也不做教程视频列表相关的面板与后端;
     - marketPromo、aiRelayLabel、aiRelaySubscription、aiRelayOnDemand(上游已不引用,main 也不引用)。
   B. 键保留,但 main 的显示或代码有意不同:
-    - 链式代理空状态:不显示「安格超市」链接。ChainProxyManager.vue 若出现 chainProxyEmptyHintSuffix 或该链接,删除;
-    - 客户端下载卡:不要「极速下载用 DownMan」。ClientDownloadsCard.vue 若出现 DOWNMAN_URL 或 clientDownloadFastWith,删除;
-    - 概览页顶部文案:「机场、VPS 安格超市 | 原生住宅 IP TOPIP」改为 Open-Box Latest;「AI 中转站 · 订阅服务 SUPERDOOR | 按需付费 OPENDOOR」改为魔改 sing-box 最新版本号。
+    - 链式代理空状态:不显示「安格超市」链接。文案「还没有链式代理。」(键 `chainProxyEmptyHint`);ChainProxyManager.vue 若出现 chainProxyEmptyHintSuffix 或该链接,删除这处引用,键保留(该键 en 是空串,闸门对他单独放行);
+    - 客户端下载卡:见下面 D,整张卡整体移除(不止 DownMan 那一行);
+    - 概览页顶部文案:上游的两条市场外链(「机场、VPS 安格超市 | 原生住宅 IP TOPIP」「AI 中转站 · 订阅服务 SUPERDOOR | 按需付费 OPENDOOR」)不显示,换成本机版本:
+      左侧「Open-Box <本机安装版本>」,发布包里与后端设置内核卡片标题的版本号一致(不查线上发布,不带 Latest 字样);
+      右侧是当前运行内核的版本,与后端设置内核卡片完全一致(`sing-box-<版本>` / `mihomo-<版本>`,两处共用 `panel/src/helper/kernelVersionText.ts`),切换内核后跟着变。
   C. 整体不做:键、面板、后端、core 全部没有(覆盖核心原则第 1 条):
     - 「业务优选」相关的一切都不要:设置页「业务优选」卡、概览页「业务优选」统计卡、内核按连接证据选路,以及对应的接口、档案字段和三语键;
     - 键按前缀识别,上游以后新增同类的键也不补:businessOverview*、businessPreference*、businessSettingsHelp*、businessReliabilityHalfLife、businessPerformanceTtl、bandwidthHelpCurrentBusiness;
     - 注意:ipTypeBusiness(商业宽带)与业务优选无关,照常按上游保留;
     - 核对键集和引用时,把以上键从「缺失」中剔除。
+  D. 整体移除「客户端下载卡」及其全部关联实现:
+    - 卡片本体、组件(ClientDownloadsCard.vue 一类)、i18n 键(clientDownload* 全部)、后端接口与 core 实现一律不保留,main 里不得有任何残留;
+    - 上游 v0.1.500 dist 里仍有这块(「客户端下载」「从 GitHub 下载 {name}」「下载 {name} 客户端」),同步时不要补回,也不要只删 DownMan 那一行而留下整张卡;
+    - 核对时:`grep -rn "clientDownload\|DOWNMAN" panel/src backend core` 必须为空。
+  E. main 自有功能(上游没有;同步上游时不要当成「多出来的偏差」删掉、覆盖或破坏):
+    - 「不进 FakeIP 的域名」(档案 `dns.fakeIpFilter`)与「节点端口」(档案 `nodePorts`)是 main 后加的模块,
+      上游 dist 里没有对应界面;同步面板、后端、core 时都要完整保留,具体落点见 backend/HANDOFF.md 的 D 段。
+  F. 虚拟终端卸载清理(uninstall.sh 多一步 `openbox-panel cleanup`):见 `backend/docs/ALIGNMENT.md` 第 3 节 F。
+    正本只有那一处,这里不再抄一份(抄本已经漂过一次)。
+  G. 整体不做添加自定义 DNS / 备用 DNS:见 `backend/docs/ALIGNMENT.md` 第 3 节 G。
+    `customDnsAdd` 不补、按前缀从「缺失」中剔除;面板不做「添加 DNS」按钮,一声不吭地维持单条(nodeDns 仍是每订阅一台解析器)。
 
 维护者记录
 - (2026-11-23)有意例外整理成 A / B / C 三类(见上),其中 C「业务优选整体不做」此前只在提交说明和第三节里提到,第五节没写;跟随上游同步面板、后端、core 时一律按这份清单取舍,不用再问。

@@ -5,6 +5,8 @@
 package failover
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/failover"
@@ -26,6 +28,8 @@ type Deps struct {
 	Plan func() (failover.Plan, error)
 	// Kernel 读内核当前的代理;nil 或读不到时状态里各组是 unknown。
 	Kernel failover.KernelFunc
+	// Version 返回已部署配置的 generatedAt(511 的 failover.version);为空时不带。
+	Version func() string
 }
 
 // Register 挂路由。
@@ -48,21 +52,26 @@ func (h *handlers) plan() (failover.Plan, error) {
 }
 
 func (h *handlers) status(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	p, err := h.plan()
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "读取故障转移计划失败:"+err.Error())
 		return
 	}
+	var st failover.Status
 	if h.d.Manager == nil {
-		httpx.JSON(w, http.StatusOK, failover.BuildStatus(r.Context(), p, h.d.Kernel))
-		return
+		st = failover.BuildStatus(r.Context(), p, h.d.Kernel)
+	} else {
+		st = failover.BuildStatusWith(r.Context(), p, h.d.Kernel, h.d.Manager)
 	}
-	httpx.JSON(w, http.StatusOK, failover.BuildStatusWith(r.Context(), p, h.d.Kernel, h.d.Manager))
+	if h.d.Version != nil {
+		if v := h.d.Version(); v != "" {
+			st.Version = &v
+		}
+	}
+	httpx.JSONSorted(w, http.StatusOK, st)
 }
 
 func (h *handlers) refresh(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if h.d.Manager == nil {
 		httpx.Error(w, http.StatusNotImplemented, notReady)
 		return
@@ -73,16 +82,18 @@ func (h *handlers) refresh(w http.ResponseWriter, r *http.Request) {
 
 // recheck:对不存在的组回 404(「组不存在回 404」);组在就让管理器把它的节点强制全测一遍(没有管理器时如实回 501)。
 func (h *handlers) recheck(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	var req struct {
-		ID string `json:"id"`
-	}
-	if !httpx.DecodeJSON(w, r, &req, 4<<10) {
+	// 511:坏 JSON/数组/null/标量一律当没带 id,回 400 id required。
+	raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	id, _ := m["id"].(string)
+	if id == "" {
+		httpx.Error(w, http.StatusBadRequest, "id required")
 		return
 	}
 	if h.d.Manager != nil {
-		if !h.d.Manager.Recheck(req.ID) {
-			httpx.Error(w, http.StatusNotFound, "没有这个故障转移组")
+		if !h.d.Manager.Recheck(id) {
+			httpx.Error(w, http.StatusNotFound, "unknown failover group")
 			return
 		}
 		httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -94,10 +105,10 @@ func (h *handlers) recheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, g := range p {
-		if g.ID == req.ID {
+		if g.ID == id {
 			httpx.Error(w, http.StatusNotImplemented, notReady)
 			return
 		}
 	}
-	httpx.Error(w, http.StatusNotFound, "没有这个故障转移组")
+	httpx.Error(w, http.StatusNotFound, "unknown failover group")
 }

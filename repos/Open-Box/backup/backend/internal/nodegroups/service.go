@@ -142,6 +142,7 @@ type SubRef struct {
 // Payload 对应前端 OpenboxGroupsPayload。
 type Payload struct {
 	Groups          []any           `json:"groups"`
+	Bandwidth       any             `json:"bandwidth,omitempty"`
 	Types           []string        `json:"types"`
 	AvailableNodes  []AvailableNode `json:"availableNodes"`
 	Subscriptions   []SubRef        `json:"subscriptions"`
@@ -149,23 +150,58 @@ type Payload struct {
 }
 
 // stored 返回当前生效的节点组:存过就用存的,没存过用默认(不落盘)。
-func (s *Service) stored(ctx context.Context) ([]any, error) {
-	var f groupsFile
-	found, err := s.st.Load(fileGroups, &f)
+//
+// 需要「首次读取即落地」的地方(Groups / Get)用 storedAndSeed。
+//
+// 两种存档格式都要认:
+//   - 官方的 openbox/groups 是**裸数组** [{...}, {...}];
+//   - main 早期写的是对象 {"groups":[...]}。
+//
+// 读的时候先按数组试,不是数组再按对象解 —— 这样官方写的数据 main 能读,
+// main 老版本留下的也能读。写入一律用官方格式(见 Save)。
+func (s *Service) stored(ctx context.Context) ([]any, error) { return s.storedWith(ctx, false) }
+
+// storedAndSeed 与 stored 一样,但没存过时把默认组(所有-自动 / 所有-手动)规范化后落地。
+//
+// 与上游一致(store/openbox-store.mjs 的 getGroups:第一次读取时落地两个默认组并写回):
+// 「默认值」只在这里定义一次,前端拿到的永远是真实存在的记录,而不是靠界面临时编两条出来;
+// 也让默认组的变化不会在用户已经用过之后突然追加 / 改名。
+// 写回失败(只读根目录 / 闪存满)不该让读节点组整件事失败:照常返回这份默认组,下次再读会重试。
+func (s *Service) storedAndSeed(ctx context.Context) ([]any, error) {
+	return s.storedWith(ctx, true)
+}
+
+func (s *Service) storedWith(ctx context.Context, seed bool) ([]any, error) {
+	var raw any
+	found, err := s.st.Load(fileGroups, &raw)
 	if err != nil {
 		return nil, err
 	}
-	if found && f.Groups != nil {
-		return f.Groups, nil
+	if found {
+		switch v := raw.(type) {
+		case []any:
+			return v, nil
+		case map[string]any:
+			if g, ok := v["groups"].([]any); ok {
+				return g, nil
+			}
+		}
 	}
 	if s.core == nil {
 		return nil, ErrCoreUnavailable
 	}
-	return s.core.NormalizeGroups(ctx, profile.DefaultGroupsInput())
+	seeded, err := s.core.NormalizeGroups(ctx, profile.DefaultGroupsInput())
+	if err != nil {
+		return nil, err
+	}
+	if seed {
+		_ = s.st.Save(fileGroups, seeded)
+	}
+	return seeded, nil
 }
 
 // Groups 返回当前节点组(给配置生成用)。
-func (s *Service) Groups(ctx context.Context) ([]any, error) { return s.stored(ctx) }
+func (s *Service) Groups(ctx context.Context) ([]any, error) { return s.storedAndSeed(ctx) }
 
 func (s *Service) nodes(ctx context.Context) ([]AvailableNode, []SubRef, error) {
 	nodes := []AvailableNode{}
@@ -212,7 +248,7 @@ func enabled(m map[string]any) bool {
 
 // Get 返回 GET /api/openbox/groups 的内容。
 func (s *Service) Get(ctx context.Context) (*Payload, error) {
-	groups, err := s.stored(ctx)
+	groups, err := s.storedAndSeed(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -220,15 +256,29 @@ func (s *Service) Get(ctx context.Context) (*Payload, error) {
 	if err != nil {
 		return nil, err
 	}
-	avail := []string{}
+	// 511 的 GET /groups 对每个组都带 iconScale / keywordMode(core 的 pristineBuiltin 默认对象
+	// 不带这两键,旧存储里落下的内置组因此会缺字段);输出时按默认值补全,不改用户存储。
+	out := make([]any, 0, len(groups))
 	for _, g := range groups {
+		if m, ok := g.(map[string]any); ok {
+			if _, has := m["iconScale"]; !has {
+				m["iconScale"] = 0
+			}
+			if _, has := m["keywordMode"]; !has {
+				m["keywordMode"] = "or"
+			}
+		}
+		out = append(out, g)
+	}
+	avail := []string{}
+	for _, g := range out {
 		if m, ok := g.(map[string]any); ok && enabled(m) {
 			if n := str(m, "name"); n != "" {
 				avail = append(avail, n)
 			}
 		}
 	}
-	return &Payload{Groups: groups, Types: Types, AvailableNodes: nodes, Subscriptions: subsList, AvailableGroups: avail}, nil
+	return &Payload{Groups: out, Types: Types, AvailableNodes: nodes, Subscriptions: subsList, AvailableGroups: avail}, nil
 }
 
 // Renamed 是一次保存里被改名的组。
@@ -248,8 +298,8 @@ type SaveResult struct {
 	OK       bool       `json:"ok"`
 	Groups   []any      `json:"groups"`
 	Dropped  []Dropped  `json:"dropped"`
-	Dangling []Dangling `json:"dangling,omitempty"`
-	Renamed  []Renamed  `json:"renamed,omitempty"`
+	Dangling []Dangling `json:"dangling"`
+	Renamed  []Renamed  `json:"renamed"`
 }
 
 // rewriteMembers 把组 m 里引用 from 的成员改成 to(去重,保持顺序),返回是否有改动。
@@ -330,9 +380,22 @@ func (s *Service) checkedGroups(ctx context.Context, in []any, tags func() (map[
 	if len(in) > MaxGroups {
 		return nil, nil, bad("节点组最多 %d 个", MaxGroups)
 	}
-	for i, g := range in {
-		if _, ok := g.(map[string]any); !ok {
-			return nil, nil, bad("第 %d 个节点组不是对象", i+1)
+	for _, g := range in {
+		m, ok := g.(map[string]any)
+		if !ok {
+			return nil, nil, bad("分组定义不是对象")
+		}
+		if t := str(m, "type"); t != "" {
+			valid := false
+			for _, x := range Types {
+				if t == x {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return nil, nil, bad("分组「%s」的类型不合法:%s", str(m, "name"), t)
+			}
 		}
 	}
 	norm, err := s.core.NormalizeGroups(ctx, in)
@@ -412,7 +475,7 @@ func (s *Service) Save(ctx context.Context, in []any) (*SaveResult, error) {
 	if err != nil && !errors.Is(err, ErrCoreUnavailable) {
 		return nil, err
 	}
-	var renamed []Renamed
+	renamed := []Renamed{}
 	for _, og := range old {
 		om, ok := og.(map[string]any)
 		if !ok {
@@ -450,7 +513,7 @@ func (s *Service) finish(ctx context.Context, norm []any, nodes []AvailableNode,
 	for _, g := range norm {
 		names[str(g.(map[string]any), "name")] = true
 	}
-	var dangling []Dangling
+	dangling := []Dangling{}
 	for _, g := range norm {
 		m := g.(map[string]any)
 		if str(m, "mode") == "dynamic" && str(m, "type") != "failover" {
@@ -485,7 +548,8 @@ func (s *Service) finish(ctx context.Context, norm []any, nodes []AvailableNode,
 		dropped = []Dropped{}
 	}
 
-	if err := s.st.Save(fileGroups, groupsFile{Groups: norm}); err != nil {
+	// 按官方格式写:裸数组。官方面板读的也是这一份,写成 {"groups":...} 它认不出来。
+	if err := s.st.Save(fileGroups, norm); err != nil {
 		return nil, err
 	}
 	// 组名改了之后把选中项快照里的旧名字迁到新名字(v0.1.499 的持久化要求之一)。

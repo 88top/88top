@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -68,6 +70,58 @@ func NextDue(rec Record, loc *time.Location) (time.Time, bool) {
 	return time.Date(l.Year(), l.Month(), l.Day()+days, hour, 0, 0, 0, loc), true
 }
 
+// dueNow 是调度器实际用的到期判断,口径对齐上游 engine/subscription-schedule.mjs:
+//   - 按小时:离上次更新够 hours 小时(提前 1 分钟算到期)
+//   - 按天:只在设定的 hour 点看;离上次够 days-0.5 天
+//
+// UpdatedAt 就是「上次成功拉到」的时间;从没更新过算马上到期。
+func dueNow(rec Record, now time.Time, loc *time.Location) bool {
+	if !rec.Enabled || rec.AutoUpdate == nil {
+		return false
+	}
+	if on, _ := rec.AutoUpdate["enabled"].(bool); !on {
+		return false
+	}
+	if len(rec.source().urls) == 0 {
+		return false
+	}
+	if rec.UpdatedAt <= 0 {
+		return true
+	}
+	last := time.UnixMilli(rec.UpdatedAt)
+	if mode, _ := rec.AutoUpdate["mode"].(string); mode == "hours" {
+		h, ok := intField(rec.AutoUpdate, "hours")
+		if !ok || h < 1 {
+			return false
+		}
+		return now.Sub(last) >= time.Duration(h)*time.Hour-time.Minute
+	}
+	days, ok1 := intField(rec.AutoUpdate, "days")
+	hour, ok2 := intField(rec.AutoUpdate, "hour")
+	if !ok1 || !ok2 || days < 1 || hour < 0 || hour > 23 {
+		return false
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	if now.In(loc).Hour() != hour {
+		return false
+	}
+	return now.Sub(last) >= time.Duration((float64(days)-0.5)*24*float64(time.Hour))
+}
+
+func isHourlyPlan(m map[string]any) bool {
+	mode, _ := m["mode"].(string)
+	return mode == "hours"
+}
+
+func locOrLocal(loc *time.Location) *time.Location {
+	if loc == nil {
+		return time.Local
+	}
+	return loc
+}
+
 func intField(m map[string]any, k string) (int, bool) {
 	switch v := m[k].(type) {
 	case float64:
@@ -76,6 +130,11 @@ func intField(m map[string]any, k string) (int, bool) {
 		return v, true
 	case int64:
 		return int(v), true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err == nil && f == float64(int(f)) {
+			return int(f), true
+		}
 	}
 	return 0, false
 }
@@ -96,11 +155,12 @@ type Scheduler struct {
 
 	mu    sync.Mutex
 	retry map[string]retryState // 只在内存里:重启后重新开始计
+	days  map[string]string     // 按天计划:订阅 id -> 今天已经试过的日期
 }
 
 // NewScheduler 用默认参数创建调度器。
 func NewScheduler(svc Refresher) *Scheduler {
-	return &Scheduler{Svc: svc, Now: time.Now, Tick: DefaultTick, StartDelay: DefaultStartDelay, Timeout: DefaultTimeout, retry: map[string]retryState{}}
+	return &Scheduler{Svc: svc, Now: time.Now, Tick: DefaultTick, StartDelay: DefaultStartDelay, Timeout: DefaultTimeout, retry: map[string]retryState{}, days: map[string]string{}}
 }
 
 var urlRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
@@ -121,6 +181,10 @@ func (s *Scheduler) RunOnce(ctx context.Context) int {
 	if s.retry == nil {
 		s.retry = map[string]retryState{}
 	}
+	if s.days == nil {
+		s.days = map[string]string{}
+	}
+	today := now.In(locOrLocal(s.Loc)).Format("2006-01-02")
 	live := map[string]bool{}
 	for _, r := range recs {
 		live[r.ID] = true
@@ -137,8 +201,11 @@ func (s *Scheduler) RunOnce(ctx context.Context) int {
 		if ctx.Err() != nil {
 			return n
 		}
-		due, ok := NextDue(rec, s.Loc)
-		if !ok || now.Before(due) {
+		if !dueNow(rec, now, s.Loc) {
+			continue
+		}
+		hourly := isHourlyPlan(rec.AutoUpdate)
+		if !hourly && s.days[rec.ID] == today {
 			continue
 		}
 		s.mu.Lock()
@@ -152,6 +219,9 @@ func (s *Scheduler) RunOnce(ctx context.Context) int {
 		res, err := s.Svc.Refresh(tctx, rec.ID, nil)
 		cancel()
 		s.mu.Lock()
+		if !hourly {
+			s.days[rec.ID] = today
+		}
 		if err != nil {
 			rs.fails++
 			d := retryDelays[min(rs.fails, len(retryDelays))-1]
@@ -162,6 +232,9 @@ func (s *Scheduler) RunOnce(ctx context.Context) int {
 			continue
 		}
 		delete(s.retry, rec.ID)
+		if !hourly {
+			s.days[rec.ID] = today
+		}
 		s.mu.Unlock()
 		slog.Info("订阅已按计划更新", "id", rec.ID, "name", rec.Name, "nodes", res.NodeCount, "changed", res.Changed)
 	}

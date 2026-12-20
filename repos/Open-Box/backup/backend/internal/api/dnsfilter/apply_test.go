@@ -30,7 +30,12 @@ func (f *fakeApplier) Apply(_ context.Context, update bool, id string) (dnsfilte
 func post(t *testing.T, a Applier, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	mux := http.NewServeMux()
-	Register(mux, Deps{Profiles: &fakeProfiles{p: map[string]any{}}, Filter: a})
+	profileWithListA := map[string]any{"dns": map[string]any{"filter": map[string]any{
+		"enabled":      true,
+		"lists":        []any{map[string]any{"id": "a", "name": "A", "url": "https://a.com/x", "enabled": true}},
+		"allowDomains": []any{},
+	}}}
+	Register(mux, Deps{Profiles: &fakeProfiles{p: profileWithListA}, Filter: a})
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/openbox/dns-filter/apply", strings.NewReader(body)))
 	return rec
@@ -86,8 +91,8 @@ func TestApplyBadRequestAndUnavailable(t *testing.T) {
 	Register(mux, Deps{Profiles: &fakeProfiles{p: map[string]any{}}, Filter: f})
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/openbox/dns-filter/apply", nil))
-	if rec.Code != 405 {
-		t.Errorf("GET apply 应 405: %d", rec.Code)
+	if rec.Code != 404 {
+		t.Errorf("GET apply 应 404: %d", rec.Code)
 	}
 }
 

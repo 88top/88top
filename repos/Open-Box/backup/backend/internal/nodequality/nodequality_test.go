@@ -24,6 +24,8 @@ func newSvc(t *testing.T, subs []Subscription) (*Service, *clock) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	c := &clock{t: t0}
 	return &Service{
 		Store:   st,
@@ -180,9 +182,10 @@ func TestEvaluateScoreAndProvisional(t *testing.T) {
 	if ev.State != "healthy" || ev.Score == nil || *ev.Score != 84 || ev.Provisional {
 		t.Fatalf("%+v score=%v", ev, ev.Score)
 	}
-	// 没下载:v0.1.490 起分母恒为 100,缺测项按 0 分计入,(90×40 + 0×30 + 90×30) / 100 = 63,且是暂估
+	// 没下载:按 511 的口径用 0.85 × 已测延时/抖动综合表现估算。
+	// (90×40 + 90×30 + 76.5×30) / 100 = 86;仍是暂估
 	ev = evaluate(okSummary(100, 10, 10, 10), nil, now, period, fresh, scoreweights.Default())
-	if ev.Score == nil || *ev.Score != 63 || !ev.Provisional || ev.Download != nil {
+	if ev.Score == nil || *ev.Score != 86 || !ev.Provisional || ev.Download != nil {
 		t.Fatalf("无下载:%+v score=%v", ev, ev.Score)
 	}
 	// 样本数不足 10 个 → 暂估
@@ -625,8 +628,7 @@ func TestEvaluateCustomWeights(t *testing.T) {
 	if got := score(scoreweights.Weights{Latency: 0, Download: 100, Jitter: 0}); got != 70 {
 		t.Fatalf("只看下载应是 70,得 %d", got)
 	}
-	// 权重全压在下载上、却没有下载数据:v0.1.490 起分母恒为 100、缺测项按 0 分计入 → 0 分。
-	// 旧版会「退成等权重」把延时的 90 拿上来,那正是上游 490 要消除的虚高。
+	// 权重全压在下载上、却没有下载数据:延时/抖动权重都是 0,没有可用来估算的基准 → 0 分。
 	nodl := evaluate(sm, nil, now, period, fresh, scoreweights.Weights{Latency: 0, Download: 100, Jitter: 0})
 	if nodl.Score == nil || *nodl.Score != 0 {
 		t.Fatalf("带宽权重 100%% 但缺带宽时应为 0 分: %+v", nodl.Score)
@@ -658,14 +660,14 @@ func TestEvaluateDistinguishesBandwidthFailedFromUnmeasured(t *testing.T) {
 	}
 }
 
-// 上游 v0.1.491 的失败扣分:相邻差等比(公比 1.5)累加,封顶 30。
-// 逐点验证面板文案给的 3 / 7.5 / 14.25 / 24.375 / 30,并验证边界。
+// 上游 v0.1.511 的失败扣分:相邻增量等比(公比 2,首项 6)累加,封顶 30。
+// 逐点验证 511 文案给的「刚失败 1 次扣 6 分、等效 2 次扣 18 分」,并验证封顶与边界。
 func TestBwDropFormula(t *testing.T) {
 	for _, c := range []struct {
 		n    int
 		want float64
 	}{
-		{0, 0}, {1, 3}, {2, 7.5}, {3, 14.25}, {4, 24.375}, {5, 30}, {9, 30}, {-1, 0},
+		{0, 0}, {1, 6}, {2, 18}, {3, 30}, {4, 30}, {9, 30}, {-1, 0},
 	} {
 		if got := bwDrop(c.n); math.Abs(got-c.want) > 1e-9 {
 			t.Fatalf("bwDrop(%d) 应为 %.4f,得 %.4f", c.n, c.want, got)
@@ -673,11 +675,11 @@ func TestBwDropFormula(t *testing.T) {
 	}
 }
 
-// 权重不是 30% 时按比例折算:15%(一半)时第一次扣下载项 6 分(等价总分 1.5)。
+// 权重不是 30% 时按比例折算:15%(一半)时第一次扣下载项 12 分(= 6×30/15)。
 func TestBwDropScalesWithWeight(t *testing.T) {
 	scaled := bwDrop(1) * (bwDropBaseWeight / 15)
-	if math.Abs(scaled-6) > 1e-9 {
-		t.Fatalf("权重 15%% 时第一次应扣下载项 6 分,得 %.2f", scaled)
+	if math.Abs(scaled-12) > 1e-9 {
+		t.Fatalf("权重 15%% 时第一次应扣下载项 12 分,得 %.2f", scaled)
 	}
 }
 
@@ -714,5 +716,24 @@ func TestDownloadOfFailuresDecayByHalfLife(t *testing.T) {
 	d3 := downloadOf(mixed, now, period)
 	if d3 == nil || d3.FailStreak != 2 || d3.Failed {
 		t.Fatalf("成功之后只连续失败 2 次,不该判带宽失败:%+v", d3)
+	}
+}
+
+func TestEvaluateAvailabilityPenalty(t *testing.T) {
+	now, period, fresh := t0.UnixMilli(), int64(12*hourMs), defaultFreshMs
+	sm := okSummary(100, 10, 10, 10)
+	sm.Success, sm.Failure = 80, 20 // 可用率 80%,低于 85
+	ev := evaluate(sm, nil, now, period, fresh, scoreweights.Default())
+	if ev.Score == nil {
+		t.Fatal("应有分数")
+	}
+	// 延时 90 / 波动 90、缺下载 → 86;可用率 80% → 86×80/85 = 80.9,四舍五入 81
+	if *ev.Score != 81 {
+		t.Fatalf("可用率 80%% 应把 86 分压到 81,得 %d", *ev.Score)
+	}
+	// 失败不足 2 次不罚
+	sm.Success, sm.Failure = 80, 1
+	if ev = evaluate(sm, nil, now, period, fresh, scoreweights.Default()); ev.Score == nil || *ev.Score != 86 {
+		t.Fatalf("失败 1 次不该罚: %+v", ev.Score)
 	}
 }

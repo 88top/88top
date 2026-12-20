@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/timeflysoon/Open-Box/core/internal/clientroutes"
 	"github.com/timeflysoon/Open-Box/core/internal/directhosts"
@@ -67,7 +68,8 @@ func localEntry(tag, format, path string) map[string]any {
 	return map[string]any{"type": "local", "tag": tag, "format": format, "path": path}
 }
 
-// BuildDetailed 返回 {config, dnsRuleOwners, directHosts, failover, flipFlags, nativeBypass}(后两个是自研多带的,基线没有)。
+// BuildDetailed 返回 {config, dnsRuleOwners, directHosts, failover, flipFlags, nativeBypass, warnings}
+// (后三个是自研多带的,基线没有;warnings 记录装配时跳过了什么)。
 func BuildDetailed(args any) (map[string]any, error) {
 	get := func(k string) any { return jsx.Get(args, k) }
 	nodes := asList(get("nodes"))
@@ -209,7 +211,12 @@ func BuildDetailed(args any) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		outbounds = append(outbounds, WithNodeResolver(o, nodeDns.Lookup(jsx.Get(n, "subscriptionId"))))
+		resolver := nodeDns.Lookup(jsx.Get(n, "subscriptionId"))
+		if resolver == "" {
+			// 订阅没配节点 DNS:与 511 一样显式指到 dns-direct(而不是留给内核的 default_domain_resolver)
+			resolver = "dns-direct"
+		}
+		outbounds = append(outbounds, WithNodeResolver(o, resolver))
 	}
 	endpoints := []any{}
 	for _, n := range wireguardNodes {
@@ -284,7 +291,8 @@ func BuildDetailed(args any) (map[string]any, error) {
 		SystemDNS: asList(get("systemDns")), GroupTags: groupTags, Builtin: b, Selections: selections,
 		DirectHostSets: directHostSets, RuleLists: routing.ParseRuleLists(get("ruleLists")), ClientRoutes: clientRoutes,
 		KnownOutbounds: knownOutbounds, FilterRules: filtering.Rules, SkipRuleSetRows: skipRuleSetRows,
-		Terminal: routing.TerminalDNS{AutoRedirect: autoRedirect, DirectBypassOff: !directBypass, AdmitDirect: admitTag},
+		GhfastDirect: jsx.Truthy(get("ghfastDirect")),
+		Terminal:     routing.TerminalDNS{AutoRedirect: autoRedirect, DirectBypassOff: !directBypass, AdmitDirect: admitTag},
 	}
 	if inlineHosts != nil {
 		dnsOpts.DirectDomains = inlineHosts.Domains
@@ -313,11 +321,18 @@ func BuildDetailed(args any) (map[string]any, error) {
 	if dnsMode == "dnsmasq" {
 		dnsmasqTag = DNSMasqOutboundTag
 	}
+	geoCacheDir := ""
+	// 生产布局是 <DataDir>/rulesets(随包 geo 集缓存在同级 geo-cache);测试/旧布局不拆。
+	if strings.HasSuffix(rulesetDir, "/rulesets") {
+		geoCacheDir = rulesetDir[:strings.LastIndex(rulesetDir, "/")] + "/geo-cache"
+	}
 	routeRaw, _ := routing.BuildRoute(jsx.Get(profile, "routing"), rulesetDir, routing.RouteOptions{
-		DNSMode: dnsMode, DirectTag: b.Direct(), BlockTag: b.Block(), DirectHostSets: directHostSets, DirectHosts: inlineHosts,
+		GeoCacheDir: geoCacheDir,
+		DNSMode:     dnsMode, DirectTag: b.Direct(), BlockTag: b.Block(), DirectHostSets: directHostSets, DirectHosts: inlineHosts,
 		RejectV6For: rejectV6For, RejectQuicFor: rejectQuicFor, TunCidrs: tunCidrs, DnsmasqTag: dnsmasqTag,
 		ClientRoutes: clientRoutes, KnownOutbounds: knownOutbounds, RuleLists: routing.ParseRuleLists(get("ruleLists")),
 		PreMatchBypass: autoRedirect && directBypass, DNSDirectInbound: admitTag,
+		GhfastDirect: jsx.Truthy(get("ghfastDirect")),
 	})
 	route := toAny(routeRaw).(map[string]any)
 	if len(filtering.Sets) > 0 {
@@ -406,6 +421,16 @@ func BuildDetailed(args any) (map[string]any, error) {
 	}
 	if autoRedirect {
 		tunInbound["auto_redirect"] = true
+		// 与上游 v0.1.511 的 tun 入站一致:显式写 auto_redirect_output_mark。
+		// 33554468 = 0x02000024,是 sing-box auto_redirect 的固定输出标记(默认值),不从本机其他
+		// mark 推导;内核据此自己建 `8997: from all fwmark 0x2000024 lookup main` 与
+		// `9000 … goto 9002`,让「内核自己发出、经 redirect 的包」不再被重定向。tun 的输入标记是
+		// 0x2023 / 0x2024,两者不同,互不冲突。
+		tunInbound["auto_redirect_output_mark"] = float64(TunOutputMark)
+	} else {
+		// 511 口径:纯 tun(含 auto_redirect 起不来降级 / DNS「禁用」)不写 tun 的输出标记,
+		// 改在 route.default_mark 写同一个值,给内核自身出站连接打标,免得回环进 tun。
+		route["default_mark"] = float64(TunOutputMark)
 	}
 	if bypassMacs := clientroutes.BypassSources(jsx.Get(profile, "clientRoutes")).Macs; autoRedirect && len(bypassMacs) > 0 {
 		tunInbound["exclude_mac_address"] = strsToAny(bypassMacs)
@@ -426,6 +451,14 @@ func BuildDetailed(args any) (map[string]any, error) {
 	}
 
 	// ---- 入口原生旁路 ----
+	// 计划是纯函数(上游 engine/routing-model.mjs 的 nativeBypassPlan):说「哪些站点集想放行、前面哪些规则会抢地址」。
+	// 有没有入参都要算一份——入参 nativeBypass 是后端做完集合解码与重叠核对之后的结论,计划本身要回给后端去做这件事
+	// (上游 Node 端 system/native-bypass.mjs 就是拿这份计划去解码 .srs 的;不交出去,后端只能自己再算一遍)。
+	bypassPlan := routing.NativeBypassPlan(jsx.Get(profile, "routing"), map[string]any{
+		"members":    strsToAny(policyMemberTags),
+		"builtin":    map[string]any{"direct": b.Direct(), "block": b.Block(), "directEnabled": emitRes.Builtin.DirectEnabled, "blockEnabled": emitRes.Builtin.BlockEnabled},
+		"selections": selections, "clientRoutes": toAny(clientRoutes), "fakeIp": fakeIP, "dnsMode": dnsMode, "enabled": directBypass,
+	})
 	var bypassEnabled bool
 	var bypassSets []string
 	var bypassReason string
@@ -444,12 +477,7 @@ func BuildDetailed(args any) (map[string]any, error) {
 			}
 		}
 	} else {
-		plan := routing.NativeBypassPlan(jsx.Get(profile, "routing"), map[string]any{
-			"members":    strsToAny(policyMemberTags),
-			"builtin":    map[string]any{"direct": b.Direct(), "block": b.Block(), "directEnabled": emitRes.Builtin.DirectEnabled, "blockEnabled": emitRes.Builtin.BlockEnabled},
-			"selections": selections, "clientRoutes": toAny(clientRoutes), "fakeIp": fakeIP, "dnsMode": dnsMode, "enabled": directBypass,
-		})
-		bypassEnabled, bypassSets, bypassReason = plan.Enabled, plan.Sets, plan.Reason
+		bypassEnabled, bypassSets, bypassReason = bypassPlan.Enabled, bypassPlan.Sets, bypassPlan.Reason
 	}
 	// nativeBypass:这份配置实际用上的入口原生旁路(自研多带的键,基线没有),给后端的 terminal-test firstLayer 用。
 	// auto_redirect 开着时旁路走热切换集合,名单是每个 geoip- 候选;没开时是计划(或入参 nativeBypass)给出的集合,
@@ -522,7 +550,51 @@ func BuildDetailed(args any) (map[string]any, error) {
 	for _, i := range shareInbounds {
 		shareTags = append(shareTags, jsx.Get(i, "tag"))
 	}
+	// ---- 节点端口:一个节点一个本地入站,配一条 inbound 路由规则直连该节点 ----
+	// 与共享网络入口不同,这里不看分流:端口进来的流量必须原样走目标节点。
+	nodeExists := func(tag string) bool {
+		for _, n := range allNodes {
+			if jsx.Get(n, "tag") == tag {
+				return true
+			}
+		}
+		return false
+	}
+	// 本机已占用的端口:固定端口 + 共享网络入口。节点端口撞上任何一个都要跳过并记警告,
+	// 否则 sing-box 会因端口被占用整个起不来。只影响节点端口自己,不改其它入站。
+	takenPorts := map[int]string{
+		PanelInboundPort:     "面板入站",
+		DNSInboundPort:       "DNS 入站",
+		DNSDirectInboundPort: "白名单终端 DNS",
+	}
+	if lanDNS53 {
+		takenPorts[DNSLanInboundPort] = "53 端口 DNS 入站"
+	}
+	for _, i := range shareInbounds {
+		m, ok := i.(map[string]any)
+		if !ok {
+			continue
+		}
+		if p, has := m["listen_port"]; has {
+			if n, isNum := toIntStrict(p); isNum {
+				takenPorts[n] = "共享网络入口"
+			}
+		}
+	}
+	nodeInbounds, nodePortRules, nodePortWarnings := buildNodePortInbounds(profile, nodeExists, takenPorts)
+	inbounds = append(inbounds, nodeInbounds...)
+	// 节点端口的入站 tag 一并加进 shareTags:终端规则(按来源 IP 分流)不能先命中它们,
+	// 否则语义就和 mihomo 的 proxy: 不一致了。
+	for _, i := range nodeInbounds {
+		shareTags = append(shareTags, jsx.Get(i, "tag"))
+	}
 	route["rules"] = clientroutes.GuardTerminalRules(route["rules"], shareTags)
+	// 节点端口规则必须排在全局 sniff 之后。
+	// TUN + FakeIP 下,客户端经节点端口发来的目标地址可能是假 IP;嗅探把域名还原出来,
+	// 后面的 route 规则才能把这条连接送到正确节点。放在 sniff 之前会让内核拿到假 IP 直接出站。
+	if len(nodePortRules) > 0 {
+		route["rules"] = insertAfterSniff(asList(route["rules"]), nodePortRules)
+	}
 	if lanDNS53 {
 		route["rules"] = append([]any{map[string]any{"action": "hijack-dns", "inbound": []any{DNSLanInboundTag}}}, asList(route["rules"])...)
 	}
@@ -584,7 +656,41 @@ func BuildDetailed(args any) (map[string]any, error) {
 	for tag, on := range routing.FlipFlagStates(normRouting, classes) {
 		flipFlags[tag] = on
 	}
-	return map[string]any{"config": config, "dnsRuleOwners": owners, "directHosts": directHostsOut, "failover": failover, "flipFlags": flipFlags, "nativeBypass": nativeBypass}, nil
+	// flipNames / flipBypassCandidates:热切换元数据(上游 sing-box config.meta.json 的 flip 段)要的两份输入:
+	// 策略名 → 开关 tag、入口旁路的 geoip-* 候选列表(去重保序)。自研多带的键,金标准比对时去掉。
+	flipNames := map[string]any{}
+	routing.FlipFlagMap(normRouting).Each(func(name, tag string) {
+		flipNames[name] = tag
+	})
+	flipBypassCandidates := strsToAny(routing.FlipBypassCandidates(normRouting))
+	// fakeIpPools 是此刻真正会发出去的占位池,与上游 system/deploy.mjs 的 writeEntry 同一口径
+	// (fakeIpCidrs):没开 FakeIP 时为空;v6 只在 IPv6 分层是 node 时才有——那时内核才连 AAAA
+	// 一起发占位地址(routing.dns.go 的 fakeIPTypes)。v4 可被档案 dns.fakeIpRange 改,所以由这里
+	// 给出实际值,后端不用再猜。自研多带的键,基线没有;金标准比对时去掉它。
+	fakeIPPools := []any{}
+	if routing.DNSFakeIPEnabled(profile) {
+		fakeIPPools = append(fakeIPPools, routing.FakeIPRange(profile))
+		if routing.IPv6ProxyMode(profile) == "node" {
+			fakeIPPools = append(fakeIPPools, routing.FakeIPV6)
+		}
+	}
+	out := map[string]any{"config": config, "dnsRuleOwners": owners, "directHosts": directHostsOut, "failover": failover, "flipFlags": flipFlags, "flipNames": flipNames, "flipBypassCandidates": flipBypassCandidates, "nativeBypass": nativeBypass,
+		// nativeBypassPlan 是上面那份计划本身(交集还没核对),后端据此解码集合、扣掉 FakeIP 池与前面规则重叠的段,
+		// 决定每个 obflip-byp-<geoip> 动态集该写「整份」「裁剪过的」还是「占位」(上游 system/native-bypass.mjs)。
+		// 自研多带的键,基线没有;金标准比对时去掉它。
+		"nativeBypassPlan": toAny(bypassPlan),
+		"fakeIpPools":      fakeIPPools,
+		// builtin 是内置直连 / 拒绝的当前 tag(用户可改名)。入口 nft 要按它把终端分流规整成
+		// 「走直连 / 走拒绝 / 走节点」三类,不给出就得从 outbounds 的 type 反推。自研多带的键,
+		// 基线没有;金标准比对时去掉它。
+		"builtin": map[string]any{"direct": b.Direct(), "block": b.Block()},
+	}
+	// warnings:装配时「跳过了什么」的说明(目前只有节点端口会产出)。
+	// 没有警告时【不出现这个键】——金标准比对按基线逐字节校验,多一个空键也算不一致。
+	if len(nodePortWarnings) > 0 {
+		out["warnings"] = strsToAny(nodePortWarnings)
+	}
+	return out, nil
 }
 
 func isObjectLike(v any) bool {
@@ -593,4 +699,27 @@ func isObjectLike(v any) bool {
 		return true
 	}
 	return false
+}
+
+// insertAfterSniff 把 rules 插到全局 sniff 动作之后。
+// 找不到 sniff 动作时退化成「放最前面」——这时至少不会把节点端口规则弄丢。
+func insertAfterSniff(existing []any, rules []any) []any {
+	if len(rules) == 0 {
+		return existing
+	}
+	idx := -1
+	for i, r := range existing {
+		if m, ok := r.(map[string]any); ok && m["action"] == "sniff" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return append(append([]any{}, rules...), existing...)
+	}
+	out := make([]any, 0, len(existing)+len(rules))
+	out = append(out, existing[:idx+1]...)
+	out = append(out, rules...)
+	out = append(out, existing[idx+1:]...)
+	return out
 }

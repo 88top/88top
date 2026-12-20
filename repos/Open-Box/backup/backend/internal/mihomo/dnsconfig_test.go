@@ -47,7 +47,7 @@ func TestBuildDNSConfigBasics(t *testing.T) {
 	wantKeys := []string{
 		"enable", "listen", "ipv6", "enhanced-mode", "fake-ip-range", "fake-ip-range6",
 		"default-nameserver", "use-system-hosts", "proxy-server-nameserver", "direct-nameserver",
-		"nameserver", "nameserver-policy", "openbox-admit-dns-listen", "openbox-dns-policy",
+		"nameserver", "nameserver-policy", "openbox-dns-policy",
 	}
 	if got := strings.Join(r.Config.Keys(), ","); got != strings.Join(wantKeys, ",") {
 		t.Fatalf("键序 = %s", got)
@@ -66,9 +66,10 @@ func TestBuildDNSConfigBasics(t *testing.T) {
 	if got := cfg["direct-nameserver"].([]string); len(got) != 1 || got[0] != "udp://223.5.5.5:53" {
 		t.Errorf("direct-nameserver = %v", got)
 	}
+	// 代理服务器域名用「直连 DNS 原样」解析(上游 v0.1.509 真机 .5 = ["udp://223.5.5.5:53"]):
+	// 隧道还没起来时不能依赖规则分流,所以这里不带 #RULES,也不带 openbox-* 标记。
 	proxy := cfg["proxy-server-nameserver"].([]string)
-	if len(proxy) != 1 || !strings.HasPrefix(proxy[0], "https://dns.google:443/dns-query#RULES&openbox-bootstrap=") ||
-		!strings.Contains(proxy[0], "openbox-node-post=true") {
+	if len(proxy) != 1 || proxy[0] != "udp://223.5.5.5:53" {
 		t.Errorf("proxy-server-nameserver = %v", proxy)
 	}
 	// 兜底分类是 direct
@@ -92,15 +93,15 @@ func TestBuildDNSConfigBasics(t *testing.T) {
 	if _, has := cfg["openbox-upstream-dns"]; has {
 		t.Error("不该带 openbox-upstream-dns")
 	}
-	// admit DNS 上游恒开(admitDns 就是 DNS 重写对象),非 openwrt 不带 -local
-	if cfg["openbox-admit-dns-listen"] != "0.0.0.0:7855" {
-		t.Errorf("openbox-admit-dns-listen = %v", cfg["openbox-admit-dns-listen"])
+	// 511 不再写 openbox-admit-dns-*(真机 .5 逐键核对)
+	if _, has := cfg["openbox-admit-dns-listen"]; has {
+		t.Error("不该带 openbox-admit-dns-listen")
 	}
 	if _, has := cfg["openbox-admit-dns-local"]; has {
-		t.Error("非 openwrt 不该带 openbox-admit-dns-local")
+		t.Error("不该带 openbox-admit-dns-local")
 	}
 	pb := cfg["openbox-dns-policy"].(*OrderedMap)
-	if v, _ := pb.Get("local"); v != true {
+	if v, _ := pb.Get("local"); v != false {
 		t.Errorf("openbox-dns-policy.local = %v", v)
 	}
 	if v, _ := pb.Get("suppress-https"); v != false {
@@ -144,7 +145,7 @@ func TestBuildDNSConfigRewriteAndFakeIP(t *testing.T) {
 	}
 	policy := cfg["nameserver-policy"].(*OrderedMap)
 	keys := strings.Join(policy.Keys(), ",")
-	if keys != ".example.com,a.test,.wild.test,rule-set:ob-local-dns" {
+	if keys != ".example.com,a.test,.wild.test,rule-set:ob-local-dns,rule-set:ob-dns-ece9302fd9d6cf10,rule-set:ob-dns-ead5860a26c099a6,rule-set:ob-dns-1f7e01c0517316df" {
 		t.Fatalf("nameserver-policy 键序 = %s", keys)
 	}
 	if v, _ := policy.Get(".example.com"); v != "udp://127.0.0.1:7854" {
@@ -168,6 +169,9 @@ func TestBuildDNSConfigRewriteAndFakeIP(t *testing.T) {
 		`DOMAIN-REGEX,^.+\.example\.com$,real-ip`,
 		"DOMAIN,a.test,real-ip",
 		`DOMAIN-REGEX,^.+\.wild\.test$,real-ip`,
+		"DOMAIN,ghfast.top,real-ip",
+		"DOMAIN,gh-proxy.com,real-ip",
+		"DOMAIN,gh.llkk.cc,real-ip",
 		"RULE-SET,ob-local-dns,real-ip",
 		"MATCH,real-ip",
 	}
@@ -220,7 +224,7 @@ func TestBuildDNSConfigSplitRules(t *testing.T) {
 	keys := policy.Keys()
 	// [0,endTerminal) 被跳过(那是终端分流自己的 DNS),留下的按规则顺序:规则集 + 最后一条
 	lateTag := "rule-set:ob-dns-" + ruleTagHash("DOMAIN", "late.com")
-	if strings.Join(keys, ",") != "rule-set:ob-local-dns,rule-set:geosite-x,"+lateTag {
+	if strings.Join(keys, ",") != "rule-set:ob-local-dns,rule-set:geosite-x,"+lateTag+",rule-set:ob-dns-ece9302fd9d6cf10,rule-set:ob-dns-ead5860a26c099a6,rule-set:ob-dns-1f7e01c0517316df" {
 		t.Fatalf("nameserver-policy = %v", keys)
 	}
 	if v, _ := policy.Get("rule-set:geosite-x"); v.(string) == "" || !strings.Contains(v.(string), "RULES") {
@@ -327,7 +331,7 @@ func TestBuildDNSConfigTerminalDNSAndContainer(t *testing.T) {
 		"enable", "listen", "ipv6", "enhanced-mode", "fake-ip-range", "fake-ip-range6",
 		"default-nameserver", "use-system-hosts", "proxy-server-nameserver", "direct-nameserver",
 		"nameserver", "nameserver-policy", "openbox-upstream-dns", "openbox-lan-dns-listen",
-		"openbox-real-ipv6", "openbox-admit-dns-listen", "openbox-dns-policy",
+		"openbox-real-ipv6", "openbox-dns-policy",
 		"openbox-terminal-dns", "openbox-terminal-dns-rewrite", "openbox-terminal-dns-exempt",
 		"openbox-terminal-proxy-nameserver",
 	}
@@ -400,5 +404,54 @@ func TestFetchDNSUpstreams(t *testing.T) {
 	}
 	if len(set.ProxyExtras) != 1 || set.ProxyExtras[0].Protocol != "tls" || set.ProxyExtras[0].Port != 853 {
 		t.Errorf("proxyExtras = %+v", set.ProxyExtras)
+	}
+}
+
+// 真机 v0.1.509 的 MihomoFakeIPRangeOption:自定义网段取「网络地址 +1」,没填用写死的 198.18.0.1/16。
+// 上一版把这两条都写死成 198.18.0.1/16,档案里改了网段 mihomo 侧等于没改(.5 真机产物 / 反汇编都指向 +1)。
+func TestMihomoFakeIPRangeFollowsProfile(t *testing.T) {
+	cases := []struct {
+		name string
+		dns  map[string]any
+		want string
+	}{
+		{"没填用上游默认", map[string]any{}, "198.18.0.1/16"},
+		{"留空用上游默认", map[string]any{"fakeIpRange": ""}, "198.18.0.1/16"},
+		{"只有空白用上游默认", map[string]any{"fakeIpRange": "  "}, "198.18.0.1/16"},
+		{"默认网段原样加一", map[string]any{"fakeIpRange": "198.18.0.0/16"}, "198.18.0.1/16"},
+		{"自定义 /16", map[string]any{"fakeIpRange": "198.20.0.0/16"}, "198.20.0.1/16"},
+		{"自定义 /15", map[string]any{"fakeIpRange": "198.18.0.0/15"}, "198.18.0.1/15"},
+		{"自定义 /24", map[string]any{"fakeIpRange": "192.168.77.0/24"}, "192.168.77.1/24"},
+		{"/24 的 .255 进到下一段(上游同样不拦)", map[string]any{"fakeIpRange": "192.168.77.255/24"}, "192.168.78.0/24"},
+		{"不是 IPv4 CIDR 用默认", map[string]any{"fakeIpRange": "fd00::/16"}, "198.18.0.1/16"},
+		{"写法错用默认", map[string]any{"fakeIpRange": "abc"}, "198.18.0.1/16"},
+		{"类型错用默认", map[string]any{"fakeIpRange": 16}, "198.18.0.1/16"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := mihomoFakeIPRange(c.dns); got != c.want {
+				t.Fatalf("mihomoFakeIPRange = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// 网段要真的进 mihomo.yaml 的 dns 段(FakeIP 开着 + 自定义网段)。
+func TestBuildDNSConfigUsesProfileFakeIPRange(t *testing.T) {
+	fs := newMemFS()
+	in := DNSBuildInput{
+		Profile: map[string]any{"ipv6": false, "dns": map[string]any{
+			"split": false, "mode": "hijack", "fakeIpForProxy": true, "fakeIpRange": "198.20.0.0/16",
+		}},
+		Upstreams: dnsTestUpstreams(),
+		IPv6Mode:  "off",
+		Platform:  "linux",
+	}
+	r, err := BuildDNSConfig(fs, "/d/mihomo/rules", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg := dnsConfigMap(t, r); cfg["fake-ip-range"] != "198.20.0.1/16" {
+		t.Fatalf("fake-ip-range = %v, want 198.20.0.1/16", cfg["fake-ip-range"])
 	}
 }

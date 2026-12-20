@@ -11,15 +11,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/deploycancel"
+	"github.com/timeflysoon/Open-Box/backend/internal/kernelhttp"
+	"github.com/timeflysoon/Open-Box/backend/internal/kernelrestart"
+	"github.com/timeflysoon/Open-Box/backend/internal/kernelwatch"
 	"github.com/timeflysoon/Open-Box/backend/internal/singbox"
 	"github.com/timeflysoon/Open-Box/backend/internal/store"
 	"github.com/timeflysoon/Open-Box/backend/internal/system"
@@ -30,9 +34,12 @@ const (
 	MihomoStageRunning  = "running"
 	MihomoStageConflict = "conflict"
 	MihomoStageValidate = "validate"
-	MihomoStageStart    = "start"
-	MihomoStageVerify   = "verify"
-	MihomoStageError    = "error"
+	// MihomoStageCancelled 是「这次部署被停止取消了」(上游 deploy-runner 的 stage 'cancelled')。
+	// 与 sing-box 那条同名同义:不是失败,系统状态由那个停止动作决定。
+	MihomoStageCancelled = "cancelled"
+	MihomoStageStart     = "start"
+	MihomoStageVerify    = "verify"
+	MihomoStageError     = "error"
 )
 
 // DeployResult 与 singbox.DeployResult 同形(前端只认这个形状)。
@@ -41,8 +48,13 @@ type DeployResult struct {
 	Stage      string   `json:"stage"`
 	Message    string   `json:"message"`
 	BadTags    []string `json:"badTags"`
-	RolledBack bool     `json:"rolledBack,omitempty"`
+	Warning    string   `json:"warning,omitempty"`
+	Kernel     string   `json:"kernel,omitempty"`
+	RolledBack bool     `json:"-"`
 	Busy       bool     `json:"-"`
+	// Watch 非 nil:部署已经成功,但内核可能过一会儿才崩(post-start 排在 DNS 解析之后,
+	// 节点域名走超时时 nft 那步能拖到第 5 秒才 FATAL)。调用方负责在后台跑它,把结果写回部署状态。
+	Watch func(ctx context.Context) *DeployResult `json:"-"`
 }
 
 // ServiceControl 是用到的服务管理(*system.Services 满足),与 sing-box 那条同一个接口形状。
@@ -56,25 +68,34 @@ type Builder interface {
 	BuildMihomo(ctx context.Context) (*BuildResult, error)
 }
 
-// Deployer 做一次完整的 mihomo 部署。零值字段用默认值:HealthTimeout 20 秒,StableFor 3 秒,Poll 500 毫秒。
+// Deployer 做一次完整的 mihomo 部署。零值字段用默认值:HealthTimeout 20 秒,Poll 500 毫秒。
 type Deployer struct {
-	Build  Builder
-	FS     FS
-	Paths  ArtifactPaths
-	Meta   ArtifactMeta // Kernel 留空时补 "mihomo"
-	Mihomo string       // mihomo 可执行文件(-t 校验与健康检查都用它)
-	Home   string       // mihomo 的工作目录(-d)
+	Build Builder
+	FS    FS
+	Paths ArtifactPaths
+	Meta  ArtifactMeta // Kernel 留空时补 "mihomo"
+	// DNSMode 读档案此刻的 dns.mode;给了就按它决定 Meta.DNSMasq(每次部署都读,改了模式不用重启后端)。
+	DNSMode func(ctx context.Context) string
+	Mihomo  string // mihomo 可执行文件(-t 校验与健康检查都用它)
+	Home    string // mihomo 的工作目录(-d)
 	// Platform 用来判断 OpenWrt 的 dnsmasq 伴生文件要不要写。
 	Platform string
 
 	Service     ServiceControl
 	ServiceName string
 
-	// Conflicts 与 sing-box 那条同义:内核当前没在运行、这次要从停止状态启动时才问。
+	// KernelLog 读内核的日志行(syslog 里带 `mihomo[pid]:` 的那些)。没配置就跳过 FATAL 判定,
+	// 起不来时只能报「内核没有进入运行状态」—— 用户看不到内核对什么不满。
+	KernelLog func(ctx context.Context) []string
+
+	// Conflicts 与 sing-box 那条同义(上游 deploy.mjs 第 1 步,无条件检测)。
 	Conflicts func(ctx context.Context) ([]string, error)
-	// BeforeApply / AfterRunning 与 sing-box 那条同义(DNS 接管的撤销与对齐)。
-	BeforeApply  func(ctx context.Context) error
-	AfterRunning func(ctx context.Context) string
+	// AfterWrite / Firewall / Precheck / Rollback 与 sing-box 那条同义,顺序也一样:
+	// 落盘 → DNS 接管 → 防火墙 → 重启前预检 → 重启 → 健康检查(上游 system/deploy.mjs 第 4~8 步)。
+	AfterWrite func(ctx context.Context) error
+	Firewall   func(ctx context.Context, tunDevice string) error
+	Precheck   func(ctx context.Context) error
+	Rollback   func(ctx context.Context) (summary string, ok bool)
 	// SaveSelections 非 nil:部署成功后存下这次装配出的选中项。
 	SaveSelections func(map[string]any) error
 	// Track 记录「这份配置是用哪些输入生成的」(与 sing-box 那条同义)。
@@ -86,9 +107,27 @@ type Deployer struct {
 	// 部署成功后 failover.json 仍是空的、failover/status 的 groups 也一直空
 	// ——真机 2026-11-26 用带 lanes 的 failover 组复现。
 	SavePlan func(failover any) error
+	// RecordNodeDirect 把这次部署时解析出的「节点域名 → 直连 IP 段」写进 config.meta.json
+	// (上游 system/deploy.mjs 里 mihomo 部署时写的那份)。nil = 不做记录(老调用方)。
+	// 规则路由的内联要用它:config.json 里的 obnode-direct-ip 还是切内核之前的解析结果。
+	RecordNodeDirect func(resolution any) error
+	// RecordFirstLayer 在 DNS 接管之后(与上游写 config.meta.json 的时机一致)把这次部署的第一层判定
+	// 写进 config.meta.json 的 firstLayer;nil = 不写(老调用方)。
+	RecordFirstLayer func(firstLayer map[string]any) error
 
+	// 下面四项是 mihomo 的 auto_redirect 降级(上游 462 index.mjs:105 的 $):
+	// Rebuild 关掉 tun.autoRedirect 重新装配;EntryPreflight 做入口 nft 预检(462 :86 的 ci);
+	// BypassPortsConfigured / ClientRoutesEnabled 是降级门槛里的「有绕过端口」「有启用的终端分流」。
+	// 门槛里的版本(openbox>=8)与 tun.auto-redirect 为真由 Deployer 自己判断。
+	Rebuild               func(ctx context.Context, patch map[string]any) (*BuildResult, error)
+	EntryPreflight        func(ctx context.Context, entry string) error
+	BypassPortsConfigured func(ctx context.Context) bool
+	ClientRoutesEnabled   func(ctx context.Context) bool
+	// Version 返回 mihomo -v 的第一行(解析 -openbox.N 门槛用);nil = 现跑 mihomo -v。
+	Version func(ctx context.Context) string
+
+	// HealthTimeout 是等控制接口答话的时限(零值 20 秒);Poll 是两次探测之间的间隔(零值 500 毫秒)。
 	HealthTimeout time.Duration
-	StableFor     time.Duration
 	Poll          time.Duration
 
 	mu sync.Mutex
@@ -106,13 +145,6 @@ func (d *Deployer) healthTimeout() time.Duration {
 		return d.HealthTimeout
 	}
 	return 20 * time.Second
-}
-
-func (d *Deployer) stableFor() time.Duration {
-	if d.StableFor > 0 {
-		return d.StableFor
-	}
-	return 3 * time.Second
 }
 
 func (d *Deployer) poll() time.Duration {
@@ -149,16 +181,17 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		return mihomoFail(MihomoStageError, "部署没有配置完整(缺少配置生成、服务管理或路径)", nil)
 	}
 
-	// 1. 先摸清现状
+	// 1. 冲突检测:别的代理工具在跑就不启动,一个文件都不写、内核不动(上游 deploy.mjs 第 1 步,
+	// 无条件检测 —— 内核自己在跑时也一样:两边都要接管防火墙、DNS 和路由,同时跑只会互相踩)。
+	if d.Conflicts != nil {
+		if names, err := d.Conflicts(ctx); err == nil && len(names) > 0 {
+			return mihomoFail(MihomoStageConflict, mihomoConflictMessage(names), nil)
+		}
+	}
+	// 2. 先摸清现状
 	before, err := d.Service.Status(ctx, d.ServiceName)
 	if err != nil {
 		return mihomoFail(MihomoStageError, "读不到内核服务的状态,为安全起见没有改动:"+err.Error(), nil)
-	}
-	if !before.Running && d.Conflicts != nil {
-		if names, err := d.Conflicts(ctx); err == nil && len(names) > 0 {
-			return mihomoFail(MihomoStageConflict, "检测到其它代理服务正在运行:"+strings.Join(names, "、")+
-				"。同时运行会抢占端口、DNS 和防火墙,为安全起见没有启动内核,请先停掉它们", nil)
-		}
 	}
 	prev, err := os.ReadFile(d.Paths.Config)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -183,33 +216,57 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	}
 	defer os.Remove(tmp)
 	if err := Check(ctx, d.Mihomo, tmp, d.Home, 0); err != nil {
-		return mihomoFail(MihomoStageValidate, err.Error(), nil)
+		var ce *CheckError
+		if !errors.As(err, &ce) {
+			// 不是「配置不合法」:找不到 mihomo、超时、跑不起来。照实说,不归因。
+			return mihomoFail(MihomoStageValidate, err.Error(), nil)
+		}
+		// 归因(与 sing-box 那条同两步,见 validate.go):先按完整配置定位内核报错说的是哪个节点 / 组;
+		// 定位不到才把配置按节点逐个探测一遍,把坏节点名字塞进 badTags。
+		raw := FirstLine(ce.Output)
+		cfg, perr := ParseYAML(text)
+		if perr != nil {
+			return mihomoFail(MihomoStageValidate, ce.Error(), nil)
+		}
+		desc := DescribeConfigError(raw, cfg, res.Nodes, res.Subscriptions, nil)
+		if !desc.Located {
+			bad, _ := AttributeBadNodes(ctx, d.Mihomo, d.Home, filepath.Dir(d.Paths.Config), cfg)
+			desc = DescribeConfigError(raw, cfg, res.Nodes, res.Subscriptions, bad)
+		}
+		return mihomoFail(MihomoStageValidate, "mihomo 校验未通过:"+desc.Message, desc.BadTags)
+	}
+
+	// 校验通过、还没动系统:排队或校验期间用户点了停止,就到这里为止(上游 deploy.mjs 第 3 步
+	// 之后那个检查点)。一个文件都没写,内核也没动,所以不需要回滚。
+	if deploycancel.Cancelled(ctx) {
+		return mihomoFail(MihomoStageCancelled, "部署被「停止」取消,没有改动系统", nil)
+	}
+
+	// 入口 nft 预检(上游 462 index.mjs:86 的 ci):失败时按 511 口径尝试降级纯 TUN(index.mjs:105 的 $),
+	// 降不了按 validate 失败报错(与 511 实测的 stage=validate 一致)。
+	warning := ""
+	if d.EntryPreflight != nil && strings.TrimSpace(res.Entry) != "" {
+		if perr := d.EntryPreflight(ctx, res.Entry); perr != nil {
+			nb, w, derr := d.degradeToPureTun(ctx, res, perr)
+			if derr != nil {
+				return mihomoFail(MihomoStageValidate, derr.Error(), nil)
+			}
+			res = nb
+			warning = w
+		}
 	}
 
 	// 3. 应用。从这里起不再理会请求取消
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.applyBudget())
 	defer cancel()
 
-	if d.BeforeApply != nil {
-		if err := d.BeforeApply(actx); err != nil {
-			return mihomoFail(MihomoStageError, "为安全起见没有改动内核和配置:"+err.Error(), nil)
-		}
-	}
 	if hadPrev {
 		if err := store.WriteFileAtomic(d.PrevPath(), prev, 0o600); err != nil {
 			return mihomoFail(MihomoStageError, "备份旧配置失败,未应用:"+err.Error(), nil)
 		}
 	}
-	meta := d.Meta
-	if meta.Kernel == "" {
-		meta.Kernel = "mihomo"
-	}
-	if meta.GeneratedAt.IsZero() {
-		meta.GeneratedAt = time.Now()
-	}
-	if meta.DNSMasq {
-		meta.DNSMasq = d.Platform == "openwrt"
-	}
+	meta := d.artifactMeta(actx, res)
+	meta.Warning = warning
 	if err := WriteArtifacts(d.fs(), d.Paths, res, meta); err != nil {
 		// 写失败时尽量把旧配置放回去(WriteArtifacts 是逐个文件写的,可能写了一半)
 		if hadPrev {
@@ -218,28 +275,110 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		return mihomoFail(MihomoStageError, "写入新配置失败,未应用:"+err.Error(), nil)
 	}
 
+	// 3b. DNS 接管(上游第 5 步:写盘之后、重启之前)。失败就回直连。
+	if d.AfterWrite != nil {
+		if err := d.AfterWrite(actx); err != nil {
+			return d.toDirect(actx, MihomoStageError, "接管 DNS 失败:"+err.Error())
+		}
+	}
+	// 3b-2. 第一层判定写进 config.meta.json(上游在 DNS 接管之后重写元数据,规则路由原样回传它)。
+	if d.RecordFirstLayer != nil && res.FirstLayer != nil {
+		if err := d.RecordFirstLayer(res.FirstLayer); err != nil {
+			return d.toDirect(actx, MihomoStageError, "写入第一层判定失败:"+err.Error())
+		}
+	}
+	// 3c. 防火墙(上游第 6 步)。
+	if d.Firewall != nil {
+		if err := d.Firewall(actx, tunDevice); err != nil {
+			return d.toDirect(actx, MihomoStageError, "对齐防火墙规则失败:"+err.Error())
+		}
+	}
+	// 3d. 重启前预检(上游第 7 步):二进制 / 配置在不在,再问 tun 设备。
+	//
+	// 预检之前先看「有没有被停止取消」:DNS / 防火墙已经按新配置改过了、内核还没起,这是半接管
+	// 状态,被取消就得回滚到直连(上游 deploy.mjs 第 6 步之后那个检查点)。
+	if deploycancel.Cancelled(actx) {
+		return d.toDirect(actx, MihomoStageCancelled, "部署被「停止」取消")
+	}
+	if err := d.precheck(actx); err != nil {
+		return d.toDirect(actx, MihomoStageStart, err.Error())
+	}
+
 	action := "start"
 	if before.Running {
 		action = "restart"
 	}
-	sres, serr := d.Service.Do(actx, d.ServiceName, action)
-	if serr != nil || !sres.OK {
-		return d.rollback(actx, MihomoStageStart, "内核"+mihomoActionName(action)+"失败:"+describeService(sres, serr), before.Running, hadPrev, prev)
-	}
-
-	addr, secret, cerr := ControllerFromFile(d.Paths.Config)
-	if cerr != nil {
-		return d.rollback(actx, MihomoStageVerify, "内核已"+mihomoActionName(action)+",但读不到它的控制接口:"+cerr.Error(), before.Running, hadPrev, prev)
-	}
-	if err := d.waitHealthy(actx, addr, secret); err != nil {
-		return d.rollback(actx, MihomoStageVerify, "内核已"+mihomoActionName(action)+",但健康检查没通过:"+err.Error(), before.Running, hadPrev, prev)
+	// 4. 重启内核并确认它真的起来了(上游 v0.1.511 的 mihomo 路径):
+	//   - 起完看一眼状态,再等控制接口答话;
+	//   - 没有「3 秒后再看一眼」的第二眼,没有确认在跑之后的后台盯防,也没有 auto_redirect 降级
+	//     (实测:0 秒崩 → 约 20 秒后判失败并恢复原内核设置;1/2/8/20/50 秒崩 → running,不回收);
+	//   - 起不来时按内核原话决定要不要原样再起一次(tun / 瞬时错误),仍不行就恢复原内核设置。
+	autoRedirect := autoRedirectOfMihomo(res.Config)
+	retry := mihomoRetry{autoRedirect: autoRedirect}
+	tunRetried := false
+	var mark kernelwatch.Mark
+	for {
+		mark = d.logMark(actx)
+		sres, serr := d.Service.Do(actx, d.ServiceName, action)
+		if serr != nil || !sres.OK {
+			return d.toDirect(actx, MihomoStageStart, "内核"+mihomoActionName(action)+"失败:"+describeService(sres, serr))
+		}
+		// 面板刚重启过内核:看门狗在这之后的一小段时间里不把「没在跑」当异常(见 internal/kernelrestart)。
+		kernelrestart.Mark()
+		// 内核已经起了:被停止取消的话交给排在后面的那个停止动作去停,这里只要别报成功、别开自启。
+		if deploycancel.Cancelled(actx) {
+			return mihomoFail(MihomoStageCancelled, "部署被「停止」取消,内核由随后的停止动作处理", nil)
+		}
+		reason, tunErr := d.startFailureDetail(actx)
+		if reason == "" {
+			break
+		}
+		// 上游 462 index.mjs:94 的 HE:启动期 TUN 错误可重试(vC)时停内核、等 1.5 秒、再起一次(只一次)。
+		if tunErr != "" && !tunRetried && tunRetryableRe.MatchString(tunErr) {
+			tunRetried = true
+			if _, serr := d.Service.Do(actx, d.ServiceName, "stop"); serr != nil {
+				return d.restoreKernel(actx, prev, hadPrev, reason)
+			}
+			if !sleepCtx(actx, 1500*time.Millisecond) {
+				return d.restoreKernel(actx, prev, hadPrev, reason)
+			}
+			action = "restart"
+			continue
+		}
+		// 上游 462 index.mjs:108:redirectTunFailure(TUN 报 auto-redirect/nftables 起不来)时降级一次纯 TUN。
+		if tunErr != "" && warning == "" && redirectTunRe.MatchString(tunErr) {
+			nb, w, derr := d.degradeToPureTun(actx, res, errors.New(reason))
+			if derr == nil {
+				res = nb
+				warning = w
+				meta = d.artifactMeta(actx, res)
+				meta.Warning = warning
+				if werr := WriteArtifacts(d.fs(), d.Paths, res, meta); werr != nil {
+					return d.restoreKernel(actx, prev, hadPrev, reason)
+				}
+				if _, serr := d.Service.Do(actx, d.ServiceName, "stop"); serr != nil {
+					return d.restoreKernel(actx, prev, hadPrev, reason)
+				}
+				action = "restart"
+				continue
+			}
+		}
+		fatal := d.lastFatal(actx, mark, false)
+		if wait, again := retry.next(fatal); again {
+			if !sleepCtx(actx, wait) {
+				return d.restoreKernel(actx, prev, hadPrev, reason)
+			}
+			action = "restart"
+			continue
+		}
+		return d.restoreKernel(actx, prev, hadPrev, reason)
 	}
 
 	note := ""
-	if d.AfterRunning != nil {
-		if s := d.AfterRunning(actx); s != "" {
-			note = s
-		}
+	// 部署成功 = 这台机器确实要用这个内核,打开它的开机自启(与 sing-box 那条同)。
+	// 失败不阻断部署:内核已经在跑,只是重启后不会自动回来,记进提示里。
+	if _, eerr := d.Service.Do(actx, d.ServiceName, "enable"); eerr != nil {
+		note = "已运行,但设置开机自启失败:" + eerr.Error()
 	}
 	if d.SaveSelections != nil {
 		if err := d.SaveSelections(res.SelectionsAny()); err != nil {
@@ -255,6 +394,16 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	// 之前 mihomo 这条完全没有这一步,真机上「改配置 → 部署」之后 pendingRestart 一直是真。
 	d.recordApplied(fp)
 	// 存故障转移计划(与 sing-box 那条同义)。漏了它,mihomo 下配了 failover 组也不会有计划。
+	if d.RecordNodeDirect != nil {
+		if err := d.RecordNodeDirect(res.NodeDirectResolution); err != nil {
+			m := "节点直连解析结果没写进部署元数据:" + err.Error()
+			if note == "" {
+				note = m
+			} else {
+				note += ";" + m
+			}
+		}
+	}
 	if d.SavePlan != nil {
 		if err := d.SavePlan(res.Failover); err != nil {
 			m := "故障转移计划没保存成功,故障转移状态可能不准:" + err.Error()
@@ -265,30 +414,65 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 			}
 		}
 	}
-	msg := "已应用并正常运行"
-	if note != "" {
-		msg += ";" + note
-	}
-	return DeployResult{OK: true, Stage: MihomoStageRunning, Message: msg, BadTags: []string{}}
+	// 511 的 mihomo 路径没有「确认在跑之后继续盯」的后台盯防(实测 1/2/8/20/50 秒崩都不回收),
+	// 所以这里不交出 Watch;晚崩交给面板的内核看门狗(internal/kernelwatchdog)按 511 的口径处理。
+	return DeployResult{OK: true, Stage: MihomoStageRunning,
+		Message: note, Warning: warning, BadTags: []string{}, Kernel: "mihomo"}
 }
 
-// waitHealthy 等到「服务在跑 + 控制接口答话 + 稳定一小会儿仍然如此」。
-func (d *Deployer) waitHealthy(ctx context.Context, addr, secret string) error {
-	probe := func() error {
-		st, err := d.Service.Status(ctx, d.ServiceName)
-		if err != nil {
-			return fmt.Errorf("读不到服务状态:%w", err)
-		}
-		if !st.Running {
-			return errors.New("内核没有在运行(可能启动后就退出了)")
-		}
-		return probeMihomoController(ctx, addr, secret)
+// 511 的两条失败原因(逐字):进程没起来 / 控制接口没答话。
+const (
+	reasonNotRunning   = "内核没有进入运行状态"
+	reasonNoController = "未收到目标内核的控制接口响应"
+)
+
+// startFailureReason 起完内核看一眼:进程在不在跑、控制接口答不答话。
+// 都通过返回空串;否则返回 511 那两条原因之一(实测文案逐字)。
+// startFailureDetail 在 startFailureReason 的基础上,按 462 index.mjs:94 的口径问一次
+// GET /openbox/tun(仅 openbox 构建 >=14):error 非空时返回 reason "mihomo TUN 启动失败：<text>"
+// 与原始 error 文本(给 retryableTun / redirectTunFailure 分类用)。
+func (d *Deployer) startFailureDetail(ctx context.Context) (string, string) {
+	reason := d.startFailureReason(ctx)
+	if reason != "" {
+		return reason, ""
 	}
+	if d.openboxBuild(ctx) < 14 {
+		return "", ""
+	}
+	addr, secret, err := ControllerFromFile(d.Paths.Config)
+	if err != nil {
+		return "", ""
+	}
+	txt := queryMihomoTunError(ctx, addr, secret)
+	if txt == "" {
+		return "", ""
+	}
+	return "mihomo TUN 启动失败：" + tunFailureText(txt), txt
+}
+
+func (d *Deployer) startFailureReason(ctx context.Context) string {
+	// 读不到状态按没在跑处理(上游 serviceStatus 在命令失败时也返回 running:false)
+	if st, err := d.Service.Status(ctx, d.ServiceName); err != nil || !st.Running {
+		return reasonNotRunning
+	}
+	addr, secret, err := ControllerFromFile(d.Paths.Config)
+	if err != nil {
+		return reasonNoController
+	}
+	if err := d.waitController(ctx, addr, secret); err != nil {
+		return reasonNoController
+	}
+	return ""
+}
+
+// waitController 等控制接口答话(511 的口径:答过就算起来,不做「稳定一小会儿再复核」——
+// 实测 1/2 秒崩的内核只要控制接口在崩之前答过一次,511 照样判 running)。
+func (d *Deployer) waitController(ctx context.Context, addr, secret string) error {
 	deadline := time.Now().Add(d.healthTimeout())
 	var last error
 	for {
-		if last = probe(); last == nil {
-			break
+		if last = probeMihomoController(ctx, addr, secret); last == nil {
+			return nil
 		}
 		if time.Now().After(deadline) {
 			return last
@@ -297,14 +481,56 @@ func (d *Deployer) waitHealthy(ctx context.Context, addr, secret string) error {
 			return ctx.Err()
 		}
 	}
-	if !sleepCtx(ctx, d.stableFor()) {
-		return ctx.Err()
-	}
-	if err := probe(); err != nil {
-		return fmt.Errorf("刚启动时正常,%s 后又出问题:%w", d.stableFor(), err)
-	}
-	return nil
 }
+
+// restoreKernel 起不来时恢复原内核设置:写回上一份配置并重启,再确认它真的起来了。
+// 提示按 511 的口径拼:<原因>,<恢复结果>;恢复本身没成功要如实说,免得界面报「已恢复」而内核其实没跑。
+func (d *Deployer) restoreKernel(ctx context.Context, prev []byte, hadPrev bool, reason string) DeployResult {
+	outcome := "已恢复原内核设置"
+	if hadPrev {
+		if err := store.WriteFileAtomic(d.Paths.Config, prev, 0o600); err != nil {
+			outcome = "恢复原内核失败：" + err.Error()
+			return DeployResult{Stage: MihomoStageStart, Message: reason + "，" + outcome, BadTags: []string{}}
+		}
+	}
+	if res, err := d.Service.Do(ctx, d.ServiceName, "restart"); err != nil || !res.OK {
+		return DeployResult{Stage: MihomoStageStart,
+			Message: reason + "，恢复原内核失败：" + describeService(res, err), BadTags: []string{}}
+	}
+	if why := d.startFailureReason(ctx); why != "" {
+		outcome = "恢复原内核失败：" + why
+	}
+	return DeployResult{Stage: MihomoStageStart, Message: reason + "，" + outcome, BadTags: []string{}}
+}
+
+// artifactMeta 是落盘用的 inputs 快照字段:内核名、生成时间、这条流程要知道的 dnsmasq 口径。
+// 正常部署与 auto_redirect 降级后的重新落盘共用一份算法,免得两处各写一遍还对不上。
+func (d *Deployer) artifactMeta(ctx context.Context, res *BuildResult) ArtifactMeta {
+	meta := d.Meta
+	if meta.Kernel == "" {
+		meta.Kernel = "mihomo"
+	}
+	if meta.GeneratedAt.IsZero() {
+		meta.GeneratedAt = time.Now()
+	}
+	if res != nil {
+		meta.Failover = res.Failover
+		meta.Monitoring = res.Monitoring
+		meta.NodeDirectResolution = res.NodeDirectResolution
+	}
+	if d.DNSMode != nil {
+		meta.DNSMasq = d.DNSMode(ctx) == "dnsmasq"
+	}
+	if meta.DNSMasq {
+		meta.DNSMasq = d.Platform == "openwrt"
+	}
+	return meta
+}
+
+// waitHealthy 等到「服务在跑 + 控制接口答话 + 稳定一小会儿仍然如此」。
+//
+// 511 的 mihomo 路径不做「稳定一小会儿再复核」(实测 1/2 秒崩的内核只要控制接口答过一次就判 running),
+// 所以部署流程用的是上面的 waitController;这个方法现在没有调用方,留着只会误导,删掉。
 
 func sleepCtx(ctx context.Context, dur time.Duration) bool {
 	t := time.NewTimer(dur)
@@ -329,12 +555,11 @@ func probeMihomoController(ctx context.Context, addr, secret string) error {
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
-	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}).Do(req)
+	resp, err := kernelhttp.Do(req)
 	if err != nil {
 		return errors.New("控制接口还连不上")
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_, _ = kernelhttp.ReadBody(resp, 4<<10)
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("控制接口返回 %d", resp.StatusCode)
 	}
@@ -357,53 +582,36 @@ func dialControllerAddr(listen string) string {
 	return net.JoinHostPort(host, port)
 }
 
-// rollback 与 sing-box 那条同义:有旧配置就写回并重启确认;没有就删掉新配置并保持停止。
-func (d *Deployer) rollback(ctx context.Context, stage, reason string, wasRunning, hadPrev bool, prev []byte) DeployResult {
-	var problems []string
-	if hadPrev {
-		if err := store.WriteFileAtomic(d.Paths.Config, prev, 0o600); err != nil {
-			problems = append(problems, "写回旧配置失败:"+err.Error())
-		}
-	} else if err := os.Remove(d.Paths.Config); err != nil && !errors.Is(err, os.ErrNotExist) {
-		problems = append(problems, "删除新配置失败:"+err.Error())
+// toDirect 回滚到直连(上游 system/deploy.mjs 的 rollbackToDirect):停内核 → 还原 DNS →
+// 撤掉代理侧防火墙规则。不换回旧配置 —— 旧配置留在 .prev 里供人工恢复。
+func (d *Deployer) toDirect(ctx context.Context, stage, reason string) DeployResult {
+	summary := "已恢复直连"
+	if d.Rollback != nil {
+		summary, _ = d.Rollback(ctx)
+	} else if res, err := d.Service.Do(ctx, d.ServiceName, "stop"); err != nil || !res.OK {
+		summary = "恢复直连未完成（stop-core: " + describeService(res, err) + "）"
 	}
-	if len(problems) > 0 {
-		return DeployResult{Stage: stage, BadTags: []string{}, Message: reason + ";回滚失败(" + strings.Join(problems, ";") +
-			"),系统可能停在新配置上,请检查 " + d.Paths.Config}
+	return DeployResult{Stage: stage, BadTags: []string{}, RolledBack: true, Message: reason + "," + summary}
+}
+
+// precheck 是重启前的核对(上游 deploy.mjs 第 7 步):二进制、配置在不在,再问 tun 设备。
+func (d *Deployer) precheck(ctx context.Context) error {
+	if _, err := os.Stat(d.Mihomo); err != nil {
+		return fmt.Errorf("mihomo 二进制或配置文件缺失")
 	}
-	restored := "已回滚到上一份配置"
-	if !hadPrev {
-		restored = "已撤销这次的配置"
+	if _, err := os.Stat(d.Paths.Config); err != nil {
+		return fmt.Errorf("mihomo 二进制或配置文件缺失")
 	}
-	tail := "内核已恢复运行"
-	switch {
-	case wasRunning && hadPrev:
-		if res, err := d.Service.Do(ctx, d.ServiceName, "restart"); err != nil || !res.OK {
-			problems = append(problems, "旧配置重启失败:"+describeService(res, err))
-		} else if addr, secret, err := ControllerFromFile(d.Paths.Config); err != nil {
-			problems = append(problems, "旧配置读不到控制接口:"+err.Error())
-		} else if err := d.waitHealthy(ctx, addr, secret); err != nil {
-			problems = append(problems, "旧配置重启后仍不正常:"+err.Error())
-		}
-	case wasRunning:
-		problems = append(problems, "部署前内核在运行但没有配置文件,无法确定该恢复成什么,没有改动服务")
-	default:
-		tail = "内核保持停止(部署前就没在运行)"
-		if res, err := d.Service.Do(ctx, d.ServiceName, "stop"); err != nil || !res.OK {
-			problems = append(problems, "停止内核失败:"+describeService(res, err))
-		}
+	if d.Precheck != nil {
+		return d.Precheck(ctx)
 	}
-	if len(problems) > 0 {
-		return DeployResult{Stage: stage, BadTags: []string{}, RolledBack: true,
-			Message: reason + ";" + restored + ",但" + strings.Join(problems, ";") + ",请检查内核服务"}
-	}
-	msg := reason + ";" + restored + "," + tail
-	if wasRunning && hadPrev && d.AfterRunning != nil {
-		if s := d.AfterRunning(ctx); s != "" {
-			msg += ";" + s
-		}
-	}
-	return DeployResult{Stage: stage, BadTags: []string{}, RolledBack: true, Message: msg}
+	return nil
+}
+
+// mihomoConflictMessage 是检测到别的代理工具在跑时给用户看的话(与上游 system/conflicts.mjs 同一句)。
+func mihomoConflictMessage(names []string) string {
+	joined := strings.Join(names, "、")
+	return "检测到 " + joined + " 正在运行。同一台路由器上不能同时运行两个代理工具,会互相冲突,Open-Box 不启动内核。请先停用 " + joined + "(关掉它的主开关或卸载)再启动。"
 }
 
 func describeService(res system.ActionResult, err error) string {

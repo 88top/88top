@@ -13,11 +13,14 @@ const MaxNodes = 5000
 func Parse(content []byte) (*Result, error) {
 	content = bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
 	text := strings.TrimSpace(string(content))
+	if strings.HasPrefix(text, "\ufeff") {
+		text = strings.TrimSpace(strings.TrimPrefix(text, "\ufeff"))
+	}
 	if text == "" {
 		return nil, ErrEmpty
 	}
 
-	if text[0] == '{' || text[0] == '[' {
+	if text[0] == '{' {
 		res, err := parseSingBox([]byte(text))
 		if err != nil {
 			return nil, err
@@ -31,13 +34,20 @@ func Parse(content []byte) (*Result, error) {
 		}
 		return finish(res)
 	}
-	if strings.Contains(text, "://") {
+	if startsWithShareLink(text) {
 		return finish(parseLinks(text, FormatLinks))
 	}
 	if decoded, ok := decodeBase64(text); ok {
-		dt := strings.TrimSpace(decoded)
-		if strings.Contains(dt, "://") {
+		dt := strings.TrimSpace(strings.TrimPrefix(decoded, "\xef\xbb\xbf"))
+		if startsWithShareLink(dt) {
 			return finish(parseLinks(dt, FormatBase64))
+		}
+		if len(dt) > 0 && dt[0] == '{' {
+			res, err := parseSingBox([]byte(dt))
+			if err != nil {
+				return nil, err
+			}
+			return finish(res)
 		}
 		if looksLikeClash(dt) {
 			res, err := parseClash(dt)
@@ -50,9 +60,29 @@ func Parse(content []byte) (*Result, error) {
 	return nil, ErrUnrecognized
 }
 
+// startsWithShareLink 按 462/511 口径:取首个非空、非 # / // 注释行,只认支持的分享链接协议开头。
+func startsWithShareLink(text string) bool {
+	for _, ln := range strings.Split(strings.ReplaceAll(text, "\r", "\n"), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "//") {
+			continue
+		}
+		i := strings.Index(ln, "://")
+		if i < 0 {
+			return false
+		}
+		switch strings.ToLower(ln[:i]) {
+		case "ss", "ssr", "vmess", "vless", "trojan", "hysteria2", "hy2", "tuic", "anytls", "socks", "socks5", "socks5h", "socks4", "socks4a":
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 func finish(res *Result) (*Result, error) {
-	if res == nil || (len(res.Nodes) == 0 && len(res.Skipped) == 0) {
-		return nil, ErrNoNodes
+	if res == nil {
+		return nil, ErrUnrecognized
 	}
 	if len(res.Nodes) > MaxNodes {
 		res.Nodes = res.Nodes[:MaxNodes]
@@ -85,10 +115,7 @@ func parseLinks(text, format string) *Result {
 	res := &Result{Format: format, Nodes: []Node{}, Skipped: []Skipped{}}
 	for _, line := range strings.Split(strings.ReplaceAll(text, "\r", "\n"), "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if !strings.Contains(line, "://") {
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}
 		node, skip := parseLink(line)

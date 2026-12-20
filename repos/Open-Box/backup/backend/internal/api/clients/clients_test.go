@@ -30,7 +30,7 @@ func TestListShape(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
-	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+	if cc := rec.Header().Get("Cache-Control"); cc != "" {
 		t.Errorf("Cache-Control = %q", cc)
 	}
 	var got struct {
@@ -65,7 +65,7 @@ func TestListEmptyIsArrayNotNull(t *testing.T) {
 
 func TestListRejectsOtherMethods(t *testing.T) {
 	for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
-		if rec := call(t, Deps{}, m); rec.Code != http.StatusMethodNotAllowed {
+		if rec := call(t, Deps{}, m); rec.Code != http.StatusNotFound {
 			t.Errorf("%s: %d", m, rec.Code)
 		}
 	}

@@ -61,6 +61,8 @@ type GroupStatus struct {
 type ProbeStats struct {
 	Interactive    int      `json:"interactive"`
 	Background     int      `json:"background"` // 此刻在测的节点数
+	Critical       int      `json:"critical"`   // 临界档在测的节点数(用户点的测速/切换前复测)
+	Running        int      `json:"running"`    // 三档合计在测的节点数
 	Limit          int      `json:"limit"`
 	ThroughputPerS *float64 `json:"throughputPerSec"`
 	DemandPerSec   *float64 `json:"demandPerSec"` // 按各组间隔,每秒要测几个(上限:每个页签的有效节点都测)
@@ -74,19 +76,35 @@ type Runtime interface {
 	Probes() (inUse, limit int)
 }
 
+// ProbeReporter 是可选能力:管理器分别给出「用户点出来的」与「后台例行」两档在测的节点数。
+type ProbeReporter interface {
+	ProbeStats() (interactive, background int)
+}
+
+// DemandReporter 是可选能力:管理器按各组间隔算出每秒要测几个。
+type DemandReporter interface {
+	DemandPerSec() float64
+}
+
 // ProbeSampler 是可选能力:管理器能给出真实吞吐与积压时由 BuildStatusWith 填进 ProbeStats。
 type ProbeSampler interface {
 	ProbeThroughput() *float64
 	ProbeBacklog() *float64
 }
 
+// ProbeDetail 是可选能力:分别给出临界档与三档合计的在测数。
+type ProbeDetail interface {
+	ProbeLanes() (critical, running int)
+}
+
 // Status 是 GET /api/openbox/failover/status 的响应。
 type Status struct {
-	Version *string       `json:"version"`
-	Paused  string        `json:"paused"`
-	Running bool          `json:"running"`
-	Probes  any           `json:"probes"`
-	Groups  []GroupStatus `json:"groups"`
+	Version   *string       `json:"version"`
+	Paused    string        `json:"paused"`
+	LastError string        `json:"lastError"`
+	Running   bool          `json:"running"`
+	Probes    any           `json:"probes"`
+	Groups    []GroupStatus `json:"groups"`
 }
 
 // KernelFunc 读内核当前的代理列表(*singbox.KernelProxy 的名字、类型、当前选择)。读不到返回 error。
@@ -121,13 +139,23 @@ func BuildStatusWith(ctx context.Context, plan Plan, kernel KernelFunc, rt Runti
 		}
 		inUse, limit := rt.Probes()
 		ps := ProbeStats{Background: inUse, Limit: limit}
+		if rep, ok := rt.(ProbeReporter); ok {
+			ps.Interactive, ps.Background = rep.ProbeStats()
+		}
+		if rep, ok := rt.(ProbeDetail); ok {
+			ps.Critical, ps.Running = rep.ProbeLanes()
+		}
 		demand := 0.0
-		for _, g := range plan {
-			nodes := 0
-			for _, l := range g.Lanes {
-				nodes += len(l.Valid)
+		if rep, ok := rt.(DemandReporter); ok {
+			demand = rep.DemandPerSec()
+		} else {
+			for _, g := range plan {
+				nodes := 0
+				for _, l := range g.Lanes {
+					nodes += len(l.Valid)
+				}
+				demand += float64(nodes) / intervalOf(g.Settings).Seconds()
 			}
-			demand += float64(nodes) / intervalOf(g.Settings).Seconds()
 		}
 		ps.DemandPerSec = &demand
 		if s, ok := rt.(ProbeSampler); ok {
@@ -195,7 +223,14 @@ func overlay(gs *GroupStatus, r GroupRuntime, haveKernel bool) {
 		gs.Status = r.Status
 	}
 	gs.LastError = r.LastError
+	gs.Paused = r.Paused
 	gs.CurrentSince = r.CurrentSince
+	if len(r.LaneOrder) > 0 {
+		gs.LaneOrder = r.LaneOrder
+	}
+	if r.Reorder != nil {
+		gs.Reorder = r.Reorder
+	}
 	if r.LastSwitch != nil {
 		gs.LastSwitch = r.LastSwitch
 	}

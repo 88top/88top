@@ -33,6 +33,8 @@ func newHandler(t *testing.T, c profile.Core) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	mux := http.NewServeMux()
 	Register(mux, Deps{Profile: profile.New(st, c, nil)})
 	return mux
@@ -57,7 +59,7 @@ func TestGetProfileIsFullyPopulated(t *testing.T) {
 		t.Fatalf("缺少 profile: %v", body)
 	}
 	// 前端类型里非可选的字段必须每次都在
-	for _, k := range []string{"region", "ipv6", "dns", "routing"} {
+	for _, k := range []string{"ipv6", "dns", "routing"} {
 		if _, has := p[k]; !has {
 			t.Errorf("profile 缺少 %s", k)
 		}
@@ -87,9 +89,9 @@ func TestPutErrors(t *testing.T) {
 		code       int
 		errHas     string
 	}{
-		{"非 JSON", `not json`, 400, "JSON"},
-		{"null 请求体", `null`, 400, "JSON 对象"},
-		{"数组请求体", `[1]`, 400, "JSON"},
+		{"非 JSON", `not json`, 400, "invalid character"},
+		{"null 请求体", `null`, 400, "patch must be an object"},
+		{"数组请求体", `[1]`, 400, "patch must be an object"},
 		{"取值非法", `{"tun":{"stack":"x"}}`, 400, "tun.stack"},
 		{"过大", `{"x":"` + strings.Repeat("a", 2<<20) + `"}`, 413, "过大"},
 	}
@@ -118,8 +120,8 @@ func TestPutShareRegionsAndServerInfo(t *testing.T) {
 		`{"id":"x","name":"x","regions":["CN"],"rules":[],"catchAll":"direct"}]`
 	for _, c := range []struct{ body, want string }{
 		{`{"shareRegions":` + two + `}`, "region CN is in both a and x"},
-		{`{"shareRegions":[{"id":"a","name":"a","regions":[],"rules":[{"type":"ipcidr","value":"nope","action":"direct"}],"catchAll":"direct"}]}`, "not a valid ipcidr value"},
-		{`{"serverInfo":{"region":"cn"}}`, "region must be a two-letter uppercase country code"},
+		{`{"shareRegions":[{"id":"a","name":"a","regions":[],"rules":[{"type":"ipcidr","value":"nope","action":"direct"}],"catchAll":"direct"}]}`, "has an invalid ipcidr rule: \"nope\""},
+		{`{"serverInfo":{"region":"cn"}}`, "serverInfo.region must be a two-letter country code or empty"},
 	} {
 		code, body := call(h, "PUT", "/api/openbox/profile", c.body)
 		if msg, _ := body["error"].(string); code != 400 || !strings.Contains(msg, c.want) {
@@ -132,18 +134,18 @@ func TestPutShareRegionsAndServerInfo(t *testing.T) {
 	}
 
 	code, body := call(h, "PUT", "/api/openbox/profile",
-		`{"shareRegions":[{"id":"jp","name":" 日本 ","regions":["JP"],"rules":[],"catchAll":"proxy"}],"serverInfo":{"name":"家里","icon":"JP"}}`)
+		`{"shareRegions":[{"id":"jp","name":" 日本 ","regions":["JP"],"rules":[],"catchAll":"proxy","default":true}],"serverInfo":{"name":"家里","icon":"JP"}}`)
 	if code != 200 {
 		t.Fatalf("合法的应保存: %d %v", code, body)
 	}
 	p := body["profile"].(map[string]any)
-	if g := p["shareRegions"].([]any)[0].(map[string]any); g["name"] != "日本" || g["dns"] == nil {
-		t.Fatalf("应返回规整后的值: %v", g)
+	if g := p["shareRegions"].([]any)[0].(map[string]any); g["name"] != " 日本 " || g["dns"] != nil {
+		t.Fatalf("511 原样保存: %v", g)
 	}
-	// serverInfo 整份覆盖
+	// serverInfo 按字段深度合并
 	code, body = call(h, "PUT", "/api/openbox/profile", `{"serverInfo":{"name":"办公室"}}`)
-	if si := body["profile"].(map[string]any)["serverInfo"].(map[string]any); code != 200 || len(si) != 1 || si["name"] != "办公室" {
-		t.Fatalf("serverInfo 应整份覆盖: %d %v", code, body)
+	if si := body["profile"].(map[string]any)["serverInfo"].(map[string]any); code != 200 || si["name"] != "办公室" || si["icon"] != "JP" {
+		t.Fatalf("serverInfo 应合并保留已有字段: %d %v", code, body)
 	}
 }
 
@@ -151,8 +153,8 @@ func TestMethodNotAllowed(t *testing.T) {
 	h := newHandler(t, nil)
 	for _, p := range []string{"/api/openbox/profile", "/api/openbox/profile/defaults", "/api/openbox/defaults/routing", "/api/openbox/defaults/groups"} {
 		code, _ := call(h, "DELETE", p, "")
-		if code != 405 {
-			t.Errorf("DELETE %s = %d,期望 405", p, code)
+		if code != 404 {
+			t.Errorf("DELETE %s = %d,期望 404", p, code)
 		}
 	}
 }
@@ -176,16 +178,22 @@ func TestRegionDefaults(t *testing.T) {
 		if want == "" {
 			want = "cn"
 		}
-		if d["region"] != want || d["dns"] == nil || d["routing"] == nil {
+		// 511 实测 cn / intl 都是 proxy
+		wantFallback := "proxy"
+		if d["fallbackDefault"] != wantFallback || d["dns"].(map[string]any)["split"] != true ||
+			d["routing"].(map[string]any)["fallbackDefault"] != wantFallback {
 			t.Errorf("%s: defaults = %v", path, d)
+		}
+		if _, has := d["region"]; has {
+			t.Errorf("%s: 不该再返回整份地区默认档案", path)
 		}
 		// fetchDnsRewriteDefaults 读 dnsRewriteDefaults,必须是数组而不是缺失
 		if _, isList := body["dnsRewriteDefaults"].([]any); !isList {
 			t.Errorf("%s: dnsRewriteDefaults 应为数组: %v", path, body["dnsRewriteDefaults"])
 		}
 	}
-	if code, body := call(h, "GET", "/api/openbox/profile/defaults?region=us", ""); code != 400 {
-		t.Fatalf("非法 region 应 400: %d %v", code, body)
+	if code, body := call(h, "GET", "/api/openbox/profile/defaults?region=us", ""); code != 200 || body["defaults"] == nil {
+		t.Fatalf("非法 region 应按 511 回落 cn: %d %v", code, body)
 	}
 }
 
@@ -210,7 +218,9 @@ func TestDefaultGroups(t *testing.T) {
 	if code != 200 {
 		t.Fatal(code, body)
 	}
-	if g, _ := body["groups"].([]any); len(g) != 2 {
+	// stub 只补一个内置直连,所以是「直连 + 所有-自动 + 所有-手动」;
+	// 真实核心还会补内置拒绝(见 TestWithRealCore)。
+	if g, _ := body["groups"].([]any); len(g) != 3 {
 		t.Fatalf("groups = %v", body["groups"])
 	}
 }
@@ -265,7 +275,7 @@ func TestWithRealCore(t *testing.T) {
 	for _, g := range body["groups"].([]any) {
 		ids[g.(map[string]any)["id"].(string)] = true
 	}
-	for _, id := range []string{"builtin-direct", "builtin-block", "auto"} {
+	for _, id := range []string{"builtin-direct", "builtin-block", "all-auto", "all-manual"} {
 		if !ids[id] {
 			t.Errorf("默认节点组缺少 %s: %v", id, ids)
 		}

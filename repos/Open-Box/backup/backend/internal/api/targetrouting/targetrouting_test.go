@@ -88,7 +88,7 @@ func q(kv ...string) string {
 func TestGetLookupShape(t *testing.T) {
 	mux := setup(t, fakeSrc{}, &memStore{list: lst()}, nil)
 	rec := call(mux, http.MethodGet, q("target", "www.netflix.com", "type", "domain", "original", "www.netflix.com"), "")
-	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-store" {
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "" {
 		t.Fatalf("状态 %d / %v", rec.Code, rec.Header())
 	}
 	m := decode(t, rec)
@@ -100,8 +100,17 @@ func TestGetLookupShape(t *testing.T) {
 	}
 	match := m["matches"].([]any)[0].(map[string]any)
 	if match["source"] != "policy" || match["policyId"] != "a" || match["type"] != "domain_suffix" ||
-		match["value"] != "netflix.com" || match["outbound"] != "美国" || match["removable"] != true {
+		match["value"] != "netflix.com" || match["removable"] != true {
 		t.Errorf("match = %v", match)
+	}
+	if _, has := match["outbound"]; has {
+		t.Errorf("511 手写规则命中不带 outbound: %v", match)
+	}
+	if _, has := m["incomplete"]; !has {
+		t.Errorf("511 响应应固定带 incomplete: %v", m)
+	}
+	if v, has := m["policyId"]; !has || v != nil {
+		t.Errorf("511 响应应固定带 policyId:null: %v", m)
 	}
 	add := m["addition"].(map[string]any)
 	if add["type"] != "domain" || add["value"] != "www.netflix.com" {
@@ -117,19 +126,14 @@ func TestGetLookupShape(t *testing.T) {
 func TestGetFirst(t *testing.T) {
 	mux := setup(t, fakeSrc{}, &memStore{list: lst()}, nil)
 	m := decode(t, call(mux, http.MethodGet, q("target", "a.netflix.com", "first", "1"), ""))
-	f, ok := m["first"].(map[string]any)
-	if !ok || f["policyId"] != "a" {
-		t.Errorf("first = %#v", m["first"])
-	}
-	if _, has := m["addition"]; has {
-		t.Errorf("first 模式不该带 addition")
+	if len(m) != 1 || m["name"] != "流媒体" {
+		t.Errorf("511 first 应只回 {name}: %#v", m)
 	}
 	m = decode(t, call(mux, http.MethodGet, q("target", "none.example", "first", "1"), ""))
-	if v, has := m["first"]; !has || v != nil {
-		t.Errorf("没命中 first 应是 null(键在): %#v has=%v", v, has)
+	if v, has := m["name"]; !has || v != nil || len(m) != 1 {
+		t.Errorf("没命中 first 应是 {name:null}: %#v", m)
 	}
 }
-
 func TestGetErrors(t *testing.T) {
 	mux := setup(t, fakeSrc{}, &memStore{list: lst()}, nil)
 	for _, target := range []string{q("target", "not valid", "type", "domain"), q("target", "", "type", "domain"), q("target", "a.com", "type", "weird")} {
@@ -142,8 +146,8 @@ func TestGetErrors(t *testing.T) {
 	if rec := call(mux, http.MethodGet, q("target", "a.com", "type", "domain"), ""); rec.Code != 503 {
 		t.Errorf("核心不可用应 503,得到 %d", rec.Code)
 	}
-	if rec := call(mux, http.MethodPut, q("target", "a.com"), "{}"); rec.Code != http.StatusMethodNotAllowed {
-		t.Errorf("PUT 应 405,得到 %d", rec.Code)
+	if rec := call(mux, http.MethodPut, q("target", "a.com"), "{}"); rec.Code != 400 {
+		t.Errorf("PUT 空体应 400 Invalid destination or routing policy,得到 %d", rec.Code)
 	}
 }
 
@@ -221,12 +225,12 @@ func TestDelete(t *testing.T) {
 	if got := ms.list[0].(map[string]any)["domainSuffix"].([]any); len(got) != 0 {
 		t.Errorf("没删掉: %v", got)
 	}
-	m = decode(t, call(mux, http.MethodDelete, "/api/openbox/profile/target-routing", body))
-	if m["applied"].(map[string]any)["skipped"] != "unchanged" {
-		t.Errorf("再删应 unchanged: %v", m["applied"])
+	rec := call(mux, http.MethodDelete, "/api/openbox/profile/target-routing", body)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "The routing rule has changed") {
+		t.Errorf("再删应 409 conflict: %d %s", rec.Code, rec.Body.String())
 	}
-	rec := call(mux, http.MethodDelete, "/api/openbox/profile/target-routing", `{"source":"ruleset","policyId":"a","type":"domain_suffix","value":"x.com"}`)
-	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "规则集") {
+	rec = call(mux, http.MethodDelete, "/api/openbox/profile/target-routing", `{"source":"ruleset","policyId":"a","type":"domain_suffix","value":"x.com"}`)
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "This rule cannot be deleted here") {
 		t.Errorf("规则集条目不能删: %d %s", rec.Code, rec.Body.String())
 	}
 }

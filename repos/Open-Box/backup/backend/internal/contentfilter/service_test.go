@@ -31,6 +31,8 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	e := &env{st: st, dir: filepath.Join(root, "cf"), pages: map[string]string{}}
 	n := 0
 	e.svc = &Service{
@@ -43,8 +45,10 @@ func newEnv(t *testing.T) *env {
 			}
 			return []byte(p), nil
 		},
-		Now:   func() time.Time { return time.Date(2026, 11, 4, 8, 0, 0, 0, time.UTC) },
-		NewID: func() string { n++; return fmt.Sprintf("cf%d", n) },
+		// 单测不依赖随包数据:默认集为空,才好在上面测「增删改查」本身。
+		Defaults: func() ([]Default, error) { return nil, nil },
+		Now:      func() time.Time { return time.Date(2026, 11, 4, 8, 0, 0, 0, time.UTC) },
+		NewID:    func() string { n++; return fmt.Sprintf("cf%d", n) },
 	}
 	return e
 }
@@ -145,9 +149,9 @@ func TestSaveErrors(t *testing.T) {
 		{"参数类型不对", SaveInput{Name: "a", Dialect: "surge", Text: &ok, Arguments: map[string]any{"k": []any{1}}}, isInput},
 		{"参数名带花括号", SaveInput{Name: "a", Dialect: "surge", Text: &ok, Arguments: map[string]any{"{k}": "v"}}, isInput},
 		{"不存在的 id", SaveInput{ID: "nope", Name: "a", Dialect: "surge", Text: &ok}, func(err error) bool { return errors.Is(err, ErrNotFound) }},
-		{"抓取失败原样传出", SaveInput{Name: "a", Dialect: "surge", SourceURL: "https://down/x"}, func(err error) bool {
-			var fe *rulelist.FetchError
-			return errors.As(err, &fe)
+		{"抓取失败", SaveInput{Name: "a", Dialect: "surge", SourceURL: "https://down/x"}, func(err error) bool {
+			var ie *InputError
+			return errors.As(err, &ie) && strings.Contains(ie.Msg, "source_fetch_failed")
 		}},
 	}
 	for _, c := range cases {
@@ -174,8 +178,11 @@ func TestMaxSets(t *testing.T) {
 	if _, err := e.svc.Save(ctx(), SaveInput{Name: "n", Dialect: "surge", Text: &ok}); !isInput(err) {
 		t.Fatalf("超过上限应 400: %v", err)
 	}
-	if ents, _ := os.ReadDir(e.dir); len(ents) != MaxSets*2 { // 每份 .txt + .json
-		t.Fatalf("被拒的新建不该留下孤儿文件: %d", len(ents))
+	if ents, _ := os.ReadDir(e.dir); len(ents) != 0 { // 文本和规则都在库里,不再落文件
+		t.Fatalf("不该再写 <Dir> 文件: %d", len(ents))
+	}
+	if l, _ := e.svc.List(ctx()); len(l.Sets) != MaxSets {
+		t.Fatalf("被拒的新建不该留下半份数据: %d", len(l.Sets))
 	}
 }
 
@@ -212,11 +219,15 @@ func TestEnableDeleteAndDigest(t *testing.T) {
 	if err != nil || len(l.Sets) != 1 || l.SHA256 != onlyA {
 		t.Fatalf("%+v %v", l, err)
 	}
-	if _, err := os.Stat(e.svc.textPath("cf2")); !os.IsNotExist(err) {
+	if _, err := e.svc.Source(ctx(), "cf2"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("删除应连文本一起删")
 	}
-	if _, err := e.svc.Delete(ctx(), "cf2"); !errors.Is(err, ErrNotFound) {
-		t.Fatal("重复删除应 404")
+	var rows []map[string]any
+	if _, err := e.st.Load(fileName, &rows); err != nil || len(rows) != 1 {
+		t.Fatalf("库里应只剩一份: %v %v", rows, err)
+	}
+	if l, err := e.svc.Delete(ctx(), "cf2"); err != nil || len(l.Sets) != 1 {
+		t.Fatalf("重复删除应幂等返回当前列表: %+v %v", l, err)
 	}
 	if _, err := e.svc.SetEnabled(ctx(), "../x", true); !errors.Is(err, ErrNotFound) {
 		t.Fatal("坏 id 应 404")

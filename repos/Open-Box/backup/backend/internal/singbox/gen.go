@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/core"
+	"github.com/timeflysoon/Open-Box/backend/internal/entrybypass"
 	"github.com/timeflysoon/Open-Box/backend/internal/store"
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
@@ -45,8 +46,18 @@ type (
 
 // System 提供和这台机器有关的输入;测试里换成固定值。
 type System struct {
-	Resolvers    func() []string // 系统 DNS(给直连解析用),没有就空
-	LocalSubnets func() []string // 本机局域网网段(tun 排除用)
+	Resolvers    func() []string          // 系统 DNS(给直连解析用),没有就空
+	LocalSubnets func() []string          // 本机局域网网段(tun 排除用)
+	LANIfaces    func() ([]string, error) // 局域网口(入口 nft 的 iifname),没有就空
+	// DirectAnswerFlag 报告内核的直连应答开关文件是否存在。存在时内核会往 direct_answered4/6
+	// 两个集合里写地址,入口 nft 才需要给这些地址写规则。
+	DirectAnswerFlag func() bool
+	// EntryNft 生成入口旁路 nft 的正文;由 main 注入 mihomo 的实现(两个内核共用同一份,
+	// 见 entrynft.go)。nil = 不生成(预览等不落盘的路径)。
+	EntryNft EntryNftFunc
+	// ResolveDirectCIDRs 在生成前解析节点/订阅域名的直连 IP(CIDR 列表),结果作为 directHostCidrs
+	// 交给 core(上游 resolveHostsToCidrs)。nil = 不解析。
+	ResolveDirectCIDRs func(ctx context.Context, nodes, subs []any) []string
 }
 
 // Options 是装配用的路径和平台。
@@ -68,6 +79,8 @@ type Generator struct {
 	sys      System
 	opt      Options
 	filter   FilterSource
+	// selections 返回正在运行的内核里各 selector 组此刻选中的出站({组: 出站});nil / 返回 nil = 按档案默认装配。
+	selections func(ctx context.Context) map[string]any
 }
 
 // FilterSource 提供域名过滤的产物(*dnsfilter.Service 满足)。
@@ -81,6 +94,15 @@ type FilterSource interface {
 // WithFilter 接上域名过滤的产物来源;不接就不传 dnsFilter(档案里开了过滤也当作没生效)。返回 g 方便链式调用。
 func (g *Generator) WithFilter(f FilterSource) *Generator {
 	g.filter = f
+	return g
+}
+
+// WithSelections 接上「内核此刻的选择」。生成配置时 core 要知道每个站点集此刻走直连还是走代理,
+// 才能把 DNS 解析方向(热切换开关 obflip-*、解析器)和连接方向对齐;不接就按档案里的默认出口算,
+// 用户在代理页改过选择之后,DNS 会继续按默认(多半是直连)解析,境外域名拿到被污染的真实地址。
+// f 返回 nil(内核没在跑等)时同样退回默认。返回 g 方便链式调用。
+func (g *Generator) WithSelections(f func(ctx context.Context) map[string]any) *Generator {
+	g.selections = f
 	return g
 }
 
@@ -120,10 +142,41 @@ type Built struct {
 	DNSRuleOwners any            `json:"dnsRuleOwners"`
 	DirectHosts   any            `json:"directHosts"`
 	Failover      any            `json:"failover"`
+	// Entry 是入口旁路的 nft 正文(落盘到 etc/entry-bypass.nft);空串 = 这份配置不需要。
+	Entry string `json:"-"`
 	// FlipFlags 是 core 随配置给出的热切换开关状态(开关 tag → 此刻是否不是直连);core 没给(旧版本)时为 nil。
-	FlipFlags     map[string]bool `json:"flipFlags"`
-	NodeCount     int             `json:"-"`
-	ProfileSecret string          `json:"-"`
+	FlipFlags map[string]bool `json:"flipFlags"`
+	// BypassPlan 是 core 算出的入口旁路计划(还想放行哪些站点集、前面哪些规则会抢地址);core 没给(旧版本)时为 nil。
+	BypassPlan any `json:"nativeBypassPlan"`
+	// FakeIPPools 是此刻生效的 FakeIP 占位池(core 按档案算好;旧版本没有时退回上游的两个固定值)。
+	FakeIPPools []string `json:"fakeIpPools"`
+	// Builtin 是内置直连 / 拒绝两组的名字(core 算的)。客户端模板要用它给出 bundle 的 directTag
+	// (上游 v0.1.462 的 builtinTags(groups).direct 同位物)。
+	Builtin BuiltinTags `json:"builtin"`
+	// Bypass 是上面那份计划解码、扣完地址之后的结论,由部署流程用随包规则库算出来(Files.ResolveBypass)。
+	Bypass        *entrybypass.EntryBypass `json:"-"`
+	NodeCount     int                      `json:"-"`
+	ProfileSecret string                   `json:"-"`
+	// Nodes / Subscriptions 是这次生成用到的节点与订阅(上游 deployConfig 的 nodes / subscriptions):
+	// 校验失败时 describeConfigError 用它们把内核的编号报错说成「节点「X」，订阅「Y」」。
+	Nodes         []any `json:"-"`
+	Subscriptions []any `json:"-"`
+	// Profile / Groups / Selections 是这次生成用的输入:部署时算 config.meta.json 的 firstLayer 用,不落盘。
+	Profile    map[string]any `json:"-"`
+	Groups     []any          `json:"-"`
+	Selections map[string]any `json:"-"`
+	// PolicyMembers 是兜底 selector 此刻的成员(上游 sing-box config.meta.json 的 dnsPolicyMembers)。
+	PolicyMembers []string `json:"-"`
+	// FlipNames / FlipBypassCandidates 是 core configDetailed 随配置给出的热切换元数据输入
+	// (策略名→obflip-* tag、入口旁路 geoip-* 候选),上游 sing-box config.meta.json 的 flip 段用。
+	FlipNames            map[string]string `json:"-"`
+	FlipBypassCandidates []string          `json:"-"`
+	// LocalSubnets / SystemDNS 是这次生成时交给 core 的本机网段 / 系统 DNS(上游 buildInputs 用)。
+	LocalSubnets []string `json:"-"`
+	SystemDNS    []string `json:"-"`
+	// FirstLayer 是这次部署要写进 config.meta.json 的 firstLayer(除 DNS 转发那 7 个键之外的部分),
+	// 由 kernelgen 生成后算好;部署流程在 DNS 接管之后合并写盘。nil = 不算。
+	FirstLayer map[string]any `json:"-"`
 	// ListIssues:规则集链接没处理好的(tag → 原因),只有 ListedBuilder 会填;部署据此把原因写给用户。
 	ListIssues     map[string]string `json:"-"`
 	rawConfigBytes []byte
@@ -136,6 +189,10 @@ func (b *Built) JSON() ([]byte, error) {
 	}
 	return json.Marshal(b.Config)
 }
+
+// InvalidateRaw 让下次 JSON() 按 Config 重新序列化。部署后处理改过 Config 之后必须调用,
+// 否则会写出 core 的原始字节(rawConfigBytes),改动静默丢失。
+func (b *Built) InvalidateRaw() { b.rawConfigBytes = nil }
 
 // ClashSecret 取(没有就生成并保存)内核控制接口的密钥。双内核切换的预检与装配也要用它。
 func (g *Generator) ClashSecret() (string, error) { return g.clashSecret() }
@@ -197,11 +254,11 @@ func chainNodes(profile map[string]any) []any {
 		if name == "" || strings.TrimSpace(link) == "" || up == "" {
 			continue
 		}
-		res, err := sub.Parse([]byte(link))
-		if err != nil || len(res.Nodes) == 0 {
+		n0, err := sub.ParseChainNode(link)
+		if err != nil || n0 == nil {
 			continue
 		}
-		n, err := toMap(res.Nodes[0])
+		n, err := toMap(*n0)
 		if err != nil {
 			continue
 		}
@@ -224,6 +281,9 @@ type Override struct {
 	// RuleLists 非 nil:传给 core 的 ruleLists(规则集链接编出了域名 / IP 哪几份),core 据此决定引用哪几份 .srs。
 	// 不传时 core 对每个链接只引用 list-<hash> 一份。
 	RuleLists map[string]ListShape
+	// ProfilePatch 非 nil:先盖在档案上再交给 core(部署降级用,比如 {"tun": {"autoRedirect": false}})。
+	// 只能改标量 / 整块替换,DNS 过滤、节点、订阅这些照常从档案取。
+	ProfilePatch map[string]any
 }
 
 // PreviewOverride 把一份预览出来的节点(还没保存的订阅)变成 Override。
@@ -242,11 +302,11 @@ func PreviewOverride(nodes []sub.Node, nodeDNS map[string]any, name string) (*Ov
 
 // ChainOverride 把一条链式代理(分享链接 + 上游)变成只含它的 Override;链接解析不了返回错误。
 func ChainOverride(tag, link, upstream string) (*Override, error) {
-	res, err := sub.Parse([]byte(link))
-	if err != nil || len(res.Nodes) == 0 {
+	n0, err := sub.ParseChainNode(link)
+	if err != nil || n0 == nil {
 		return nil, errors.New("链式代理的链接解析不了")
 	}
-	n, err := toMap(res.Nodes[0])
+	n, err := toMap(*n0)
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +369,7 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 	for k, v := range prof {
 		p[k] = v
 	}
+	MergePatch(p, o.profilePatch())
 	p["clashApiSecret"] = secret
 	var filterArt map[string]any
 	var filterKey string
@@ -345,19 +406,36 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 	if g.sys.LocalSubnets != nil {
 		subnets = g.sys.LocalSubnets()
 	}
+	selections := map[string]any{}
+	if g.selections != nil {
+		if live := g.selections(ctx); live != nil {
+			selections = live
+		}
+	}
+	directHostCidrs := []any{}
+	if g.sys.ResolveDirectCIDRs != nil {
+		if v, ok := prof["directForNodes"].(bool); !ok || v {
+			if cidrs := g.sys.ResolveDirectCIDRs(ctx, nodes, subList); len(cidrs) > 0 {
+				directHostCidrs = strs(cidrs)
+			}
+		}
+	}
 	args := map[string]any{
-		"platform":      g.opt.Platform,
-		"cacheFilePath": g.opt.CacheFile,
-		"rulesetDir":    g.opt.RulesetDir,
-		"tlsCert":       map[string]any{"certPath": g.opt.CertPath, "keyPath": g.opt.KeyPath},
-		"selections":    map[string]any{},
-		"nodes":         nodes,
-		"userGroups":    groups,
-		"subscriptions": subList,
-		"profile":       p,
-		"systemDns":     strs(resolvers),
-		"localSubnets":  strs(subnets),
-		"chainNodes":    chains,
+		"platform":        g.opt.Platform,
+		"directHostCidrs": directHostCidrs,
+		"cacheFilePath":   g.opt.CacheFile,
+		"rulesetDir":      g.opt.RulesetDir,
+		"tlsCert":         map[string]any{"certPath": g.opt.CertPath, "keyPath": g.opt.KeyPath},
+		"selections":      selections,
+		"nodes":           nodes,
+		"userGroups":      groups,
+		"subscriptions":   subsForCore(subList),
+		"profile":         p,
+		"systemDns":       strs(resolvers),
+		"localSubnets":    strs(subnets),
+		// 订阅加速域名(上游 v0.1.509 写死的三条):route 直连 + dns 直连解析。462 没有,511 有。
+		"ghfastDirect": true,
+		"chainNodes":   chains,
 	}
 	if o != nil && o.RuleLists != nil {
 		args["ruleLists"] = o.RuleLists
@@ -366,19 +444,66 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 		args["dnsFilter"], args["filterExpectedKey"] = filterArt, filterKey
 	}
 	var res struct {
-		Config        json.RawMessage `json:"config"`
-		DNSRuleOwners any             `json:"dnsRuleOwners"`
-		DirectHosts   any             `json:"directHosts"`
-		Failover      any             `json:"failover"`
-		FlipFlags     map[string]bool `json:"flipFlags"`
+		Config               json.RawMessage   `json:"config"`
+		DNSRuleOwners        any               `json:"dnsRuleOwners"`
+		DirectHosts          any               `json:"directHosts"`
+		Failover             any               `json:"failover"`
+		FlipFlags            map[string]bool   `json:"flipFlags"`
+		BypassPlan           any               `json:"nativeBypassPlan"`
+		FakeIPPools          []string          `json:"fakeIpPools"`
+		Builtin              BuiltinTags       `json:"builtin"`
+		FlipNames            map[string]string `json:"flipNames"`
+		FlipBypassCandidates []string          `json:"flipBypassCandidates"`
 	}
 	if err := g.core.CallInto(ctx, "configDetailed", []any{args}, &res); err != nil {
 		return nil, err
 	}
+	flipNames := res.FlipNames
+	if flipNames == nil {
+		flipNames = map[string]string{}
+	}
+	flipCandidates := res.FlipBypassCandidates
+	if flipCandidates == nil {
+		flipCandidates = []string{}
+	}
+	localSubnets := append([]string{}, subnets...)
+	systemDNS := append([]string{}, resolvers...)
 	b := &Built{DNSRuleOwners: res.DNSRuleOwners, DirectHosts: res.DirectHosts, Failover: res.Failover, FlipFlags: res.FlipFlags,
-		NodeCount: len(nodes), ProfileSecret: secret, rawConfigBytes: []byte(res.Config)}
+		BypassPlan: res.BypassPlan, FakeIPPools: res.FakeIPPools, Builtin: res.Builtin,
+		FlipNames: flipNames, FlipBypassCandidates: flipCandidates,
+		LocalSubnets: localSubnets, SystemDNS: systemDNS,
+		NodeCount: len(nodes), ProfileSecret: secret, rawConfigBytes: []byte(res.Config),
+		Nodes: nodes, Subscriptions: subList,
+		Profile: prof, Groups: groups, Selections: selections}
 	if err := json.Unmarshal(res.Config, &b.Config); err != nil {
 		return nil, fmt.Errorf("核心返回的配置不是 JSON 对象: %w", err)
+	}
+	// 入口旁路(etc/entry-bypass.nft):端口放行与不进内核的终端。
+	// 这一步以前完全没有——sing-box 下「进内核前放行端口」因此是个只写进档案、没有实现的开关。
+	if g.sys.EntryNft != nil {
+		var lanIfaces []string
+		if g.sys.LANIfaces != nil {
+			lanIfaces, err = g.sys.LANIfaces()
+			if err != nil {
+				return nil, fmt.Errorf("读取局域网接口失败: %w", err)
+			}
+		}
+		// 直连应答放行:上游 system/deploy.mjs 传的是 directAnswered: autoRedirect——只要有 nft
+		// 重定向就建这两个带超时的集合(集合空着时规则不命中,等于没有)。以前这里只看
+		// DirectAnswerFlag 那个文件,而没有任何代码创建它,于是集合从来不建、直连站点的真实
+		// 地址也就从来不会被入口放行。保留 flag 作为「内核支持」的额外信号。
+		directAnswered := cfgAutoRedirect(b.Config)
+		if !directAnswered && g.sys.DirectAnswerFlag != nil {
+			directAnswered = g.sys.DirectAnswerFlag()
+		}
+		entry, eerr := g.sys.EntryNft(EntryNftRequest{
+			Profile: prof, Config: b.Config, LANIfaces: lanIfaces,
+			DirectAnswered: directAnswered, FakeIPPools: b.FakeIPPools, Builtin: res.Builtin,
+		})
+		if eerr != nil {
+			return nil, eerr
+		}
+		b.Entry = entry
 	}
 	return b, nil
 }
@@ -423,4 +548,51 @@ func Redacted(cfg map[string]any) map[string]any {
 		out["experimental"] = e
 	}
 	return out
+}
+
+// cfgAutoRedirect 报告这份配置的 tun 入站是不是 auto_redirect(有 nft 重定向)。
+func cfgAutoRedirect(cfg map[string]any) bool {
+	inbounds, _ := cfg["inbounds"].([]any)
+	for _, o := range inbounds {
+		m, _ := o.(map[string]any)
+		if m == nil || m["type"] != "tun" {
+			continue
+		}
+		on, _ := m["auto_redirect"].(bool)
+		return on
+	}
+	return false
+}
+
+// profilePatch 是 Override 上要盖进档案的那几项;没有 Override 时为空。
+func (o *Override) profilePatch() map[string]any {
+	if o == nil {
+		return nil
+	}
+	return o.ProfilePatch
+}
+
+// MergePatch 把 patch 逐层盖进 dst(只处理 map[string]any 这一层嵌套;整块替换也行)。
+// 例如 {"tun": {"autoRedirect": false}} 只改 tun 的那个键,不会把 tun 的其它设置抹掉。
+//
+// 导出是因为 auto_redirect 降级要重新生成配置,kernelgen 那条(mihomo.yaml)也得按同一规则盖补丁
+// —— 两份配置的 tun 段是同一个形状,没必要各写一份合并逻辑。
+func MergePatch(dst, patch map[string]any) {
+	for k, v := range patch {
+		sub, ok := v.(map[string]any)
+		if !ok {
+			dst[k] = v
+			continue
+		}
+		cur, ok := dst[k].(map[string]any)
+		if !ok {
+			cur = map[string]any{}
+		}
+		merged := make(map[string]any, len(cur)+len(sub))
+		for kk, vv := range cur {
+			merged[kk] = vv
+		}
+		MergePatch(merged, sub)
+		dst[k] = merged
+	}
 }

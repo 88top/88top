@@ -1,0 +1,963 @@
+# 对上游的真机比对结论(v0.1.462 / v0.1.509 / 自研)
+
+本文件是从 `HANDOFF.md` 第八·五~八·十一节及其后两节**原样迁出**的内容:真机比对得到的上游行为、已修的偏差与取证依据。
+写代码前先看相关一节,别再凭 462 的 Node 明文猜 509 的行为。
+
+注意:
+- **2026-12-14 校正**:静态键集/清单的非例外差集为 **0**；但真机行为复核发现部署路径仍有差异，不能据此写成“全面对齐”。订阅分享已对齐，部署盯防/熔断仍按本文件末尾「2026-12-14」节和 `STATUS.md` 为准。
+- 迁出时**没有逐条核对是否已被后续提交处理**。其中「待决策 / 仍未对齐 / 留给维护者」一类表述,以 `git log` 与 `STATUS.md` 的待办为准,不代表现状。
+- 规则与例外以 `ALIGNMENT.md` 为准,这里只放观察到的事实。
+- 下一步是逐节瘦身:只留「结论 + 依据」,删掉过程叙述。
+
+# 八·五、真机比对结论(2026-12-09:v0.1.462 / v0.1.509 / 自研)
+
+方法:154 条路径 × GET/POST/PUT/DELETE/PATCH × 有无会话 = 924 格,三台机各打一遍,只比状态码;
+已登录 GET 另比响应体。脚本与原始结果在 `E:/Projects/_probe3`(`probe_matrix.py` / `matrix.json`)。
+
+**462 vs 509**:924 格里 34 格不同,**全部**落在「静态回落 / 守卫 / 路由存在性」上,业务路由零差异。
+已登录 GET 的 154 条路径状态码与响应体**逐条相同**。
+
+**自研 vs 509**:0 处真差异(唯一一格是 .5 被连续错密打成 `429 ACCESS_LOCKED`,自研同样有限流)。
+
+以下是 509 的实际行为,写代码前先看这一段,别再凭 462 的 Node 明文猜:
+
+- 路由层方法不匹配 = **404 纯文本** `404 page not found\n`(19 字节、无 `Allow`),不是 405。
+- 守卫只拦 `/api/` 前缀:`/api` 本身全方法通(回落入口页)。豁免集合只有 health / status / setup。
+- 静态回落是**无条件**的:缺失资源、非 GET 方法、`/sub/<token>` 非 GET 全回 200 + index.html(462 是 404)。
+  例外是显式 `/index.html`:GET 与 PUT/DELETE/PATCH 都 **301 到 `/`**(查询串保留),只有 POST 回 200。
+- `POST /api/auth/login` 空体 / 坏 JSON = 401 `ACCESS_PASSWORD_INVALID`(当空密码试一次、计入失败次数),不是 400。
+- `POST /client/v1/{rid}/pair`(与 `share/{sid}/pair`)空体 = 404 `{"error":"unpaired"}`:先认路由器,再管请求体。
+- 非 POST 的 `/api/auth/change-password` 落到路由层 = 404 纯文本(509 的 auth 组不在会话中间件下,改密由处理函数自查)。
+- `client-config/file` 与 `client-app/egress-country` 是 **POST-only**,GET 回 404 是正常,不是路径不存在。
+- `POST client-app/share-codes`:请求体任何问题(空体 / 坏 JSON / `links` 非对象 / **超 64 KiB**)一律
+  400 `{"error":"links required"}`,不区分原因、不回 413;**没有条数上限**(65 条、1000 条都 200)。
+  `rotate` 不存在的服务器 = 404 `{"error":"not found"}`。
+- `/api/controller*` 代理失败 = 502 `{"message":"<底层错误原文>"}`(462 明文是 `t.status(502).json({message:l.message})`)。
+  内核没起时前端会刷出一片 502,属正常。
+
+**egress 自动探测**:509 面板 09:25 启动、`at` 是 09:26 → `isDue` 为真时启动后等 60s 补跑一次
+(`NewTimer` 常量 `0xdf8475800` = 60s,已反汇编确认)。之后只读轮询 72 分钟 `at` 未动,后台 ticker 周期
+(`+0x2a0` 字段)没取到常量 → **间隔未确认,不实现后台循环**,只保留 POST 触发即刷新(与 462 相同)。
+
+**egress 周期:查清了,是「没有周期」(2026-12-09 收尾)**。给 `_dis509` 加了 `--callers=<地址>`(扫 .text 里
+所有 CALL 到该地址的指令并标出所属函数)与 `--leas=<地址>`(扫 LEA 取方法值 / 函数指针的位置),扫出 509 里
+**全部 14 处 `time.NewTicker`** 调用点:corewatch.Run、probe.waitListening、bandwidth.Loop、
+subs.Scheduler.Run、singbox.FlipSyncer.Run、dnsqlog.flushLoop、latencyhistory.Collect、
+nodequality.Run(×2)、routetest.confirmEstablished、sysres.Start.func1、traffic.Collector.Run、
+update.Scheduler.Run、main.newApp.func159.2。**没有一处碰 clientapp / egress**;`DetectEgressCountry` 的直接
+调用者是 0 个(只有 `api/clientapp.Register` 用 `-fm` 方法值挂成 HTTP 处理函数),`cachedEgress` 的唯一调用者
+是 `(*Service).Info`。→ 509 的 `egressCountry.at` **只由 `GET/POST /api/openbox/client-app/egress-country`
+按需推进**,没有后台循环;`+0x2a0` 那个「周期字段」在 509 里不存在赋值点。
+**只读轮询 128 次 / 3 小时 0 分(`egress_at.log`,1796790528→1796801346)`at` 恒为 1796790508990 不变**,两路对上。
+main 的形态(egress.go 只在 DetectEgressCountry 里写 At)与之一致,**不需要实现后台循环**。
+仍缺的是 509 的「启动后 60s 补跑一次」:main 没有这个启动补跑(`60s` 的 NewTimer 在 main 里没有对应物)。
+补跑时 `isDue` 的判定口径没取到(只有时间戳巧合 + 常量两条证据),**先不做,标疑问**。
+
+**FakeIP(sing-box 侧全部实测,2026-12-09)**:
+- 同一份档案(FakeIP 开、网段留空)`.5` 与 `.6` 产物一致:`dns.servers` 有
+  `{"type":"fakeip","tag":"dns-fakeip","inet4_range":"198.19.0.0/16"}`,14 条带 `dns-fakeip` 的逻辑规则,
+  `experimental.cache_file.path` 形如 `…/cache.db.fakeip-198_19_0_0_16_fc00___18` 且 `store_fakeip:true`。
+- 网段跟着档案走:`/15` → `inet4_range` 与 cache 文件名一起变(`…_15_…`),`198.20.0.0/16` → `…/16` 且文件名换。
+- 关 FakeIP:`cache.db`、`store_fakeip:false`、没有 fakeip server / 规则;路由规则条数不变(43)。
+- 保存只存档案(200,24ms),产物不动,`pendingRestart.details=["dns_fakeip"]`;`POST /deploy`(200,10.8s)才生效。
+- 非法网段(`/14`、`/25`、IPv6、`abc`、无掩码)一律 400 +
+  `dns.fakeIpRange 只能是掩码 /15~/24 的 IPv4 网段(例如 198.20.0.0/16),留空用内核默认`;留空存 `''`。
+  前端 `dnsFakeIpRangeInvalid` 三语与上游逐字相同(相关 17 键三语全一致)。
+- **mihomo 侧修了一个 bug**:`fake-ip-range` 原来写死 `198.18.0.1/16`,档案 `dns.fakeIpRange` 在 mihomo 下等于无效
+  (真机 `.6` 设 `198.20.0.0/16` 后产物仍是 `198.18.0.1/16`)。按上游反汇编
+  `internal/kernel.MihomoFakeIPRangeOption`(`%s/%d` + 网络地址 +1,失败回落字面量)改成
+  `mihomoFakeIPRange()`;测试 `TestMihomoFakeIPRangeFollowsProfile`(11 例)、
+  `TestBuildDNSConfigUsesProfileFakeIPRange`。**mihomo 的 FakeIP 开/关与 DNS 联动仍只验了网段,没逐项比产物**。
+
+**导入码**:代码与后端测试都是 `v=2&p=<nonce>`(`clientfile.go`),`.5` 弹窗读到
+`v=2&r=…&n=…&lan=192.168.2.5&port=3036&p=2f0a85…`。`.6` 弹窗显示 `v=1&t=undefined&k=undefined` 是因为设备上跑的是
+`built_at 2026-12-08T14:19:57Z` 的包,早于修复提交 `1bfe4e19`(2026-12-09 10:41)—— **属构建产物过期,代码已对**;
+顺手删掉了 `clientfile.go` 里那段说「v=1 带 t/k」的自相矛盾注释。
+
+**regions 逐键对照(`GET /client/v1/{rid}/regions`,测速设置没有面板卡片,只能用这个接口比)**:
+`testSettings` **完全一致**;`testSites`、`nodes`、`groups` 结构一致。差异三处:
+1. `server` 段形状不同 —— 509 是 `{name, region:"CN", regionAuto:true, icon:"", iconSvg:"", regionSvg:"<embedded 国旗 svg>"}`,
+   main 是 `{serverInfo:{}, detectedRegion:"US"}`。**main 这边是照 client-app/info 的 serverInfo 猜的,口径不对**。
+   要补 `regionSvg` 得从面板 dist 的 `assets/<cc>-<hash>.svg` 取(509 就是这么发的:59 个国旗文件,
+   main 的 `panel/src/assets/flags` 只有 53 个),实现前先定「国旗 SVG 从哪来、缺的 6 面怎么补」。
+2. `groups[].rules` 509 **多一条 LAN 网段直连** `{"type":"ipcidr","value":"192.168.2.0/24"}`(每个分组第 0 条)。
+3. `version` 是 groups 的摘要,不同属正常;`background` 是状态(没设背景图就是 null)。
+
+**共享码(在自研机 .6 上实测,项 4)**:档案加一台 `{"id":"s1","name":"测试共享","protocol":"mixed","port":7080}` →
+`POST /api/openbox/client-app/share-codes` 200 `{"s1":{pairCode:"<4 位>", gen:"0000000000000001", sealed:"{kdf:{alg:pbkdf2-sha256,iterations:200000,salt:…},data:…}"}}`;
+`GET regions` 的 `nodes` 变成 `[{"id":"s1","name":"测试共享","g":"0000000000000001"}]`;
+`POST …/share-codes/s1/rotate` 200 `{pairCode:"<换了一个>", gen:"0000000000000002", server:{…}, applied:"saved"}`。
+取回 `GET /client/v1/share?sid=s1&g=<代数>` 在设备上两代都 404 —— 仍是旧包(`state.Config` 与 `Shares` 的
+写入口径在 `2026-12-08` 那版之后改过),仓库里的 `public_e2e_test.go` 覆盖了 200/404 两条路径。测完已恢复
+`servers:[]` 并 `POST /deploy`(200 `{"ok":true,"stage":"running"}`,`pendingRestart` 回到 false)。
+**三语显示**由键集核对覆盖:share* 相关键三语与上游零差异。
+
+**三语键集重算(期望集 = 上游 − A/C/D/G + E)**:上游 2491 键 / main 2468 键 / 期望集 2414。
+- 上游有 main 缺 **58**:`quality{Health,NodeDownload,Status,ColTime}`(4)、`nodeTip*`(9)、`nodeUnlock*`(16)、
+  `icon{Igoutu,Iconify,Custom}*` 等图标库 26、`customDnsAdd`(G 类,多 DNS 列表整体不做)、`unitSecond`、`chainProxyEmptyHintSuffix`(B 类,有意不引用)。
+- main 有上游无 **1**:`uptimeUnderMinute`(上游只有 `kernelUptimeLabel`,不足 1 分钟没有专门文案)—— 这是 main 自有键。
+- 共有但值不同 **2**:`subscriptionEmptyHint`、`chainProxyEmptyHint`,**都是 B 类**(main 有意不显示「安格超市」链接)。
+（2026-12-10 之后:`chainProxyEmptyHintSuffix` 按 B 类保留、只是不引用,不再算缺;`customDnsAdd` 归入 G(添加自定义 DNS / 备用 DNS 整体不做),按前缀从缺失中剔除。当前差集以 `verify-i18n.py` 的输出为准。）
+除掉 B 类后**值差异为 0**。那 57 个缺失键对应**两整套上游功能**,不是接口小缺口:
+节点评分/解锁检测(`node-quality/scores` 与概览节点卡片的评分/解锁/风险 tab)、图标库在线搜索
+(`icons/custom` + igoutu/iconify)。**都不属 A/C/D/E,按口径该对齐;量级是两个子系统。此项已于后续处理:节点评分/解锁/图标库已补齐,当前非例外差集 0(见 `STATUS.md`)。**
+
+**同期发现、已实测但没实施的 core 差异**(sing-box 产物 byte 级):509 的 `route.rules` 45 条、main 43 条,差的正是:
+1. `{"action":"reject","ip_cidr":["198.18.0.0/16","2001:2:0:8000::/49"]}`,位置:tun 防回环 reject 之后、
+   `ip_is_private` 之前;档案里搜不到这两个网段 → 上游写死。
+2. `{"domain":["ghfast.top","gh-proxy.com","gh.llkk.cc"],"outbound":"直连"}`,位置:「订阅和节点站点直连」那条之后、
+   站点集之前;DNS 侧对应 `{"domain":[…同上…],"server":"dns-direct"}`,位置:`obnode-direct` 那条之后。
+**当时没实施的原因**:core 的 `testdata/route_golden.json`(1000 条)与 `dns_golden.json` 是 462 的 JS 生成的金标准,
+插这两条规则会让 route 金标准**整批**不一致;按既有做法只能加「跳过判定」,那等于把 1000 条 route 回归全部跳过,
+代价不可接受。要动就得先定「金标准要不要按 509 重建」——**已定并按 511 处理:reject 网段、ghfast 直连、domain_resolver 均已纳入,见 `STATUS.md` 待办 2。**
+另外 `.5` 的 DNS 比 main 多一条 `dns-rewrite` 规则(googleapis.cn/google.cn),那是**档案状态**差异
+(`.5` 的 `dns.rewrite = {initialized:1, rules:[2 条默认]}`、`.6` 是 `{enabled:false, initialized:0, rules:[]}`),
+不是代码差异;上游首次运行会种两条默认重写规则,main 的默认档案没种 —— 这条单列。
+
+**双内核真机**(自研机实切):`kernel/switch` 两向都成功,mihomo 产物过 `mihomo -t`。
+E 类「不进 FakeIP 的域名」**只在 mihomo 生效**(出现在 `fake-ip-filter` 头部);sing-box 的 `config.json`
+里一条都没有 —— `core/internal/routing/dns.go` 没有 fakeIpFilter 概念。**口径已定:sing-box 不渲染 fake-ip-filter,属例外 E,不是缺口。**
+四条回归测试落点:节点端口 sing-box = `core/internal/config/nodeport_e2e_test.go` 的 `TestNodePortsEndToEnd`
+(入站 + inbound 路由规则 + 排在 `action:sniff` 之后),mihomo = `backend/internal/mihomo/buildconfig_test.go` 的
+`TestBuildConfigNodePortsEndToEnd`(listeners 段);fakeIpFilter sing-box = 新增
+`core/internal/config/fakeipfilter_singbox_test.go` 两条(产物里一条都不出现 / 开关两份 config 逐字节相同),
+mihomo = `fakeipfilter_test.go`(黑/白/规则三模式 + 顺序 + 去重)。前端置灰在
+`panel/src/components/dns/DnsFakeIpFilterCard.vue` 的 `notMihomo`(内核是 sing-box 时整卡 inert)。
+
+
+
+**发布流水线的 arm64 规则库编译**(Release (backend) #48,`c12ffce`):Package (amd64) 绿、Package (arm64) 红,
+失败在 `Build package` 的最后一句「找不到可执行的 sing-box,也没有可用的内核源码」。链路是这样:
+1. arm64 任务命中内核二进制缓存(`sing-box-<指纹>`,指纹含 arch,所以复用的是 arm64 ELF),`reuse_kernel`
+   直接拷走、**不解源码**;
+2. 规则库那一步要跑 `sing-box rule-set compile`,需要一个**本机能执行**的 sing-box。x86 runner 跑不了
+   arm64 二进制,脚本按设计退回「用内核源码现编一个本机的」;
+3. 可源码根本没解包 → 两个来源同时为空 → die。amd64 之所以绿,只是那份二进制在 runner 上直接能跑。
+
+修两处:
+- `backend/packaging/build-kernels.sh`:`reuse_kernel sing-box` 命中后试跑一次 `$OUT/sing-box version`
+  (不是看权限位),跑不了就 `prepare_singbox_tree` —— **只解包不编译**,把「编本机版」留给规则库那步。
+- `backend/packaging/build-geodata.sh`:把「找可执行 sing-box / 编本机版」整段从「取源码」之前挪到
+  **geodata 缓存判断之后**。缓存命中时(`REF` 相同、`.srs` ≥1000 份)本来就不需要 sing-box,
+  原来却先 die 在找内核上,多了一层没必要的失败面。
+
+本地实测(Windows/amd64 上跑 arm64 目标,等价于 CI 的交叉场景):第一次 `build-kernels.sh arm64 … sing-box`
+19s 命中复用并打出「复用的 sing-box(arm64)在这台机器上跑不了,解一份源码给规则库编译用」;
+随后 `build-geodata.sh arm64 … geosite-cn` 50s 走「改用内核源码 source-bundle 编一个本机的」,
+产出 `geosite-cn.srs`(434275 字节,`SRS` 头自检通过)。指纹与 CI 一致(arm64 `11737994019a9626`)。
+
+## 八·六 mihomo 侧 FakeIP / 代理服务器解析对齐（v0.1.509 真机）
+
+三台设备都切到 mihomo 后,取 `.5`(509)、`.7`(462)、`.6`(自研) 的 `/opt/open-box/etc/mihomo.yaml` 逐段比:
+
+- **462 与 509 的 mihomo 产物只差 3 条**:`rules` 里 `DOMAIN,ghfast.top|gh-proxy.com|gh.llkk.cc,DIRECT`
+  与 `fake-ip-filter` 里同样三条 `real-ip`;其余(dns 段、proxies、groups、fake-ip-range 198.18.0.1/16、
+  nameserver-policy 90 vs 87 条中的共有键)完全一致 → 462 与 509 在 mihomo 侧口径一致,ghfast 是 509 新增。
+- **自研三处偏离**(真机 `.6` 产物):`proxy-server-nameserver` 写成了代理 DNS(`tcp://1.1.1.1:53#RULES`),
+  上游是直连 DNS 原样 `udp://223.5.5.5:53`;代理服务器域名一条都没进 `fake-ip-filter`(上游 11 个域名全在,
+  按 proxies 顺序 `DOMAIN,<host>,real-ip`);ghfast 三条缺失。
+  已修:`proxy-server-nameserver` 改用直连上游、`BuildDNSInput.ProxyHosts` 收集 proxies 的域名型 server
+  去重后写进 real-ip 段、补 ghfast 三条;新增 `proxyhosts_test.go` 两条断言,`dnsconfig_test`/`fakeipfilter_test`
+  的期望随之补上 ghfast。
+- **真机复验**(`.6` 换新 panel → `POST /deploy` 200「已应用并正常运行」):`proxy-server-nameserver` 变成
+  `["udp://223.5.5.5:53"]`;代理域名覆盖 0/11 → **11/11**;real-ip 18 条 vs 上游 22 条,差的 4 条是
+  `.6` 档案 `dns.rewrite` 没种默认两条(状态差异,见八·五待决策 6)+ 上游自己的两个节点域名(订阅不同)。
+- **当时仍未对齐(核心侧;后续已按 511 纳入,见 `STATUS.md` 待办 2)**:509 在 sing-box 写死的 `{"action":"reject","ip_cidr":
+  ["198.18.0.0/16","2001:2:0:8000::/49"]}`(route 第 6 条)、ghfast 直连(route 第 9 条 + dns 第 4 条
+  `→dns-direct`),以及每个出站挂 `domain_resolver: dns-sub-<hash16>`(509 有 53/71 个出站带,
+  dns.servers 里多一台 `{"type":"udp","server":"223.5.5.5","tag":"dns-sub-…"}`)。
+  这三处一改就会打翻 `route_golden.json`/dns 金标准/`TestMihomoRules*`(全是 462 口径),要动必须先重建基线。
+
+## 八·七 策略 / 节点页签的组卡片标题：桌面端恒用大图标（v0.1.509 真机）
+
+用户报「509 的策略、节点页签卡片是大图标,main 是小图标」。用 `.5`(509)、`.7`(462) 的 dist 逐块比,
+再在 `.6` 上用 CDP 量 DOM,结论:
+
+- **上游 462 与 509 一致**,两版都不需要再分。`ProxyGroup` 组件的 chunk 里**只有一套标题布局**
+  ——`class:"relative flex items-center gap-[var(--app-card-space)]"` + 图标容器
+  `class:"flex shrink-0 items-center justify-center overflow-visible"`,图标尺寸 `Math.max(iconSize,46)`,
+  没有小图标分支。`use-large-proxy-group-icon` 这个设置在设置页照旧存在、默认 `false`、键名不变,
+  但它**不决定组卡片的布局**。
+- 真正用到「`!isMobile || 开关`」的只有**嵌套组** `ProxyEmbeddedGroup` 和故障转移页签标题
+  `FailoverLaneDetail`(`runtime-streams` 里 `TR=computed(()=>!ve.value||d0.value)`,`ve` 是
+  `matchMedia("(max-width: 768px)")`,与 main 的 `isMiddleScreen` 同口径),两版相同。
+- **main 的偏离**:`ProxyGroup.vue` 自己保留了大图标 / 小图标两套布局,并且两套都由开关决定,
+  开关默认 `false` 就落到小图标 → 桌面也画 24px 小图标。
+- **改法**:`store/settings.ts` 新增 `largeProxyGroupIcon = computed(() => !isMiddleScreen.value ||
+  useLargeProxyGroupIcon.value)`(留给嵌套组/故障转移页签);`ProxyGroup.vue` 默认恒大图标,
+  加 `compactIcon` prop 给连接详情(`ConnectionDetails.vue`)、规则卡片(`RuleCard.vue`)两处调用,
+  这两处行为与改前完全一致。范围只落在策略 / 节点两个页签,其他页签不动。
+
+真机复验(`.6` 换新 dist,`panel/dist` 外置目录,`dist.bak-20261209` 留底),用 CDP 量同一台机器与 `.5`:
+
+| 指标 | `.5`(509) | `.6`(改后) |
+| --- | --- | --- |
+| 组图标 `img` | 46×46 @ (288, 81) | 46×46 @ (288, 81) |
+| 卡片周期(相邻图标 y 差) | 112px | 112px |
+| 标题 / 类型 / 当前节点字号 | 16/24 · 12/16 · 14/20 | 16/24 · 12/16 · 14/20 |
+
+三语文案(采用大图标 / 採用大圖示 / Use large proxy group icons 等三条)main 本来就与上游逐字相同,未改。
+
+## 八·八 版本号来源：读安装根的 meta.json（v0.1.509 真机）
+
+用户报「概览顶栏和后端设置标识行的版本号,刚装时正常,过一阵变成只显示 Open-Box / Open-Box dev」。
+
+**上游的做法(462 与 509 一致,不需分版本)**:版本号与构建时间都在安装根 `/opt/open-box/meta.json`
+(`version` / `builtAt`),跟此刻跑的二进制怎么编出来的无关。实测三台:
+
+| | `meta.json` | `/api/openbox/update/status` | `activation.defaults.left` |
+| --- | --- | --- | --- |
+| `.7`(462) | `v0.1.462` / `2026-11-19T15:25:16Z` | 逐字相同 | `Open-Box v0.1.462` |
+| `.5`(509) | `v0.1.509` / `2026-12-04T10:01:22Z` | 逐字相同 | `Open-Box v0.1.509` |
+| `.6`(main,修前) | `v1.1.524` / `2026-12-09T08:26:38Z` | **`dev` / 空** | **`Open-Box`** |
+
+两台上游的 `bin/` 里都没有后端二进制(462 是 Node、509 是 go-static 的 `openbox-panel`),
+说明它不靠「二进制自带版本」。**main 的偏离**:`version` / `builtAt` 是编译期
+`-ldflags "-X main.version=..."` 注入,`build-package.sh` 会注入、`backend.yml`(开发构建)注入的是
+`dev-<sha7>`,而**本地 `go build`、手工替换二进制、或升级只换 bin 都会掉成 `dev`** ——
+于是面板顶栏、后端设置标识行、组件更新页一起显示 dev,连「检查更新」也因为 `ParseVersion("dev")`
+不成立而没法比版本。`.6` 上当时跑的就是 18:01 换上去的本地构建(vcs.revision=adc35e96,无 ldflags)。
+
+**改法**:
+- 新增 `internal/release/meta.go`:`release.MetaName` + `ReadMeta(installRoot)`,读不出一律 ok=false。
+- `cmd/openbox-backend/main.go` 新增 `installedVersion(installRoot)`:meta 优先,没有才回落编译注入;
+  `newApp` 里算出 `appVersion/appBuiltAt`,server / clientapp / diagnostics / update / activation 五处统一用它。
+- 升级提交(`internal/update`):`replaceList` 只换目录,`meta.json` 一直没被换过 → 加 `replaceFiles`,
+  `planCommit` 追加文件条目(两步 rename 对文件同样适用),否则升级完成后版本号会停在旧版;
+  `extract.go` 的扁平包识别名单里补上 `meta.json`,免得它被当成外层目录。
+- 测试:`meta_test.go`(正常/去空白/缺失/坏 JSON/空版本)、`commit_test.go` 加「换 meta.json + 能回滚」
+  与「包内没 meta.json 时不凭空造条目」两条。
+
+**真机复验**(`.6` 换成**故意不带 `-X main.version`** 的本地构建,证明不再依赖注入):
+`update/status` → `"version":"v1.1.524","builtAt":"2026-12-09T08:26:38Z"`;
+`activation.defaults.left` → `Open-Box v1.1.524`;两个页面截图均显示版本号
+(概览 `Open-Box v1.1.524`,后端设置 `OPEN-BOX v1.1.524`)。旧二进制留底
+`bin/openbox-panel.bak-before-meta`。
+
+## 八·九 “检查更新”弹「启动更新失败/无响应」：20 秒看门狗误判（v0.1.509 真机）
+
+用户报：LuCI 里点「检查更新」，弹窗说「更新未能启动,20 秒内没有任何响应」。
+真机（`.6`）查下来是两层，得分开看。
+
+**表层（环境，不是代码）**：`.6` 当时选中的节点 `🇺🇸美国01-拉斯维加斯`(anytls
+16.106.37.201:4725) 已经连不通，整机出网全挂（`curl` 到 gstatic / api.github.com 全 000），
+所以 `update.sh` 下不到 `SHA256SUMS`。脚本本身是对的：它 `die` 出
+「下载校验文件失败(或其中没有 openbox-v1.1.525-linux-amd64.tar.gz)…现有安装未改动。」
+同网段另一个节点 42.200.177.31:24484 TCP 44 ms 就通，`.5`(509) 也是同样出不去。
+
+**深层（代码，真 bug）**：`update.sh` 在「取脚本 → 预检 → 取校验文件」这整段里阶段一直是
+`starting`，而且取脚本结束后还写过一条**空 message** 的 `stage=starting`，之后 20 多秒一个字
+都不刷新。LuCI 的 `STARTING_STUCK_TIMEOUT_MS = 20000` 只看 stage，于是第 20 秒判「没启动起来」，
+`handleStartingStuck()` 把 `finished` 置真、换了弹窗，脚本随后真正报的错被吞掉 —— 用户看到
+的永远是「无响应」，永远看不到「下载校验文件失败」。
+
+真机复现（`.6`，断网时每个源 ~5s）：
+
+```
+t=1  starting 正在获取最新升级脚本(GitHub 直连)
+t=11 starting 正在获取最新升级脚本(ghfast.top)      …每 5~6s 换一个源
+t=19 starting 正在获取最新升级脚本(gh.llkk.cc)
+t=24 starting （空 message，从这里开始 23 秒不动）
+t=46 failed   下载校验文件失败(…)                     ← 真结论，但第 20 秒就被盖掉了
+```
+
+**462 与 509 在这件事上没有差别**：`isUpdateStartStuck()` 与 `update.sh` 的阶段写入序列逐字
+相同（两版差异只在渠道：462 有下拉框，509 改成自动选源，main 已是 509 口径）。所以这是上游
+共有的缺陷，main 修的是「误报」，不是把对齐口径改回去。
+
+**改法**：
+- `scripts/update.sh`：新增 `status_note()`（只改 message、不推进 stage）；把取脚本之后那条
+  空 `starting` 改成「正在预检环境」；`ensure_dependencies()` 开头刷「正在检查系统依赖」；
+  `fetch_to_file_trusted()` 的镜像循环里逐源刷「正在获取校验文件(<源>)」。
+- `openwrt/luci/.../main.js`：新增纯函数 `advanceStartingWatchdog()`——阶段推进到 starting
+  之外归零；阶段仍是 starting 但状态内容(stage/message/pid)变了也归零，只有内容一字不变地
+  干等满 20 秒才算卡死。
+
+**复验**：同一失败路径再跑，状态刷新最大间隔 10s（`t=1/11/16/19/24/34/39/41/46`），
+不再有 20 秒真空；把两条纯函数抽出来喂真机时间线跑仿真：修复前第 20 秒误判、
+修复后不误报、真卡死（内容不变干等）第 21 秒判定。`.6` 上换的是新 `update.sh`
+（留底 `update.sh.bak-20261209`）与新 LuCI `main.js`（留底 `main.js.bak-20261209`）。
+
+## 八·十 卸载“破坏底层网络”：开机自接管没留 dnsmasq 备份（v0.1.509 真机）
+
+用户报：卸载 Open-Box 之后路由器的底层网络就坏了，得跑一遍自己的静态 IPv4 硬化脚本
+（`/root/clashkit/sr_static_onlyIPv4.sh`，重设 dnsmasq 上游 + 重启 dnsmasq）才恢复；
+`curl` 的第一句就是 `Could not resolve host: gh-proxy.org` —— 全 LAN 没有 DNS 的典型现场。
+
+**先对齐上游**：`.5`(v0.1.509) 与 `.7`(v0.1.462) 的 `uninstall.sh` **逐字节相同**
+（md5 `aaea7ecbb29c02c83d24dcf4b792285f`），`openbox_apply_takeover` / `openbox_cleanup`
+两个函数也逐字相同 → 卸载口径按 509 即可，462 无更新。main 的 `uninstall.sh` 与它只差
+「停面板后调一次 `openbox-panel cleanup`」（撤自研 netns+veth）+ 注释。
+
+**根因（main 独有，不是上游）**：上游 `openbox_apply_takeover` 在改写 dnsmasq 的 uci 之前有一道
+「第一次接管前先留底」：
+
+```sh
+# 备份文件是 stop 清理与面板还原的依据:第一次接管前先留底
+if [ ! -f "$DNSMASQ_BACKUP" ]; then
+	mkdir -p "$DATA"
+	uci -q show dhcp.@dnsmasq[0] > "$DNSMASQ_BACKUP"
+fi
+```
+
+main 这边**没有这五行** —— `f23fda96`（卸载还原回退成上游 509 原样）删自研 `openbox_snapshot_dnsmasq`
+时把这五行的调用一起删了，却没有换回上游的 inline 版本。后果是：只要接管是 init 脚本发起的
+（开机、`/etc/init.d/openbox start`、面板重启内核之后），uci 被改成 `server=127.0.0.1#7853`
++ `noresolv=1`，**而 `data/dnsmasq-backup.txt` 根本不存在** → 之后 stop / 卸载的
+`openbox_cleanup` 走 `[ -f "$DNSMASQ_BACKUP" ]` 分支为假，什么都不做 → dnsmasq 一直指着一个
+已经停掉的内核。这台机器的 dnsmasq 是 `noresolv=1` + `resolvfile=/dev/null` + 显式
+`223.5.5.5 / 119.29.29.29`，上游列表被换成内核且没有备份可还原 = **路由器自己和全 LAN 都没有解析**，
+看起来就是「底层网络被卸载搞坏了」。
+
+真机复现（`.6`，缺失该块的 init 脚本）：
+
+```
+# 内核停着、uci 只剩内核条目、data/ 下没有 dnsmasq-backup.txt
+/etc/init.d/openbox stop        → uci 仍是 server='127.0.0.1#7853' / noresolv='1'
+nslookup www.baidu.com          → 只有 CNAME、没有 Address
+curl http://www.baidu.com       → 失败（curl: (6) Could not resolve host）
+```
+
+**改法**：把上游那五行原样放回 `openwrt/initd/openbox` 的 `openbox_apply_takeover`
+（排在 `uci -q delete dhcp.@dnsmasq[0].server` 之前）。改完与 509 的 init 脚本只差自研的
+`openbox_clean_stale_iprules` 两处调用。
+
+**复验（`.6` 换新 init 脚本）**：
+
+- 先把 dnsmasq 基线恢复成 `server='223.5.5.5' '119.29.29.29'` + `noresolv='1'`、删掉残留备份，
+  再 `/etc/init.d/openbox start`：uci → `127.0.0.1#7853`，`data/dnsmasq-backup.txt` 出现且
+  **894 字节**（整份 `uci show`，含用户上游列表）。
+- `/etc/init.d/openbox stop`：uci 回到 `'223.5.5.5' '119.29.29.29'` + `noresolv='1'`，
+  备份被消费掉，`nslookup www.baidu.com` 出 Address，`curl http://www.baidu.com` 200。
+- 卸载的其余两步（`nft delete table inet openbox`、删 `firewall.openbox_*` + `firewall reload`）
+  单独跑过：`/etc/config/network` 的 md5 前后一字不差（`d6325bd5…`），DNS 与出网不受影响 →
+  卸载不会碰 `network` / `dhcp` 的结构，能坏的只有「dnsmasq 上游指向」这一处。
+
+**回归测试**：`backend/internal/system/initdtakeover_test.go` 直接从仓库里的 init 脚本截出
+`openbox_apply_takeover`，钉住「备份块在，且排在改写 uci 之前」。
+
+**已在坏状态里的机器怎么救**：把 dnsmasq 的上游改回自己的（或跑一遍自己的硬化脚本）再启动一次内核，
+新 init 脚本会自己补上备份；只升级不修 dnsmasq 的话，下一次卸载仍然会把上游留在内核上。
+
+## 八·十一 「前端面板」页签：默认外观与控件逐项对齐（v0.1.509 真机）
+
+用户给的两张截图（图一说是 v0.1.509，图二 main）里三处箭头看着不一样：`全局圆角` 15 vs 16、
+`面板背景` 有图 vs 空、`主题` 两边都是“跟随系统”。逐个查下来只有一处是 main 的锅。
+
+**先比 462 与 509**（规则：一致才按 462，不一致必须按 509）：
+
+| 项 | v0.1.462 | v0.1.509 | 依据 |
+|---|---|---|---|
+| `config/corner-radius` | `15` | `16` | 两版随包 `panel/server/defaults/storage-defaults.json` |
+| `config/dashboard-transparent` | `75` | `75` | 同上 |
+| `config/blur-intensity` | `7` | `7` | 同上 |
+| `config/custom-background-image` | `local-image-1788361724032` | 同左 | 同上 |
+| `config/theme-mode` | `system` | `system` | 同上 |
+| `background-image.txt` | 38939 B | 38939 B（sha256 相同） | 两版随包文件 |
+| `node-score-poor/fair-threshold` | 没有 | `30` / `70` | 509 新增“节点评分” |
+
+→ 两版**不一致**，按 509。
+
+**图一里那个 15 其实是 462 的默认值，不是 509 的**：
+
+- `.7`(v0.1.462) 的库里 `config/corner-radius` = `15`（updated_at = 它今天的安装时间）；
+  `.5`(v0.1.509) 的同一条 = `16`（安装时间 2026-12-09 01:26:32，74 条 `config/*` 与
+  `__background_image__` 就是那次全新安装播种进去的）。
+- 直接打开 `.5` 读 DOM：`input#global-corner-radius` 的 `value="16"`，`select`（主题）的
+  `value="system"` —— 和 main 现在完全一样。所以「圆角」「主题」两处 main 本来就是对的，
+  按用户定的规则（462 与 509 不一致 → 对齐 509）**不能**改成 15。
+
+**真正对不上的只有“默认背景”这一条**，而且根因不在前端：上游在面板进程启动时把随包的
+`storage-defaults.json`（74 条）+ `background-image.txt`（data URL JPEG）整份写进 `app_storage`
+（`panel/server/system/seed-defaults.mjs` 的 `seedDefaultStorage`：**库里一条 `config/*` 都没有**时才播）。
+main 以前只有“档案”会按默认值算，面板设置完全没播种 → 新装机器库里 0 条 `config/*`，前端于是把
+自己代码里的出厂值回传上去（透明度 90 / 模糊 10 / 背景地址空），看起来就和上游不一样：
+没有那张模糊背景、没有 `local-image-…` 标签、没有“清空 / 调参”两个按钮。
+
+### 改法
+
+1. **随包播种**（`backend/internal/panelseed`，新增）：内嵌 509 的
+   `defaults/storage-defaults.json`（80 个 key，含 `config/access-*` 过滤规则）与
+   `defaults/background-image.txt`；`Seed(st)` 在「库里还没有任何 `config/*`」时写入 80 条设置
+   + `__background_image__`（裸 data URL，与上游一致；main 读取时两种写法都认）。
+2. **一次性补账**（同包 `Repair(st)`）：给“在这套逻辑之前装上的机器”补一次默认背景 ——
+   仅当**既没有背景图、也没有背景地址**时写入随包图 + `local-image-…`；透明度 / 模糊
+   **只在还是前端出厂值 90 / 10 时**才改成 75 / 7（用户调过的值不动）。标记键
+   `openbox/repair/panel-defaults-20261209`，只跑一次；用户之后清掉背景不会被塞回来。
+3. **恢复出厂设置**：在清空数据之后补一步 `panelseed.Seed`，重置完还是上游那套默认外观
+   （上游 `wipeAll` 之后也再播一次）。
+4. 顺带修 `store.Clear`：官方库里有带子路径的 key（`openbox/repair/…`、`openbox/private/…`、
+   `openbox/subscription-login/<uuid>`），去掉前缀不是合法文件名，以前会让「恢复出厂设置」
+   整段失败；现在这类 key 按原样 key 删掉。
+
+### 同一页签里的其它差异（逐项量过）
+
+用无头 Edge + CDP 把 `.5` 与本机新装的 main 逐行量 DOM / 文本 / 几何：
+
+- 三个卡片（`通用` / `检测阈值` / `测试站点`）的标题、行序、文案、控件类型、选项表、
+  每一行的 `x/y/w/h` **完全一致**（卡片 317 / 327 / 142 px 也对得上）；420 px 手机视口下也一样。
+- 差异只有三处样式细节，已按上游改：
+  1. 阈值刻度上的单位：上游是 `500<span class="font-normal"> ms</span>`（数字半粗、单位常规），
+     main 原来整串半粗 —— `ThresholdRangeBar.vue` 改成同样的 `span.font-normal`。
+  2. 面板背景那行少 `min-w-0` / `shrink-0`（窄屏会被挤压）—— 补齐到与上游同一组类。
+  3. 全局圆角外面多套了一层 `max-w-64` —— 去掉。
+  4. `隐藏不可用节点` 的开关键补 `:aria-label`（上游有，main 漏了）。
+- 三语文案：把 509 的 `en/zh/zh-tw` 语言包从 dist 里解出来、与 main 的 `i18n/*.ts` 逐键比，
+  **这一页用到的键值全部一致**；有差异的 4 条都在别处（`chainProxyEmptyHint` = 例外 B，
+  `subscriptionEmptyHint` 标点，两条 `routerKernel*` 是对象比较假阳性）。
+- 图标选择器 6 个页签已补齐（见下一节）：`全部 / 地区 / 公司 / 其他 / igoutu / iconify`。
+- 品牌表：已整表对齐 509 的 711 条 `brand:*`——顺序、`zh` / `en` / `keywords` 逐条照上游，
+  缺的 281 条（各家 `-light` / `-tile` 变体居多）补齐；另有 133 条 main 原来用单色
+  `path` + 品牌色，509 用的是彩色 `svg`，一并换成彩色；7 条关键词与上游有出入的也改齐。
+  彩色标记统一内联在 `panel/src/constant/brands.ts`（`assets/openbox-logo*.svg` 随之删掉，
+  内容已在表里）。
+
+## 第三方图标库(igoutu / iconify)整块复刻 v0.1.509
+
+旧结论说这块"依赖 igoutu.cn 的私有接口、没法复刻"是错的：igoutu = icons8 中文站，
+搜索走 `https://search.icons8.com/api/iconsets/v5/search?term=&amount=&offset=&platform=ios7&language=zh`
+（公开、无需 token），预览/下载走 `https://img.icons8.com/<platform>/96/<commonName>.png`；
+iconify 走 `https://api.iconify.design/search?query=&limit=&start=` 与
+`https://api.iconify.design/<prefix>/<name>.svg?height=96`。两条链都用真机 `.5` 对过字节。
+
+- 后端新增 `internal/api/icons`（`store` 里一行 `icons`：`{"icons":[…]}`，图标存 dataUrl）：
+  - `GET /api/openbox/icons/custom` → `{"icons":[…]}`（每条带 `inUse` / `refCount` / `refs`）
+  - `GET /api/openbox/icons/custom/{id}` → 图片字节（mime 按记录的 `mime`；svg 带
+    `Content-Security-Policy: default-src 'none'; sandbox`）
+  - `DELETE /api/openbox/icons/custom/{id}` → `{"ok":true,"id","code","icons":[…]}`；被档案 / 节点组
+    引用时 409 `{"error":"当前正在使用，无法删除","refs":["分组名"],"refCount":n}`
+  - `GET .../igoutu/search`、`POST .../igoutu/download`、`GET .../igoutu/preview/{id}`
+  - `GET .../iconify/search`、`POST .../iconify/download`、`GET .../iconify/preview/{prefix}/{name}`
+  - 值前缀 `custom:<id>`：igoutu `igoutu-<小写 id>`、iconify `iconify-<prefix>--<name>`；
+    关键词顺序与 509 逐字一致（igoutu：`igoutu,id,name,commonName,commonName 空格化,category,platform,query`）。
+- 前端：`api/icons.ts`（请求封装）、`store/customIcons.ts`（本地图标表 + 首屏 / 打开面板时刷新）、
+  `CountryFlag.vue` / `helper/iconUrl.ts` 支持 `custom:` 值（优先 dataUrl，未读到表时退回
+  `/api/openbox/icons/custom/{id}`）、`CountrySelect.vue` 加两栏（在线网格 6 列、已下载列表带删除、
+  下载/删除提示、来源链接）、`brands.ts` 补 `openbox-light`、三语新增 25 个键（与 509 文案逐字一致）。
+- 复验：`go test ./internal/api/icons/`（搜索映射 / 下载落盘 / 图片输出 / 409 引用 / 空关键词不打上游）；
+  本机起后端点真 icons8 与 iconify：搜索结果、`keywords`、PNG 字节数（2469）与真机 `.5` 完全一致。
+  无头 Edge 打开真实面板：6 个页签、igoutu 搜索 30 个预览图 + 「共 75 个」、点选后下载并回填、
+  「已下载」计数与删除、刷新后图标仍渲染、「公司」栏出现 `Open-Box(浅色)`。
+
+### 复验
+
+- `go test ./internal/panelseed/`：全新安装播 81 行（80 设置 + 背景图）、已有设置不覆盖、
+  幂等、补账只做一次、用户调过的 60/20 不动、已有背景图不覆盖。
+- `go test ./cmd/openbox-backend/`：`TestFreshInstallSeedsPanelDefaults` 走完整装配 →
+  `GET /api/storage` 返回 80 条（`corner-radius=16`、`dashboard-transparent=75`、
+  `blur-intensity=7`、`custom-background-image=local-image-1788361724032`）、
+  `GET /api/background-image` 返回 `data:image/jpeg;base64,…`。
+- `.6`（v1.1.525 真机，换新后端 + 新 dist）启动日志
+  `已补上随包默认面板背景(此前没有播种逻辑的老安装)`；`/api/storage` 变为 75 / 7 /
+  `local-image-1788361724032` / 16 / system，`/api/background-image` 出 JPEG。
+  面板截图与 `.5` 并排：背景、标签、两个按钮、刻度文字粗细全部一致，只剩侧边栏内核名与统计数字不同。
+- 另起一个全新实例（`.6:3037`，空 `data/`）：首启日志 `全新安装:已写入默认面板设置 rows=81`，
+  打开面板即上游默认外观（不需要任何手工操作）。
+
+## 地区自动识别（出口 IP + 随包 geoip）对齐 v0.1.509
+
+症状：自研面板「设置 · 客户端」→「路由器标识」的地区显示 `自动:美国`，上游 `.5` 同一台网络是 `自动:中国`。
+
+根因不是文案也不是坐标，是**取出口 IP 的方式**：旧代码问 `api.ip.sb / ipwho.is / api.ipapi.is`
+（`regiondetect.Detector`，注释里写着「自己的设计，没有参照上游」）。路由器开着 tun / auto_redirect 时，
+**路由器自己发起的连接一样会被抓进内核按分流规则走**，这些「IP 检测」站正好落进代理规则，回的是节点的 IP：
+
+```
+.6 直连 curl https://api.ip.sb/geoip  → 209.141.37.44 / US / FranTech Solutions（节点出口）
+.6 直连 curl https://ip.3322.net      → 39.190.55.110（真实 WAN，CN）
+.6 直连 curl https://ddns.oray.com/checkip → Current IP Address: 39.190.55.110
+.5 与 .7 的 egressCountry            → {"ip":"39.190.55.110","country":"CN"}（462 与 509 一致）
+```
+
+对齐口径照上游 `system/router-region.mjs`（v0.1.462 明文，509 行为一致）：
+
+- 出口 IP 只问两家国内 DDNS 回显（`ip.3322.net`、`ddns.oray.com/checkip`），且**经打上内核自身流量标记
+  （mark `0x2024`，十进制 8228）的连接直连去取**——nftables 里 `meta mark 0x00002024 … return`，不走 tun。
+  自研这边用临时 sing-box `tools fetch` 实现（Go 直接 `SO_MARK` 也能做，但临时实例不用自己解析域名，
+  fake-ip 也不会掺进来）。`default_mark` 只在 Linux 写，其它平台写了就是配置不合法。
+- 国家不看任何外部接口，按随包 `geoip-<cc>.srs` 查（和内核匹配同一份名单）：地区分流里出现的国家先查，
+  再按上游 `COMMON_COUNTRIES` 的顺序，最后才遍历目录里的全部国家；命中就停。
+- 「DNS 上游」卡片的地区判定（`/dns/region-detect`）与客户端页的 `egress-country` **共用同一个判定器**
+  （上游两处本来就是一个 `fetchEgressIp`）。
+
+改动：新增 `internal/egresscountry`（Fetcher + Countries + Detector），`cmd/openbox-backend/main.go`
+把 `dns/region-detect` 与 `client-app/egress-country` 都接到它上面；`geodata` 库提前到 DNS 接口注册之前建好。
+
+复验（真机 `.6`，换新 `openbox-panel`）：
+
+```
+POST /api/openbox/client-app/egress-country → {"ip":"39.190.55.110","country":"CN","at":…}   0.76s
+POST /api/openbox/dns/region-detect         → {"region":"cn","ip":"39.190.55.110"}            0.56s
+GET  /api/openbox/client-app/info           → egressCountry = 同上（此后一天内不再重判）
+无头 Edge 打开 /#/settings?tab=apps          → 地区显示「自动:中国」（与 .5 逐字一致）
+```
+
+`go test ./internal/egresscountry/` 覆盖：两家回显竞速（快的那家先回就用）、私网 / CGNAT / fake-ip 回显按失败算、
+临时配置内容（只有 direct 出站 + 一台直连 DNS + Linux 上 `default_mark=8228`）、国家顺序
+（地区分流国家 → Common → 目录其余）、坏掉的 geoip 跳过、查不到时返回空串。
+
+## 八·十二 「修改订阅」的节点表：倍率徽标与「名字 2」后缀（v0.1.462 / v0.1.511 真机）
+
+症状：同一张「修改订阅 → 节点」表，上游 `.5`（v0.1.511）与 `.7`（v0.1.462）都是「原名称 + `1×` 徽标 / 新名称 = 原名」；
+自研 `.6` 同一份订阅**没有徽标**，且新名称一栏整表都多一个后缀，变成「🇭🇰香港hkt2-原生 2」。
+
+两个根因，彼此无关：
+
+1. **倍率数据没进预览。** 倍率不是订阅内容里的东西，是登录站点的 `user/server/fetch`
+   （462 `panel/server/index.mjs` 里那份 `rates` Map：`name → rate`，同一个 name 出现第二次就 `set(name, null)`）。
+   预览的 `nodes[]` 每项带 `rate`，面板 `SubscriptionPreviewPanel.vue` 的 `rateMap` 按 `originalTag` 取值才画得出徽标——
+   面板代码一直在，缺的是后端不给这个字段。上游把 `rate` 也落盘：`.5` / `.7` 的 `openbox/nodes` 里每项都有 `"rate":1`、`regionCode`。
+2. **预览把库存节点名当占用了。** main 的 `Preview` 传的是 `takenTags(recs, nodes, "")`——库里所有节点名（含这份订阅自己的）
+   都算被占，`unique()` 于是给每一行补「 2」。上游预览（462 `engine/rename.mjs` 的 `previewRename`）**压根不传 taken**，
+   重名只在保存时才处理。所以这不是「上游也去重、只是序号不同」，是预览这一步根本不该去重。
+
+改法：
+
+- `internal/sub/node.go`：`Node.Rate *int64`（`json:"rate,omitempty"`，与上游落盘形态一致）。
+- `internal/subs/login.go`：`accountInfo` 把 `user/server/fetch` 解成 `accountData.Rates`（`parseRates`：name 非字符串跳过，
+  `rate` 走 `numOrNil`，同名第二次置空）；`loginResolved` 带上它；登录成功后的那次预览改走 `previewResolved`，
+  用同一份已解析来源 + 同一份倍率表（不再重复打一次账号接口）。
+- `internal/subs/subs.go`：`resolved.rates` + `attachRates`（按 `originalTag` 挂，没这张表就一个都不动）；
+  `Preview` / `PreviewNodes` 改为 `apply(..., nil)`，不再比库存节点名（`apply` 内部的 `used` 仍保证同一份订阅内不撞名）；
+  保存 / 重建路径的 `takenTags` **原样不动**。`NodeSummary` 补 `rate`、`regionCode`（上游 `nodes[]` 两个都有）。
+- 面板只补类型（`OpenboxNodeSummary.regionCode`），渲染逻辑本来就在。
+
+复验（三台机各 50 行，逐行文本比对，同时截图）：
+
+```
+.5  v0.1.511 : "🇭🇰香港hkt2-原生 1×  ==>  🇭🇰香港hkt2-原生" ...
+.7  v0.1.462 : 同上，50 行与 .5 完全一致
+.6  自研(新) : 同上，50 行与 .5 / .7 完全一致
+.6  自研(旧) : 每行 "…  ==>  … 2"、无徽标（改前的状态）
+```
+
+`.6` 上的对照用的是隔离实例（`/tmp/obdata` 复制一份库、`:3037`、`-config-dir /tmp/obetc`），没动在跑的那份安装；
+无头 Edge 走「设置 → 订阅管理 → 修改订阅 → 节点」原路点进去读表。
+
+注意（别「修正」）：预览不比名字是上游口径，保存仍按 `taken` 去重——跨订阅重名时「预览看到的新名」与「存下来的 tag」
+可能差一个序号，这是上游行为。`TestPreviewDoesNotSuffixNamesAlreadyInPool` 与 `TestPreviewCarriesNodeRate` 钉住这两点。
+
+## 八·十三、规则路由 / 真实路由(2026-12-11:baidu / google,双内核)
+
+三台机各打一遍 `POST /api/openbox/route-test` 与 `POST /api/openbox/terminal-test`(GET/HEAD/TCP/TLS ×
+域名/IP × 内网 IP × 被拒 IP × 查不到的域名),逐字段比对 `exit` / `kernel`。`.6` 用隔离实例(`:3037`,
+`-config-dir /tmp/ob7etc -data-dir /tmp/ob7data`,真实安装的 etc/data 复制一份),没动在跑的那份。
+
+**462 vs 511 在这一页不一致**,按规则取 511(511 是闭合的 Go 二进制,下列口径都是从它的实际响应反推的):
+
+- **端口默认值**:511 是 `TLS 一律 443;其余目标按 IP ? 80 : 443`。462 给 IP 目标的 TLS 也发 `:80`
+  (`tls://1.1.1.1:80`,真机上必然失败),511 改掉了。
+- **`exit.url` 的写法**:TCP / TLS 写 `tcp://host:端口` / `tls://host:端口`(462 就这样,511 未变);
+  GET / HEAD 在 80 口写 `http://host/`。我们过去 TCP 只写 `host:端口`、TLS 写成 `https://host/`。
+- **mihomo 的 `rule`**:内核只给类型名(`RuleSet` / `Domain` / `AND`),内容在 `rulePayload`。511 拼成
+  `类型(内容)`(如 `RuleSet(geosite-cn)`、`Domain(speed.cloudflare.com)`、`IPCIDR(198.19.0.0/16)`,
+  空内容只写类型如 `Match`),逻辑规则先把 `(NOT,(!(DomainRegex,^.+$)))` 这段「只管没有域名的连接」的前提
+  去掉再把剩下的那条条件拼上。462 在 mihomo 下只会回 `RuleSet` 这种类型名。
+- **mihomo 的 `exit.destinationIP`**:mihomo 走 fake-ip 时 `metadata.destinationIP` 是空的,真地址只在
+  `metadata.remoteDestination`(v1.19.34-openbox.29 实测)。511 用它补,我们原来直接漏了这个字段。
+- **mihomo 的线路名**:内核链路里的内置出站叫 `DIRECT` / `REJECT`,511 显示成配置里的名字(默认「直连」「拒绝」)。
+  上游的链路里 `["DIRECT","国内"]` 反转后显示 `["国内","直连"]`。
+- **sing-box 的 `exit.rule`**:511 把规则原文里两段实现细节摘掉再给界面看,与 462 的
+  `engine/routing-model.mjs` / `engine/client-routes.mjs` 一致:
+  ` && !(domain_regex=^[^:]*[a-z][^:]*$)`(摘掉后置 `noDomain:true`)与
+  ` && !(inbound=share-…)`(直接丢)。我们过去是「按规则里有没有 IP 条件猜」,结果
+  `ip_is_private=true => route(直连)` 这种**没有前提**的规则也被标成 `noDomain`(511 不标),
+  而带前提的 `rule_set=[geoip-…] && !(domain_regex=…) => route(…)` 反倒没摘、没标。
+
+改法:`routetest.Parse` 补默认端口;`ProbeURL(target,port,method)` 统一 URL 写法;
+`Service.Builtin` + `ViewConfig`(内核上下文)让 `ViewOf` 做「mihomo 规则拼装 / 内置出站改名 /
+`remoteDestination` 补位」;新增 `mihomo_rule.go`(`mihomoRuleText`)与
+`stripRuleGuards`(替换原来的 `noDomainRule` 猜测);`kernelconns.go` 解析 `metadata.remoteDestination`;
+terminal-test 与 nsprobe 的 URL 走同一个 `ProbeURL`,terminal-test 也接 `Deps.Builtin`。
+
+**顺带修掉的配置错**(面板上看得到的根因):`kernelgen.scanDeployedProviders` 原来只按规则集名猜 provider 行为
+(`geosite-*` → `domain`),而我们的 `.yaml` / `.txt` 载荷可能是 `classical`(规则集里含 `DOMAIN-REGEX` 时
+`BuildProvider` 就写 classical)。真机上 `geosite-google` 于是被声明成 `domain`,内核拿域名匹配法去比
+`DOMAIN-SUFFIX,google.com` 一条都对不上 —— `www.google.com` 掉进了 `geosite-gfw`,页面上的规则与线路
+(`国外` vs `Google`)因此和上游不同。现在明文载荷按内容判行为(`providerBehaviorOfPayload`),`.mrs`
+看不到内容才按名字判。**这项改动在下一次生成配置(切内核 / 部署)后生效。**
+拿 `.6` 上已部署的 `data/mihomo/rules`(84 个文件)直接喂 `scanDeployedProviders` 核对:认出的 26 个 provider 里
+`geosite-google` → `classical`、`geosite-cn` / `geosite-gfw` / `geosite-apple` → `domain`、`geoip-cn` → `ipcidr`,
+其余 58 个是 `ob-dns-*` 的 DNS 规则文件(不是 provider,本来就跳过)。
+
+复验(`.5` = v0.1.511,`.6` = 自研新构建;两台都在 sing-box 与 mihomo 下各跑一遍):
+
+```
+sing-box   GET/HEAD/TCP/TLS × (baidu, google, speed.cloudflare.com, 1.1.1.1, 192.168.2.1, 198.19.0.1,
+           nonexistent-xyz123abc.com):rule / rulePayload / noDomain / destinationIP / chains / url / port
+           逐字段一致(只剩节点名与延迟、解析出的答案 IP 这类状态差异)
+mihomo     同上;rule 拼装、destinationIP、直连 / 拒绝的名字一致
+terminal   tcp:// / tls:// / http:// / https:// 与端口一致;kernel 块里 rule、noDomain、chains、inbound 一致
+```
+
+仍不一致的一处(已确认不是显示层):mihomo 下探测「被拒绝的目标」与「解析不出来的域名」时,511 能给出
+`chains:["拒绝"]` / `chains:["其他","直连"]` 与命中的规则,我们回 `notSeen`。实测两台机的 mihomo
+`/connections` 在探测期间都查不到这类瞬时连接(高频轮询 400 帧全空),511 那份记录从哪来还没定位;
+sing-box 下两边都是 `notSeen`,不受影响。
+
+### 同页 DNS 段与「待重启」提示(同日上半场,462 = 511,按 462 对齐)
+
+这几项 462 与 511 一致,口径照上游 `api/route-test.mjs` / `engine/dns.mjs` / `system/dns-trace.mjs` /
+`api/penetration.mjs` 抄:
+
+- **解析走不走代理**(`dns.viaProxy`):按**解析器 tag** 判(`engine/dns.mjs` 的 `isProxyResolverTag`,
+  `/^dns-(proxy|policy-\d+|custom-\d+|client-\d+)(__alt\d+)?$/`),不按「detour 此刻落到节点还是直连」改。
+  以前运行时叶子是直连就把 `viaProxy` 改写成 `false`,同一份配置在两台机上会显示成两种。
+  运行时线路只用来填 `runtimeChain` / `runtimeLeaf`(界面那句「这条查询此刻经哪条线」)。
+- **「命中内核缓存」**:上游条件就是 `dns.server.detour && ms < 20 && answers.length`(route-test 第 353 行),
+  **不看**答案是不是占位地址,也**不看** `viaProxy`。我们过去是「走代理 + 真实地址 + ms ≤ 5」,
+  于是内核自己的 FakeIP 答案(同样进缓存)在 `.6` 上显示成「1.1.1.1 应答」,上游显示「命中内核缓存」。
+  阈值 5 → 20,判据换成 `Answers` 非空 + `Server.Detour` 非空。
+- **`fakeIpFrom`**(答案是别处截下的占位地址):仍然要求「走代理」,这一点上游也一样
+  (`route-test.mjs` 里 `fakeIp && !fakeIpLocal` 分支出节点名)——只有 `cached` 不看它。
+- **DNS 查询过程的来源地址**:上游 `system/dns-trace.mjs` 的 `hostOf` 把日志里的 `127.0.0.1:33763`
+  去掉端口再给界面(界面拿它和 DHCP 给终端的地址比,带端口永远比不上)。`kerneldns.hostOnly` 同此,
+  并保住裸 IPv6(`::1` 尾巴上的 `:1` 不能被当端口切掉)。
+- **dnsmasq 转发目标**:界面照抄接管文件里那一行(`server=/域名/127.0.0.1#7853`),上游 `to` 就是清单原文。
+  `dnsforward.kernelAddrText` 把 `host:port` 写成 `host#port`。
+- **热切换开关在规则判定里**:`obflip-<id>` / `obflip-fallback` 是「开 / 关」两种内容轮流落盘的规则集,
+  判断「这条域名命中不命中」得先知道它此刻开还是关。上游 `engine/flip.mjs` 的 `flipFlagOfRule` 在
+  `logical AND` 的子规则里找只写了 `rule_set: [obflip-*]` 的那条(入口旁路 `obflip-byp-*` 不算),
+  再用 `readFlipState` 读**文件**定开 / 关。`routedecide.flattenFlipRule` + 可选能力
+  `FlipFlags`(`*dnsdecide.Bound` 实现 `FlipFlagOn`:文件里只有 `network: [tcp, udp]` 是开、
+  只有 `obflip-off.invalid` 是关,其余形状回 `ok=false` 不猜)。以前这两条规则集被当成普通规则集,
+  开关关着也算命中。
+- **「分流规则改过了,内核还在跑旧配置」**:上游只比**分流**指纹(`meta.routingHash` vs
+  `routingFingerprint(profile.routing)`,`api/penetration.mjs` 第 673 行)。我们过去用通用的「待重启」
+  (节点 / DNS / 分流任一项变了都为真),只改个节点也会弹这条。现在比 `system.ReadRoutingHash` 与现算指纹,
+  老部署没这个键时不判。
+- **`exit.connectTo`**:终端拿到什么地址就连什么地址,内核发的 FakeIP 占位地址也照连(route-test 第 388 行
+  `connectTo = resolve.answers[0]`,不区分是不是占位)。以前的 `firstV4` 见占位地址就整组不用、退回按域名连,
+  于是 `connectTo` 空着,与上游不同。
+- 面板两处跟着改(纯显示条件):「真实路由」的规则详情在 `notSeen` 且非内核诊断模式下不展开、内核诊断那句
+  「不能用右列补齐左列」也只在该模式出现(上游同此);出口 IP 那句在 `resolve.fakeIp` 为真时不说
+  「节点拿到的是 IP」,改说 `routeTestExitByIp` / `routeTestExitByIpDirectDns`(既有键,三语齐)。
+
+### 2026-12-11 下半场：mihomo 回归 + 节点直连内联 + firstLayer（对齐 511）
+
+三台都在 mihomo（`.5` = v0.1.511、`.6` = 自研 main、`.7` = v0.1.462），用 `/e/tmp/sb.sh`（19 个规则路由目标 +
+7 个真实路由目标）与 `extra.sh`（172.19.0.1 / 198.18.0.1 / 不存在域名）逐字段比对。
+
+**1. 规则路由的数据来源与形状（`.5` 对 `.6`，mihomo）**
+
+- `dns.server` 五键 `tag/type/server/port/detour` 恒有；`.6` 除 `www.google.cn`（`.5` 档案开了 DNS 重写、
+  `.6` 档案 `rewrite.enabled=false`）外与 `.5` 完全一致。`www.google.cn` 那处 `.5` 多一个 `server_port:7854`
+  （重写服务器显式端口），是环境差异；`fakeIpRule` 的下标差异也只是两份 `fake-ip-filter` 长度不同
+  （逐条比对文本一致：`geosite-google` 81 vs 77、`geosite-youtube` 76 vs 72……）。
+- 规则路由不再带 `runtimeChain` / `runtimeLeaf` / `stale`；`resolve` 不带 `cached` / `status`；
+  真实路由仍按需带 `runtimeChain` / `runtimeLeaf`（mihomo 下 `detour` 恒空，所以样例里都不出现）。
+- 真实路由的 `exit.debug`（v0.1.462 `api/route-test.mjs` 的 `{connections,sample}`）在 v0.1.511 的 mihomo 下
+  **不再出现**：`.5` 对 198.19.0.1 / 不存在域名都是 `chains` 有值、没有 `debug`。main 已按 511 去掉。
+- `IP-CIDR,198.19.0.0/16,REJECT,no-resolve` / `IP-CIDR6,2001:2::/49,REJECT,no-resolve` 两台都在。
+- `/openbox/recent-routes`（mihomo 补丁接口）正常：被拒目标 `chains:["REJECT"]`、`dialState:"rejected"`；
+  解析失败目标 `chains:["DIRECT","其他"]` + `dialError:"dns resolve failed: couldn't find ip"`。
+
+**2. 节点直连地址内联（511 按当前设置重新生成规则表）**
+
+`.5` 查节点服务器域名 `kttwo.client.nexkt.cloud`：`matched.rule` 是内联的 `{domain:[…], ip_cidr:[…]}`、
+`owner` 是 `{kind:"builtin",name:"nodes"}`；main 原来引用规则集 `obnode-direct`，解析失败的域名还多一条
+「缺目标 IP」前提。现在 main 的推算把规则集引用内联掉（`dnsdecide.InlineNodeDirect`），并且：
+
+- mihomo 部署时按上游 `resolve-hosts.mjs` 的口径现查节点域名（直连上游 DNS 取 core 的
+  `mihomoDnsUpstreams`），解析结果写进 `config.meta.json.nodeDirectResolution`，内联时优先用它；
+  `.5` 的 `config.json` 里 `obnode-direct-ip` 还是切内核之前解析的旧地址，只看文件会漏掉新 IP。
+- 规则里多个「目的」条件（domain 组 / `ip_cidr` / `ip_is_private` / `rule_set`）按**或**算，其余条件仍是**且**
+  （上游 `api/penetration.mjs` 的 `destMatch`）。真机 `.5` 查 IP 目标 `42.200.177.31`——内联规则里只有
+  `ip_cidr` 能对上——照样命中；main 原来按「且」算，查节点域名解析出的地址不在旧名单里就不命中。
+  域名自己命中时不再带 `viaIp`（只有靠地址命中才带）。
+- `entries` 按「域名 + 解析出的地址」两个目标列（节点域名同时列出 `domain` 与 `ip_cidr` 两条）；
+  规则里有多份规则集时只列**命中的那一份**（上游 `onlyTags`；真机 `www.tiktok.com` 只列 `geosite-tiktok`）。
+- mihomo 翻译里 `AND` 规则含两个以上目的条件时不再压平成一条普通规则（压平会把「且」变成「或」）。
+
+**3. 第一层（firstLayer）：原样回传部署记录**
+
+- v0.1.511 的响应 `firstLayer` 与 `config.meta.json.firstLayer` 逐字段相等（真机 `.5` 核过）。main 现在
+  原样回传元数据里的这一份，不再自己按已部署配置 / 档案推算 9 个键；老部署缺键时原样返回、不报错。
+- 部署侧（mihomo）补齐到与 511 相同的键集（`.5` 实测 16 键）：`dnsMode`、`dnsForward*`（7 个，DNS 接管后写）、
+  `nativeBypass`、`entryMode`、`policyClasses`、`directIpBypassCount`、`sourceScopedFallback`、`fakeIp`、
+  `ipv6`、`rejectQuic`、`dnsSourceRules`。`.6` 重新部署后键集与 `.5` **完全一致**，响应与 meta 逐字段相等。
+- 取值差异只剩档案差异：`.5` 的兜底站点集「其他」是直连（`dnsForward:"domains"`、5683 个域名、
+  `sourceScopedFallback:true`），`.6` 的「其他」走代理（`dnsForward:"all"`、`sourceScopedFallback:false`）。
+- **sing-box 部署的 22 键（2026-12-11 晚补齐，`ff723387`）**：三台切到 sing-box 后按协议先比 462 与 511：
+  两边 `config.meta.json.firstLayer` 都是 22 键、键集一致，取值逐键一致，**只有「直连 IP 计划为空」时
+  `directIpPlanKey` 不同——462 给 `"[]"`、511 给 `"null"`**，按 511 写。其余差异只是规则库 / geo 数据版本
+  （462 的 `dnsForwardExpanded` 计数、`nativeBypass.cidrs` 的 `geoip-private` 段数与 511 不同）。
+  main 现在在 sing-box 生成阶段补算这 15 个键（DNS 转发那 7 个由接管流程写），部署时合并进
+  `config.meta.json`；写盘时保留 DNS 转发键、其余整份替换，切内核后不会留下另一个内核的键。
+  `.6` 重新部署后 22 键与 `.5` **键集一致**，除 `nativeBypass` 里 `geoip-private` 的段数
+  （`.5` 200 段 / `.6` 175 段，随包 geo 数据版本不同）外逐键一致；响应与 meta 逐字段相等。
+  页面实际只读 `directIpBypassCount` / `entryMode` / `nativeBypass`，其余是给「待重启 / 热切换」判断用的。
+- 前端 `panel/src/api/openbox.ts` 的 `firstLayer` 类型已补全到 22 键（全部可选）。页面实际只读
+  `directIpBypassCount`、`entryMode`、`nativeBypass`（`distscan` 扫 `.5` 的 1197 个 dist 文件确认）。
+
+**4. baidu 的 DNS 步骤（7.4）与截图里其余三处（7.5）——都是数据 / 环境差异**
+
+- baidu：`.5` / `.6` 的 `/etc/config/dhcp` 只有 dnsmasq 的 `list server` 不同（`.5` 是运营商上游
+  `223.5.5.5` / `119.29.29.29`，`.6` 是内核 `127.0.0.1#7853`），`/tmp/dnsmasq.d` 两边都没有。baidu 的
+  DNS 判定两台一致（`ruleKey:rule-set:geosite-cn`、`dns-direct` 223.5.5.5 udp、`viaProxy:false`），
+  只有 `ruleIndex` 差（两份 `nameserver-policy` 长度不同）。文案不用改。
+- 徽标「按前提推算 / 已推算」：前端与 511 dist 同一段代码（`assumed` 里有没有会改变出口的前提）；
+  22 个目标的 `assumed` 现在两台都为空。
+- 「目标端口为 时拒绝」：511 的模板与 main 相同（`[...rule.port, ...rule.port_range]`），端口在子规则里时
+  读不到；这条前提来自逻辑子规则里 `network:udp` 的端口，已在上一轮按 511 修掉（现在不产生这条前提）。
+- DNS 步骤标题「直连 DNS / 代理 DNS」：两边都按 `dns.viaProxy` 判，22 个目标里除 `www.google.cn`
+  （档案重写差异）外 `viaProxy` 一致。
+- FakeIP 地址上误报「节点拿到的是 IP…」：main 的 `exitNodeNote` 已带 `resolve.fakeIp` 这个闸
+  （与 511 dist 的 `Mn` 同一条件），截图是修复前的。
+
+**5. dnsmasq 转发清单：内核停着部署时不能退回空选择（2026-12-11 晚修，`13030517`）**
+
+真机现象：`.6` 的 baidu「真实路由」右列显示「dnsmasq 把全部查询交给内核 DNS / 内核规则第 N 条命中」，
+`.5`（511）/`.7`（462）都是「LAN DNS / 转发清单里没有它 / 查询没有进内核」。`.5`/`.7` 一致，按上游行为对齐。
+
+- 真因不在「直连不进内核」：两台的入口取证都是 `kernelConn=false`、`route … dev br-lan`、
+  命中 tun 的 `inet4_route_exclude_address_set`，`nativeBypass` 的 `enabled/sets/via` 逐字段相同——
+  baidu 的 TCP 连接都没进内核。进内核的只是 DNS 查询。
+- `.7` 的明文口径：`io(live, snapshot)`——实时选择非空就用实时，否则退回保存的选择快照；`Pr` 把
+  `DIRECT/REJECT` 翻成配置里的内置组名。`system/dns-forward.mjs`：走代理的规则集里出现
+  `domain_keyword` → 整个计划降 `all`，`dnsForwardReason` 写「站点集「X」的规则集「tag」含域名关键词（…）,dnsmasq 展不开」。
+- main 的 `dnsSync` 转发计划在内核停着（部署一开始就停 / 刚升级）时传了**空选择**，于是按档案默认把
+  Microsoft 算成走代理（`.6` 的档案该字段是 proxy，`.5`/`.7` 是 direct），它的 `geosite-microsoft`
+  含 `1drv/onedrive/skydrive` → 整机转发降 `all`。
+- 修复：`dnsSync.Plan` 与 sing-box 装配的 selections 都按 `io(live, snapshot)` 退回快照并翻译内置名。
+  用 `.6` 同一份档案本地跑 core 验证：快照翻译后 expand 11 份（不含 geosite-microsoft）→ `domains`；
+  旧逻辑空选择 expand 12 份 → 关键词 → `all`。修后在「停内核再部署」场景复验：
+  `dnsForward=domains`、`dnsForwardDomains=5686`、`reason=""`，baidu 的模拟终端为
+  `LAN DNS / answeredBy=192.168.2.6 / hijacked=false / forward=upstream / kernelConn=false`，与 `.5` 逐字段一致。
+- 备注：`.6` 与 `.5` 的档案仍有一处不同（Microsoft 站点集默认出口 proxy vs direct），所以部署不能依赖
+  「默认值一样」；按上游「实时选择优先、其次快照」取就与档案差异无关。
+
+**6. 档案对齐后的部署产物差异（第 1 步，2026-12-11 夜取样，只记录不修）**
+
+先按用户指令把 `.6` 档案对齐（`dns.rewrite.enabled=true`、Microsoft `default=direct`，备份
+`/root/profile-before-align.json`），第 0 步复验只剩订阅名、main 独有字段、例外 C 的 511 独有字段，
+以及已记录待查的 `default` 写法（`所有-手动` vs `proxy`）。同一档案下的产物差异：
+
+| 项目 | 511（`.5`） | main（`.6`） | 归类 |
+|---|---|---|---|
+| `dns-rewrite` server 与 2 条默认规则 | 有 | 无（`dns.rules` 43 对 45） | 代码：core `normalizeRule` 用 `NormalizeDomain(domain,false)`，目标 `*.googleapis.com` / `*.google.com` 被判非法，整条丢 |
+| ghfast 直连（route + dns 各 1 条） | 有 | 无（`route.rules` 44 对 45） | 代码：`ghfastDirectHosts` 只接了 mihomo，sing-box 路径没接（511 两条都有） |
+| 节点 DNS 解析器 `dns-sub-<id>` + 50 个节点出站的 `domain_resolver` | 有 | 无（0 个） | 代码：main 把 `nodeDns` 直给 core，`udp://223.5.5.5` 不生成解析器（core 只认 https/tls），`nodedns.go` 知道但不补偿；462 也没有，属 511 新增 |
+| `dns-proxy` 的 `detour` | `国外`（1.1.1.1 命中 `geoip-cloudflare` 规则） | `其他`（选择器的 `default` 是 `直连`） | 代码：上游部署后跑 `applyProxyUpstreamRoutes`（`predictRoute` 按 DNS 上游地址判出口），main 没有这步，留在 core 的兜底 |
+| tun 入站 `auto_redirect_output_mark`（33554468）+ `ip rule fwmark 0x2000024 lookup main` | 有 | 无 | 代码：511 显式写，462 也没有，属 511 新增 |
+| `dnsForwardDomains` 5686 对 5683；`dnsForwardExpanded` 的 `geosite-category-ai-!cn` 230 对 228 | 3 条：`buygpt.pro`、`qwen.ai`、`qwenlm.ai` | — | 规则库版本：`.5` = `da831ff5626d7659b9eed3b94226ced6b0eb1ee7`（2026-12-10）；`.6` = `c23902cd520da6af2ae0a4edb8e9ae19e1058a21`（2026-12-11）。`geosite-cn/google/netflix` 两边 md5 相同，只有 ai / gfw 两份不同 |
+| `nativeBypass.cidrs` | `geoip-cn` 5572、`geoip-private` 200 | `geoip-cn` 5594、`geoip-private` 175 | 同上，规则库版本；`planKey` 两边都是 `null` |
+| 入站其余 14 键、`firstLayer` 其余 21 键、dnsmasq 计划（都 `domains`）与 `/tmp/dnsmasq.cfg01411c.d/open-box.conf` 路径 | 一致 | 一致 | — |
+
+**7. 462 与 511 对照（sing-box，2026-12-11 夜，只读 + 临时改 DNS 上游后恢复）**
+
+`.7`（462）同一档案下的产物：`dns servers = [dns-direct 223.5.5.5/udp, dns-rewrite 127.0.0.1/udp,
+dns-proxy 1.1.1.1/tcp detour=国外, dns-fakeip]`，`dns.rules=44`、`route.rules=43`、`domain_resolver` 0 个、
+无 `auto_redirect_output_mark`。与 511 的差别只有三处：`dns-sub-*` + `domain_resolver`（462 无）、
+ghfast 两条（462 无）、fake-ip 段 `reject 198.18.0.0/16 + 2001:2:0:8000::/49`（462 无）。`dns-rewrite`
+和 `dns-proxy detour=国外` 462 都有，说明 main 缺这两项是对齐问题，不是「上游本来没有」。
+
+detour 算法实测（改 `dns.proxy` → 部署 → 读 `config.json` → 恢复，两台都复原到 `1.1.1.1`/`国外`）：
+
+| 上游 | 462 predictRoute | 462 detour | 511 predictRoute | 511 detour |
+|---|---|---|---|---|
+| 1.1.1.1 | 国外（`geoip-cloudflare`） | 国外 | 国外（`geoip-cloudflare`） | 国外 |
+| 223.5.5.5 | 国内 → 直连 | 国内 | 国内 → 直连 | 国内 |
+| 198.18.0.1 | 国内（`geoip-private`） | 国内 | **reject**（fake-ip 段规则） | **拒绝** |
+
+结论：detour 口径两台上游一致（写命中规则的出口选择器，兜底直连不写、拒绝写内置拒绝），
+`198.18.0.1` 的差异来自 511 新增的 fake-ip 段 reject 规则（main 已有这条规则）。所以 main 缺的只是
+「部署后按上游地址跑一遍目标分流并写 detour」这一步，不是算法版本差异。
+
+511 二进制字符串旁证（只作推断）：`ghfast` 3 处（`ghfast.top`、`gh.llkk.cc`、`https://ghfast.top`）、
+`auto_redirect_output_mark` + `auto-redirect-output-mark` 各 1、`dns-sub-` 21、`dns-rewrite` 9
+（含 `[dns-rewrite]` 日志）、`openbox-panel/server/internal/dnsdiag.NormalizeDomain` 1；
+`routeProxyDnsUpstreams` / `predictRoute` 0（打包后符号被裁）。`.5` 的 `panel/server/` 只有 `defaults`、
+`resources`，没有 `.mjs`、没有 `package.json`，前端只有 `dist/assets/*.js.gz`（压缩打包），无明文后后端。
+
+三语对账（511 dist 语言包 2527 键 / main 2560 键，en、zh、zh-tw 三份键集一致）：缺 64 = 48 个
+`business*`（C）+ `bandwidthHelpCurrentBusiness`（C）+ `customDnsAdd`（G）+ 14 个 `clientDownload*`（D），
+全部属例外，不计待对齐；多 97 = 38 个 `nodePort*` + 59 个 `dnsFakeIpFilter*`（均 E）；值不同 2 处：
+`chainProxyEmptyHint`（B）、`subscriptionEmptyHint`（上游「还没有订阅，去」vs main「还没有订阅。」，
+不属已列 B，待定）。共有键顺序与上游不同（不参与对账）。
+
+例外残留：`clientDownload*`、`customDnsAdd` 在 `panel/src`、`backend` 源码中已无引用（仅文档提及）；
+`business*` 只剩 GeoIP 目录文案、`ipTypeBusiness`（C 明确保留）、`removedProfileKeys`/注释。
+`uninstall.sh` 与上游（`origin/catch-up-upstream:scripts/uninstall.sh`）只差例外 F 那一段；
+`.6` 的 `openbox-panel cleanup -h` 正常打印用法、退出码 0，`internal/cleanup` 在二进制里
+（`internal/cleanup.(*Service).Run`）。
+
+**8. 补证：整份 config 结构化 diff + nft/ip rule + 二进制归属（2026-12-11 深夜）**
+
+- 整份 diff（扣订阅字段、去节点 `domain_resolver` 后）：outbounds 只剩 `所有-自动` 的
+  `interrupt_exist_connections`（511 为 true，main 缺该键）与选择项差异（`所有-手动` 默认
+  美国05/美国02、462 的 Github 默认 `所有-自动`）；`route.rules` 与 `dns.rules` 去掉 ghfast /
+  rewrite 后**逐条同序一致**（LCS = 44/44 与 43/43）；`rule_set` 只有 path 前缀不同；
+  `route.auto_detect_interface` 511=false、main/462=true（新差异，待查）；
+  `dns.final/strategy/reverse_mapping` 一致。
+- nft：`.5`/`.7` 的 `inet openbox` 都有 `entry_bypass_out`、`terminal_dns_forward`、
+  `terminal_dns_egress`，`.6` 只有 `entry_bypass_in`。根因在
+  `backend/internal/mihomo/entrynftprofile.go`：`BuildEntryNftFromProfile` 没传
+  `DNSUpstreamIPs`（→ 路由器自身到直连 DNS 不记号）、`TunDNSAddresses` / `ProtectTunDNS`
+  （→ 不拦终端直打 TUN DNS / fakeip 池）。512 的 `auto_redirect_output_mark` 在
+  `inet sing-box` 里被 `prerouting_prematch`、`output_prematch`、`output` 等 9 条
+  `meta mark 0x02000024 … return` 用到；`.6` 无这些规则。
+- `ip rule`：`.5` 多 `8997 fwmark 0x2000024 lookup main`、`9000 … goto 9002`、
+  `32768 not from all fwmark 0x2000024 lookup 2022`；`ip route show table all` 除表号与
+  链路本地 IPv6 外一致。
+- `inet4_route_address_set`：`.5` 1253 条枚举，`.6` 只有 `0.0.0.0/0`（exclude 1415 条）。
+  语义差异待查，未验证。
+- 二进制：`sing-box` `.5`/`.6` 同 sha `5e2944b9…`（1.14.4-openbox-68），`.7` 为
+  `1.14.4-openbox-59`；`dns-sub-`(21)/`dns-rewrite`(9) 只在 511 的 `openbox-panel` 里，
+  sing-box 二进制 0；`auto_redirect_output_mark` 在 sing-box 有、`openbox-core` 0 →
+  修复 1/3/5 落在 core 的配置生成。`.6` 的 `sing-box check -c` 退出 0。
+- dns-rewrite 已复现：`NormalizeDomain("*.googleapis.com",false)=""`、`(…,true)` 原样；
+  `.5` 用 busybox nslookup：`www.googleapis.cn → canonical name = www.googleapis.com`
+  （198.19.0.13）；`.6` 无 CNAME（198.19.0.20）。511 的 server 是
+  `{"type":"udp","server":"127.0.0.1","server_port":7854}`，规则按 `source` 展开成
+  `domain_suffix`，`domain` 是改写目标、`addresses=[]` 时答 CNAME。
+- detour 补测（改上游后恢复）：`9.9.9.9`（无规则命中 → final 其他）detour=`其他`；
+  `192.168.2.1`（`ip_is_private` → 直连）**不写 detour**；DoT `dns.google:853` →
+  detour=`Google` + `domain_resolver: dns-proxy-bootstrap`（bootstrap = 223.5.5.5/udp）；
+  DoH `https://1.1.1.1/dns-query` → detour=`国外` + `path`。`.7` 四项逐字相同。
+  `tcp://`/`udp://` 的域名上游被档案校验拒绝（只接受 IP、DoT host、DoH URL、wan）。
+- 节点 DNS（`.5`）：udp/tcp/tls/https 各生成 `dns-sub-<12hex>`，类型随协议；50/50 个节点
+  出站带 `domain_resolver`（全部是域名型节点，IP 直写节点 0 个）；`nodeDns=null` 时不生成
+  `dns-sub`，但 50 个节点仍带 `domain_resolver: {server: dns-direct, strategy: prefer_ipv4}`。
+  12hex 随 nodeDns 变化，但与 id/url/name 的单串/组合 sha1/sha256/md5 前 12 位都不匹配，算法未定。
+- 档案字段：`domainUpstreams`/`fakeIpRange`/`filter` 在 `.5`/`.7` 都不存在（main 自增，
+  默认关闭/空，产物无差异）；`nodeDnsAuto` 只有 main 有；`updates` `.5` 无通道、`.7` 有
+  channel+checkChannel、main 有 channel+days（面板侧，不影响内核产物）。`.6` 的
+  `fakeIpRange=""` → fakeip 池仍 198.19.0.0/16，reject 198.18.0.0/16 是写死（511 无该字段）。
+  `.7` 的订阅 `nodeDns=null`、`.5` 是 `udp://223.5.5.5`，是真实档案差异。
+- `uninstall.sh` 与 `.5` 实际安装版逐行 diff 只多例外 F 那一段（438 行 vs 450 行）。
+- B 概览顶栏：`OverviewCtrl.vue` 左=`activation.defaults.left`、右=`kernelVersionText()`
+  （与 `KernelServiceCard.vue` 同一函数）；`.5` 左 `Open-Box v0.1.511`、`.6` 左
+  `Open-Box v1.1.534`，两边右都是 `sing-box 1.14.4-openbox-68` → 一致。
+- default 写法：sing-box 的 Clash API 对 selector `DELETE /proxies/<组>` 返回 405，
+  设备级清空实验未执行（未改库）。代码级复现 `core/internal/routing/outbound.go`
+  `effectiveOutbound`：`proxy` → `所有-自动`（第一个非内置成员），`所有-手动` → `所有-手动`，
+  空 → `直连` ⇒ **选择缺失时语义不同**（组不同），不是单纯写法差异。
+
+**9. `default` 写法：代码问题，高优先级（2026-12-11，设备级实验已复现）**
+
+- 现象：`.5`/`.7` 的 9 个代理策略 `routing.policies[].default` 写具体组 `所有-手动`；main 的种子与老库写哨兵 `proxy`。
+- 设备级实验（`.6`，备份 `/root/bak-1342/openbox-before-default2.sqlite`）：停内核后清掉
+  `Google`/`国外` 的选择再部署 → 两个 selector 的 `default` 变成 `所有-自动`；恢复数据库后
+  `config.json` sha256 回到 `a281958b…`，selections/profile/groups/subscriptions/nodes 逐键一致。
+- 代码：`core/internal/routing/outbound.go` 的 `effectiveOutbound`——`proxy` = 第一个非内置成员
+  （这里是 `所有-自动`），`所有-手动` = 该组，空 = `直连`。所以两种写法在“选择缺失”时**语义不同**：
+  main 落到自动组，511 落到手动组。
+- 判定：代码问题（高优先级），与 3/4/5/6 一起排计划，本轮不修。
+
+**10. 第 0 步关闭（2026-12-11 深夜）**
+
+- 三台重新导出后唯一真实选择差异：`.7` 的 Github 策略 default 与当前选中都是 `所有-自动`，
+  `.5`/`.6` 是 `所有-手动`。用户确认登记为**已知档案差异**，不再修正，第 0 步按此关闭。
+- `.7` 的订阅 `nodeDns=null`（`.5`/`.6` 为 `udp://223.5.5.5`）同样只登记。
+
+**11. `8997` legacy `0x2024` 规则（main 兼容规则，511 无）**
+
+- 511 的 ip rule 有两条 `8997`：`fwmark 0x2000024 lookup main`（tun 的 auto_redirect_output_mark）
+  与 `fwmark 0x2024 lookup main`（旧版输出标记）。
+- main 的 initd 原先只装 `0x2024`（pref 8999）。对齐后装 `0x02000024`（pref 8997），并**额外保留**
+  一条 `fwmark 0x2024 lookup main`（pref 8997）——升级前部署的旧配置仍用 0x2024，保留这条让它们
+  继续走 main 表；它不影响新配置（新配置带的是 0x2000024）。因此 `.6` 与 `.5` 的 ip rule 逐条一致，
+  内部多出来的只是「旧 pref 8999 的清理逻辑」。
+
+**12. 节点 DNS（dns-sub）已对齐（2026-12-11 深夜，`2c6383ca`）**
+
+- 根因：core 的 `ValidateNodeDNS` 只认 https/tls，`udp://223.5.5.5` 被判非法 → 不生成解析器、
+  节点也不带 `domain_resolver`。
+- 修复：协议按 url scheme 推断（udp/tcp/tls/https），udp/tcp 只收 IP、不带路径/bootstrap；
+  tag 改为 `dns-sub-<sha256(proto://host:port[/path]|bootstrap) 前 12 位>`（订阅 id 是随机 8 字节、
+  恢复时还会重建，不能用作稳定键）；同 nodeDns 只生成一台（同 tag 去重）；订阅没配 nodeDns 时
+  节点 resolver 指 `dns-direct`；resolver 写成 `{server, strategy: prefer_ipv4}`。
+- `.6` 实测（49 个节点，全为域名型）：
+  udp/tcp/tls/https 各生成对应 type 的 dns-sub，49 个出站带 resolver；`nodeDns=null` 时不生成
+  dns-sub，49 个 resolver 指 dns-direct；tag 在多次部署间稳定。
+- 与 `.5` 对照：`dns.servers` 现在逐项相同（`dns-sub` 的 tag 除外，类型/服务器一致），
+  只差 `dns-proxy.detour`（`其他` 对 `国外`，属最后一项修复）。
+
+**13. dns-proxy detour 已对齐（2026-12-12 凌晨，`ad7cfdd1`）**
+
+- 部署装配后按目标分流给每个 `dns-proxy*` 上游判一次：内置直连删 detour、拒绝写内置拒绝、其余写
+  命中出口；判不出来保留兜底并记 warning。**detour 指向选择器**，组内换节点不影响它；改规则需重新部署。
+- 实现坑：`Built.JSON()` 在 `rawConfigBytes` 非空时直接返回 core 的原始字节，改 map 会被静默丢掉；
+  加 `InvalidateRaw()` 并在钩子之后调用才写出新内容。
+- 钩子放在规则集路径落盘之后（否则 FileSets 读不到路径，判定退化成兜底）。
+- DoH 显式写 `path: /dns-query`（core `dnsServerEntry`），与 511 逐字一致。
+- `.6` 实测六种上游与 `.5` 相同：1.1.1.1→国外、223.5.5.5→国内、198.18.0.1→拒绝、192.168.2.1 不写、
+  DoT `dns.google`→Google + `dns-proxy-bootstrap`、DoH→国外 + path；内核停止后部署仍为国外。
+- 至此 `.6` 的 dns 段与 `.5` 逐项一致（`dns-sub` 的 tag 除外），route 45/45。
+
+**14. domains 模式补 noresolv=1（2026-12-12，与 462/511 一致）**
+
+- 真机：`.5`(511)/`.7`(462) 的 `/etc/config/dhcp` 都有 `option noresolv '1'`，`dnsmasq-takeover.txt`
+  也记 `noresolv=1`；`.6` 没有。462 与 511 一致 → main 必须补。
+- 修复：domains 分支的 uci 目标里强制 `noresolv=1`（备份仍记用户原值，切回 none 时还原）。
+- 实测：`.6` 的 `/etc/config/dhcp` 与 `.5` 逐行一致；内核停止后部署仍为 1，转发 5689 行、
+  dnsForward=domains/5686。
+
+**15. terminal-test 取证字段：旁路补 `via=forward`（2026-12-12）**
+
+- `.5` 的旁路结果带 `entry.via="forward"`，main 只写 kind/device/masquerade；已补。
+- 复测 `.6` `www.baidu.com`：`kind=bypass, via=forward, device=br-lan`，与 `.5` 一致。
+- `kernel.seen=false`（github/youtube/netflix）：现场抓证——探测期间 Clash `/connections` 里抓到
+  `sourceIP=192.168.2.160, sourcePort=45264`（与该次 `exit.localPort` 相同）且 host=github.com；
+  conntrack 同为 `sport=45264` 的 TIME_WAIT、回包被改写（sport=36923）；`entry=redirect`、GET 200。
+  说明连接确实进了内核，`seen=false` 是读取瞬间连接已从内核连接表消失的时序（读表窗口 1.5s×150ms
+  与 462/511 的 0/150/250/350/450ms 同量级），不是分流差异，归「与 511 一致」。
+
+**16. 入口 need 集合按 462/511 的 flip-files 生成（2026-12-12，`9dd02437`）**
+
+- 462 明文 `system/flip-files.mjs`：whitelist 时 `need-all=["::/0"]`（blacklist 才 0/0+::/0）；
+  `need-<geoip>` = 该集合此刻走代理/拒绝 ? full : placeholder；`need-fakeip` = 198.18.0.0/15 + 2001:2::/49。
+- `.5` 反编译佐证：`need-all.srs` 只有 `::/0`，`need-fakeip` = 198.18.0.0/15 + 2001:2::/49，
+  `need-cidr` = 74.125.250.0/24 + 142.251.215.0/24（与 geoip-google 重叠，占位不影响并集）。
+- main 改为同一规则；用 `.5` 的 5 份 geoip 做同库对照：`.5=2024`、`.6=2024`，逐元素差异 0；
+  各自规则库下 `.6=2069`，差异只来自 geoip-cloudflare/google/tor/cn/facebook 的版本（md5 不同）。
+- `kttwo.client.nexkt.cloud`：`entry=bypass, via=forward`，与 `.5` 一致。
+- 例外 E：`nodePorts` 仍在（档案与渲染未动），sing-box 配置里 fake-ip-filter 规则数 0（仅 mihomo）。
+
+**17. 入口 nft 按 511 对齐（2026-12-12）**
+
+- 462/511 逐项实测：`directBypass` 关、规则为空时，511 **不写** `entry_bypass_in`（推翻「无条件写」的推断），
+  但仍写一条 dnsmasq 兜底 `terminal_dns`（`iifname br-lan` + 非私网目标 + `redirect to :53`）；切到 hijack 后这条消失。
+  462 没有这条兜底。`entry_bypass_in` 的 fallback_keep4 在 511 下即使 clientRoutes 为空也生成
+  （`firstLayer.sourceScopedFallback=true`，reason「Mihomo 使用入口 nft 排除集合按来源放行直连地址」）。
+- 511 的 `terminal_dns_forward/egress` 顺序固定为 `172.19.0.2 → 198.18.0.0/15 → 198.18.0.2 → 2001:2::/48 → fdfe`，
+  且 `direct_ip4/6`、`fallback_keep4` 的 elements 按字符串排序；`entry_bypass_out` 单条地址也带花括号
+  `{ 223.5.5.5 }`。main 已按此改 `entrynft.go`，mihomo 入口 nft 与 `.5` **md5 相同**（29 行 86891 字节）。
+- `DirectIPCidrs` 实测（在 `.5` 加一条终端分流触发 scoped）：direct_ip4/6 = 入口旁路集合 + 直连 IP 计划，
+  扣 fakeip / benchmark 保留段后的 4311/1459 条；非 scoped 不写（provider 走 mihomo.yaml）。
+  与 `.6` scoped 逐元素一致，来源是计划合并结果，不是读 `ob-entry-direct` provider。
+- `ob-entry-direct` 第三处依据：`.5` 的 rule-provider 为 `format: "mrs"`、path `*.mrs`，
+  `.5` 全部 22 个 provider 都是 mrs（4 个 text、0 个 yaml）；`.7`（462）与 `.6`（main）仍是 yaml。
+  本轮只记录依据，未改导出格式。
+- 双内核验收：切「后端设置 → 切换内核」后，
+  mihomo 开/关 directBypass 两台 md5 分别 `43b0dc44…` / `612a9d42…`；
+  sing-box 开/关两台 md5 均 `8c5c02f4…`（32 行 1941 字节）。
+- 节点端口（例外 E）`.6` 两内核都监听 `127.0.0.1:8001`，经它访问 `ip.net.coffee` 出口
+  `209.9.202.239` / `loc=HK`；fake-ip-filter 仍只在 mihomo 配置里（sing-box 0 条，预期）。
+- 回归：baidu/google/kttwo 的规则路由 matched/owner/chain 两内核一致；kttwo 真实拨号在 mihomo 下两台都
+  `connection refused`（目标侧），sing-box 下 `.5` 成功、`.6` `connection closed`，另见 `route.auto_detect_interface`
+  的既有 true/false 差异（未在本轮改）。
+
+# 2026-12-14 订阅分享与部署路径真机复核
+
+## 订阅分享(已对齐 511)
+
+依据：`.5`（511）实测、v0.1.462 源码 `panel/server/api/subscription-shares.mjs` / `engine/subscription-share-names.mjs`、`.6` 同源差分。
+
+- UA：`/clash/i` 或 `/mihomo/i` 命中 → 最小 Clash `proxies`；`?format=clash|mihomo` 强制最小，`?format=singbox` 强制 JSON。
+- 非 Clash 单源：有本地 `content` 按原文格式返回并重写引用；URL 订阅没有原文，用节点快照返回 sing-box JSON。
+- 引用重写：Clash `proxies[].name` / `proxy-groups[].proxies` / `dialer-proxy` / `rules`（含 `no-resolve`）/ `sub-rules`；sing-box `outbounds`、`endpoints` 的 `tag`、`outbound`、`detour`、`default`、`route.rules[].outbound`；链接 vmess `ps`、其他 `#name`（URL 编码）。
+- 多订阅：全 Clash 只合并 `proxies`；全 sing-box 合并 `outbounds`/`endpoints`；全链接按行拼接；混合重建 sing-box JSON。
+- URL 全源失败：保存 0 节点 `degraded` 记录，`failedUrls`/`warning` 用 511 的 curl 原文；分享返回 502，连接拒绝 131B、超时 107B 与 511 逐字一致。
+- 状态：禁用 404 27B `subscription share disabled`；无效 token 404 28B `subscription share not found`；HEAD 200 空 body；POST 前端 HTML。
+- 差分：Clash 最小、Clash 原文、JSON 源、base64/链接源、混合多订阅、特殊字符/重名、sing-box detour/default、`format` 全部已测格子字节级一致。
+- 提交：`4dbe86a0`、`b4588faf`；Backend CI success。
+
+## 部署路径(非例外待对齐项，必须修)
+
+- **mihomo**：511 启动 1/2/8/20/50 秒崩均不回收，且 0/2/8 秒 auto_redirect FATAL 不降级；main 仍有 1/2/8 秒校验/晚崩回滚和 auto_redirect 降级。mihomo 路径必须按 511 修，不属于例外 A~G。
+- **sing-box**：511 启动 0/1/2 秒进 `verify` 回滚，8 秒在约 16 秒 `verify` 回滚并能在 auto_redirect 8 秒降级纯 tun；3/20/50 秒不回收。main 3 秒仍回滚，20/50 秒在固定面板下不回收；8 秒降级后最终 `run=false` 受假内核仍继续崩溃影响，未判定降级失败。
+- **熔断**：511 mihomo 3 秒崩 5 分钟内约 180 秒熔断，`stage=verify`、停内核、恢复直连、`autostart=false`；main 同场景 5 分钟仍 `running`、`autostart=true`。sing-box 熔断也必须对齐，未测。
+- **DNS**：mihomo 两机都是全局 `server=127.0.0.1#7853`；sing-box 两机都是 `plan=domains` 的 `server=/域名/127.0.0.1#7853`。这是内核形态差异，不是 main/511 差异；`.5`/`.6` 按内核一致。
+- 未测：瞬时错误/tun 启动重试、单次崩溃 15 分钟恢复、10 分钟内两次/间隔超 10 分钟两次、sing-box 熔断、mihomo 20 秒 5 分钟。

@@ -5,7 +5,9 @@ package clientapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -25,6 +27,7 @@ type Service interface {
 // ConfigService 是本地分流同步状态要用的功能(*clientapp.Service 满足)。
 type ConfigService interface {
 	ClientConfig(ctx context.Context) (clientapp.Issue, error)
+	Issued(ctx context.Context) (clientapp.Issue, error)
 	SetClientConfigEnabled(ctx context.Context, enabled bool) (bool, error)
 	RotateClientConfig(ctx context.Context) (clientapp.Issue, error)
 }
@@ -32,11 +35,6 @@ type ConfigService interface {
 // FileService 是导出文件要用的功能(*clientapp.Service 满足)。
 type FileService interface {
 	ExportFile(ctx context.Context, lan, publicBase string) (clientapp.Bundle, error)
-}
-
-// SyncService 是 App 公开同步接口要用的功能(*clientapp.Service 满足)。
-type SyncService interface {
-	Sync(ctx context.Context, nonce, ip string) (clientapp.SyncResult, error)
 }
 
 // PairService 是上游口径的 App 在线配对与按 token 拉配置(*clientapp.Service 满足)。
@@ -69,12 +67,11 @@ type EgressService interface {
 	DetectEgressCountry(ctx context.Context) (clientapp.EgressCountry, error)
 }
 
-// Deps 是本分组的依赖。Config 为 nil 时 client-config* 回 503,File 为 nil 时 client-config/file 回 503,Sync 为 nil 时 /client/v1/config 回 503,Share 为 nil 时 share-codes(含 {id}/rotate)和 /client/v1/share 回 503,Egress 为 nil 时 egress-country 回 503。
+// Deps 是本分组的依赖。Config 为 nil 时 client-config* 回 503,File 为 nil 时 client-config/file 回 503,Share 为 nil 时 share-codes(含 {id}/rotate)和 /client/v1/share 回 503,Egress 为 nil 时 egress-country 回 503。
 type Deps struct {
 	Service Service
 	Config  ConfigService
 	File    FileService
-	Sync    SyncService
 	Pair    PairService
 	Share   ShareService
 	Egress  EgressService
@@ -100,13 +97,8 @@ func Register(mux *http.ServeMux, d Deps) {
 	mux.HandleFunc("/api/openbox/client-config/file", httpx.Methods(map[string]http.HandlerFunc{
 		http.MethodPost: d.configFile,
 	}))
-	// App 用的公开同步接口:路径在 /api/ 之外,不过登录鉴权(鉴权只拦 /api/),凭 nonce 访问。
-	mux.HandleFunc("/client/v1/config", httpx.Methods(map[string]http.HandlerFunc{
-		http.MethodGet: d.syncConfig,
-	}))
-	mux.HandleFunc("/client/v1/share", httpx.Methods(map[string]http.HandlerFunc{
-		http.MethodGet: d.shareGet,
-	}))
+	// App 用的公开接口:路径在 /api/ 之外,不过登录鉴权(鉴权只拦 /api/)。
+	// 511：/client/v1/share 已无公开 GET 路由，未知 /client/v1/* 由 clientV1Fallback 返回纯文本 404。
 	mux.HandleFunc("/client/v1/{routerId}/share/{serverId}/pair", httpx.Methods(map[string]http.HandlerFunc{
 		http.MethodGet:  d.sharePairGet,
 		http.MethodPost: d.sharePairPost,
@@ -158,7 +150,6 @@ func Register(mux *http.ServeMux, d Deps) {
 // info 对应前端 fetchClientAppInfo。路由器 ID 第一次读时生成并保存,所以这是个「读时可能写一次」的 GET,
 // 只写自己的数据文件,不碰系统。
 func (d Deps) info(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.Service == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "客户端 App 服务不可用")
 		return
@@ -168,44 +159,45 @@ func (d Deps) info(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "读取客户端 App 信息失败: "+err.Error())
 		return
 	}
-	httpx.JSON(w, http.StatusOK, info)
+	httpx.JSONSorted(w, http.StatusOK, info)
 }
 
 // 配对码是凭据:响应一律 no-store,日志里不出现请求 / 响应内容(本服务的访问日志只记方法、路径和状态)。
 
 // configGet 对应前端 fetchClientConfig。第一次读时生成并保存配对码,同步开关默认关。
 func (d Deps) configGet(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.Config == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "客户端配置服务不可用")
 		return
 	}
-	is, err := d.Config.ClientConfig(r.Context())
+	is, err := d.Config.Issued(r.Context())
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "读取客户端配置失败: "+err.Error())
 		return
 	}
-	httpx.JSON(w, http.StatusOK, is)
+	httpx.JSONSorted(w, http.StatusOK, is)
 }
 
 // configEnabled 对应前端 setClientConfigEnabled。请求体必须是 {"enabled": true|false}。
 func (d Deps) configEnabled(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.Config == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "客户端配置服务不可用")
 		return
 	}
-	var body struct {
-		Enabled *bool `json:"enabled"`
+	// 511 实测:缺 enabled(含坏 JSON/数组)→ 400 "enabled must be a boolean";
+	// 有该键但不是布尔值(如 "yes")→ 按 false 处理并保存。
+	rawB, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxEnabledBody))
+	var m map[string]any
+	if rerr == nil {
+		_ = json.Unmarshal(rawB, &m)
 	}
-	if !httpx.DecodeJSON(w, r, &body, maxEnabledBody) {
+	v, exists := m["enabled"]
+	if !exists || v == nil {
+		httpx.Error(w, http.StatusBadRequest, "enabled must be a boolean")
 		return
 	}
-	if body.Enabled == nil {
-		httpx.Error(w, http.StatusBadRequest, "enabled 必须是 true 或 false")
-		return
-	}
-	on, err := d.Config.SetClientConfigEnabled(r.Context(), *body.Enabled)
+	enabled, _ := v.(bool)
+	on, err := d.Config.SetClientConfigEnabled(r.Context(), enabled)
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "保存同步开关失败: "+err.Error())
 		return
@@ -215,7 +207,6 @@ func (d Deps) configEnabled(w http.ResponseWriter, r *http.Request) {
 
 // configRotate 对应前端 rotateClientConfig:更换配对码,之前导入的设备和导出的文件都会失效。
 func (d Deps) configRotate(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.Config == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "客户端配置服务不可用")
 		return
@@ -225,7 +216,7 @@ func (d Deps) configRotate(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "更换配对码失败: "+err.Error())
 		return
 	}
-	httpx.JSON(w, http.StatusOK, is)
+	httpx.JSONSorted(w, http.StatusOK, is)
 }
 
 // maxFileBody 是 POST client-config/file 的请求体上限:只有 lan 和 publicBase 两个短字符串。
@@ -234,19 +225,18 @@ const maxFileBody = 8 << 10
 // configFile 对应前端 fetchClientConfigFile:请求体 {lan, publicBase}(都可以空),返回封好的导出文件。
 // 参数不合格 400;文件等于凭据,响应 no-store,不写日志。
 func (d Deps) configFile(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.File == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "客户端配置服务不可用")
 		return
 	}
-	var body struct {
-		Lan        string `json:"lan"`
-		PublicBase string `json:"publicBase"`
-	}
-	if !httpx.DecodeJSON(w, r, &body, maxFileBody) {
-		return
-	}
-	b, err := d.File.ExportFile(r.Context(), body.Lan, body.PublicBase)
+	// 511 实测:请求体解析失败 / 超长 / 字段类型不对都不报错,按缺省空串继续生成;
+	// lan / publicBase 只取字符串值,不做格式校验(与 462 的 typeof 判断同口径)。
+	raw, _ := io.ReadAll(r.Body)
+	var body map[string]any
+	_ = json.Unmarshal(raw, &body)
+	lan, _ := body["lan"].(string)
+	publicBase, _ := body["publicBase"].(string)
+	b, err := d.File.ExportFile(r.Context(), lan, publicBase)
 	if err != nil {
 		var ie *clientapp.InputError
 		var tl *clientapp.ContentFilterTooLargeError
@@ -263,48 +253,14 @@ func (d Deps) configFile(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, b)
 }
 
-// syncConfig 是 App 的公开同步接口:GET /client/v1/config?p=<nonce>(nonce 就是导入码里的 p)。
-// 同步开关关着 403 {error:"disabled"}(前端注释写明的约定);来源 IP 被限速 429 加 Retry-After;nonce 对不上 404;
-// nonce 对上了但启用的内容过滤规则超过同步上限 409 {error:"content filter too large"}(不截断,也不更新 lastSyncAt);
-// 成功 200 返回封包(没有配对码解不开)。取来源 IP 用连接对端地址,不信任 X-Forwarded-For(谁都能伪造)。
-// 响应一律 no-store;日志只记方法、路径和状态,query 里的 nonce 不进日志。
-func (d Deps) syncConfig(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	if d.Sync == nil {
-		httpx.Error(w, http.StatusServiceUnavailable, "客户端配置服务不可用")
-		return
-	}
-	res, err := d.Sync.Sync(r.Context(), r.URL.Query().Get("p"), peerIP(r))
-	if err != nil {
-		var le *clientapp.LimitedError
-		var tl *clientapp.ContentFilterTooLargeError
-		switch {
-		case errors.Is(err, clientapp.ErrDisabled):
-			httpx.Error(w, http.StatusForbidden, "disabled")
-		case errors.As(err, &le):
-			secs := int((le.After + time.Second - 1) / time.Second)
-			w.Header().Set("Retry-After", strconv.Itoa(max(secs, 1)))
-			httpx.Error(w, http.StatusTooManyRequests, le.Error())
-		case errors.Is(err, clientapp.ErrSyncNotFound):
-			httpx.Error(w, http.StatusNotFound, "not found")
-		case errors.As(err, &tl): // 已通过 nonce 才会走到这里;启用的内容过滤规则超过同步上限,不截断
-			httpx.Error(w, http.StatusConflict, "content filter too large")
-		default:
-			httpx.Error(w, http.StatusInternalServerError, "同步失败")
-		}
-		return
-	}
-	httpx.JSON(w, http.StatusOK, res)
-}
-
-// maxShareCodesBody 是 POST share-codes 的请求体上限:最多 64 台服务器、每条链接最多 4096 个字符(JSON 转义和多字节字符留足余量)。
-const maxShareCodesBody = 1 << 20
+// maxShareCodesBody 是 POST share-codes 的请求体上限。实测 v0.1.509:请求体 60027 字节回 200、
+// 65563 字节回 400 links required,边界就是 64 KiB(上游用 http.MaxBytesReader 的同一档)。
+const maxShareCodesBody = 64 << 10
 
 // shareCodes 对应前端 fetchShareCodeSeals:请求体 {links: {服务器 id: 节点分享链接}},返回 {服务器 id: {pairCode, gen, sealed}}。
 // 档案里没有的服务器、链接为空或超过 4096 字符的,回包里没有。第一次为某台服务器出码时生成它的配对码,配对码属于凭据:
 // 响应 no-store,不写日志。
 func (d Deps) shareCodes(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.Share == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "客户端配置服务不可用")
 		return
@@ -312,11 +268,12 @@ func (d Deps) shareCodes(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Links map[string]string `json:"links"`
 	}
-	if !httpx.DecodeJSON(w, r, &body, maxShareCodesBody) {
-		return
-	}
-	if body.Links == nil {
-		httpx.Error(w, http.StatusBadRequest, "links 必须是对象")
+	// 实测 v0.1.509:空请求体、坏 JSON、links 不是对象、请求体超 64 KiB 一律 400 {"error":"links required"},
+	// 不区分原因、也不回 413。v0.1.462 在 links 是数组时反而回 200 {}、坏 JSON 回 express 的解析文案,
+	// 两版不一致,按口径对齐 509。
+	r.Body = http.MaxBytesReader(w, r.Body, maxShareCodesBody)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Links == nil {
+		httpx.Error(w, http.StatusBadRequest, "links required")
 		return
 	}
 	out, err := d.Share.ShareCodes(r.Context(), body.Links)
@@ -337,7 +294,6 @@ func (d Deps) shareCodes(w http.ResponseWriter, r *http.Request) {
 // 服务器不存在 404;没接档案修改能力 503;档案里别的共享服务器有不合格的项(整份写回被校验拦下)400 带原因。
 // 配对码和新密码是凭据:响应 no-store,不写日志(访问日志只记方法、路径和状态)。
 func (d Deps) shareRotate(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.Share == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "客户端配置服务不可用")
 		return
@@ -347,7 +303,8 @@ func (d Deps) shareRotate(w http.ResponseWriter, r *http.Request) {
 		var ie *clientapp.InputError
 		switch {
 		case errors.Is(err, clientapp.ErrServerNotFound):
-			httpx.Error(w, http.StatusNotFound, "没有这台共享服务器")
+			// 实测 .5(v0.1.509)与 .7(v0.1.462)都是 404 {"error":"not found"},文案照上游。
+			httpx.Error(w, http.StatusNotFound, "not found")
 		case errors.Is(err, clientapp.ErrUnavailable):
 			httpx.Error(w, http.StatusServiceUnavailable, "更换配对码不可用")
 		case errors.As(err, &ie):
@@ -361,10 +318,9 @@ func (d Deps) shareRotate(w http.ResponseWriter, r *http.Request) {
 }
 
 // shareGet 是 App 取回共享服务器节点配置的公开接口:GET /client/v1/share?sid=<服务器 id>&g=<代数>(码里的 sid 和 g)。
-// 口径与 /client/v1/config 相同:同步开关关着 403 {error:"disabled"},来源 IP 被限速 429 加 Retry-After,
+// 同步开关关着 403 {error:"disabled"},来源 IP 被限速 429 加 Retry-After,
 // 服务器不存在 / 代数对不上 404,成功 200 返回封包(没有这台服务器的配对码解不开)。响应 no-store,日志不记 query。
 func (d Deps) shareGet(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.Share == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "客户端配置服务不可用")
 		return
@@ -401,7 +357,6 @@ func peerIP(r *http.Request) string {
 // egressCountry 对应前端 detectEgressCountry:按出口公网 IP 判一次国家(只查不改设置),返回 {ip, country, at}。
 // 出口 IP 没变就沿用上次的国家;内核没在运行 / 没接上判断 503;三家 IP 接口都问不到 502;别的错误 500。
 func (d Deps) egressCountry(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if d.Egress == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "出口国家判断不可用")
 		return
@@ -448,9 +403,9 @@ func (d Deps) pairPost(w http.ResponseWriter, r *http.Request) {
 		Nonce string `json:"nonce"`
 		Proof string `json:"proof"`
 	}
-	if !httpx.DecodeJSON(w, r, &body, 2<<10) {
-		return
-	}
+	// 上游 v0.1.509 先认路由器、再看请求体:空请求体是 404 {"error":"unpaired"},不是 400。
+	// 解析不出来就按空 nonce/proof 走,由服务层判「没配对」。
+	_ = httpx.DecodeJSONTolerant(w, r, &body, 2<<10)
 	sealed, err := d.Pair.PairPost(r.Context(), r.PathValue("routerId"), body.Nonce, body.Proof)
 	if err != nil {
 		writePairErr(w, err)
@@ -535,7 +490,7 @@ func writePairErr(w http.ResponseWriter, err error) {
 		httpx.Error(w, http.StatusTooManyRequests, "locked")
 	case errors.As(err, &bad):
 		httpx.JSON(w, http.StatusForbidden, map[string]any{"error": "bad_code", "remaining": bad.Remaining})
-	case errors.Is(err, clientapp.ErrTokenNotFound):
+	case errors.Is(err, clientapp.ErrTokenNotFound), errors.Is(err, clientapp.ErrSyncNotFound):
 		httpx.Error(w, http.StatusNotFound, "not found")
 	case errors.Is(err, clientapp.ErrSnapshotChanged):
 		httpx.Error(w, http.StatusNotFound, "snapshot changed")
@@ -596,9 +551,8 @@ func (d Deps) sharePairPost(w http.ResponseWriter, r *http.Request) {
 		Nonce string `json:"nonce"`
 		Proof string `json:"proof"`
 	}
-	if !httpx.DecodeJSON(w, r, &body, 2<<10) {
-		return
-	}
+	// 同上:共享服务器的 pair 也是先认路由器/服务器,空请求体走 404,不报 400。
+	_ = httpx.DecodeJSONTolerant(w, r, &body, 2<<10)
 	sealed, err := d.Share.SharePairPost(r.Context(), r.PathValue("routerId"), r.PathValue("serverId"), body.Nonce, body.Proof)
 	if err != nil {
 		writePairErr(w, err)
@@ -608,7 +562,7 @@ func (d Deps) sharePairPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d Deps) clientV1Fallback(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
+	// 511:/client/v1 未知路径是纯文本 404,不带 Cache-Control(no-store 只在已匹配的设备接口上)。
 	// GET /client/v1/home/:routerId
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/client/v1/home/") {
 		id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/client/v1/home/"), "/")
@@ -625,7 +579,8 @@ func (d Deps) clientV1Fallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	httpx.Error(w, http.StatusNotFound, "not found")
+	// 其余 /client/v1/* 一律纯文本 404,与上游 v0.1.509 一致(462 会回落到前端入口页,509 不会)
+	httpx.NotFound(w, r)
 }
 
 func (d Deps) regionsGet(w http.ResponseWriter, r *http.Request) {

@@ -27,10 +27,11 @@ func TestClientConfigFirstReadGeneratesAndPersists(t *testing.T) {
 	if !pairRe.MatchString(a.PairCode) || !nonceRe.MatchString(a.Nonce) {
 		t.Fatalf("格式不对: %+v", a)
 	}
-	if a.Enabled || a.LastSyncAt != 0 {
-		t.Fatalf("开关默认关、从没同步过: %+v", a)
+	// 开关默认开着(对齐上游:没设过 = 开着),从没同步过
+	if !a.Enabled || a.LastSyncAt != 0 {
+		t.Fatalf("开关默认开着、从没同步过: %+v", a)
 	}
-	if a.RouterName != "客厅" || a.PanelPort != 3036 || len(a.LanAddresses) != 1 || !validRouterID(a.RouterID) {
+	if a.RouterName != hostname() || a.PanelPort != 3036 || len(a.LanAddresses) != 1 || !validRouterID(a.RouterID) {
 		t.Fatalf("路由器信息: %+v", a)
 	}
 	// 再读、换实例(模拟重启)读:不变
@@ -66,6 +67,32 @@ func TestSetClientConfigEnabled(t *testing.T) {
 	}
 	if c, _ := s.ClientConfig(ctx); c.Enabled {
 		t.Fatal("重读应仍是关")
+	}
+}
+
+// 老版本的 client-app.json 里写着 "enabled": false(那时默认关),库里也没有开关那一行:
+// 按上游「没设过 = 开着」处理,不再让面板显示「已停用」。
+func TestEnabledDefaultsOnForLegacyState(t *testing.T) {
+	s := newSvc(t, nil)
+	ctx := context.Background()
+	if err := s.Store.Save(stateFile, map[string]any{"clientConfig": map[string]any{
+		"enabled": false, "pairCode": "ABCD", "nonce": "0123456789abcdef01234567",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.ClientConfig(ctx)
+	if err != nil || !c.Enabled || c.PairCode != "ABCD" {
+		t.Fatalf("老状态里的 enabled=false 应当当作没设过(开着),配对码照旧: %+v %v", c, err)
+	}
+	// 明确关掉以后要能读回「关」,并且和配对码分开存
+	if _, err := s.SetClientConfigEnabled(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := s.ClientConfig(ctx); c.Enabled {
+		t.Fatal("关掉后应读到关")
+	}
+	if v, ok, _ := s.Store.SettingRaw(configEnabledKey); !ok || v != configEnabledOff {
+		t.Fatalf("开关应存在 %s 这一行里: %q %v", configEnabledKey, v, ok)
 	}
 }
 
@@ -176,6 +203,8 @@ func TestClientConfigProfileFailureWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	s := &Service{Store: st, Profile: func(context.Context) (map[string]any, error) { return nil, errors.New("档案坏了") }}
 	if _, err := s.ClientConfig(context.Background()); err == nil || !strings.Contains(err.Error(), "档案坏了") {
 		t.Fatalf("err=%v", err)

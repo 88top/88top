@@ -72,7 +72,7 @@
 | POST | `/api/openbox/activation` | `activate` (api/clientApp.ts) | OpenboxActivation | (code: string, left: string, right: string) |
 | PUT | `/api/openbox/activation` | `updateActivationText` (api/clientApp.ts) | OpenboxActivation | (left: string, right: string) |
 
-实现约定(M5,DESIGN D9):四个方法都回同一份固定状态 `{ activated: true, left: "", right: "", defaults: { left: "Open-Box Latest <后端版本>", right: "sing-box <内核版本>" } }`,不保存任何东西(POST 的激活码随便给、PUT 的文字不存),不会出现「激活码不对」。`defaults.left` 是 main 有意不同的文案(例外 B):概览顶栏不显示上游的市场推广,固定「Open-Box Latest」,构建时注入了发布版本号(等于发布 tag)就带上,本地 `dev` 构建不带;`defaults.right` 是随包内核的版本字符串(魔改 sing-box)。内核版本读不到时右边只显示 `sing-box`。
+实现约定(M5,DESIGN D9):四个方法都回同一份固定状态 `{ activated: true, left: "", right: "", defaults: { left: "Open-Box <本机安装版本>", right: "<当前内核> <版本>" } }`,不保存任何东西(POST 的激活码随便给、PUT 的文字不存),不会出现「激活码不对」。`defaults.left` 是 main 有意不同的文案(例外 B):概览顶栏不显示上游的市场推广,只显示本机安装版本(构建时注入的发布 tag,本地 `dev` 构建只显示 `Open-Box`),不查线上发布。`defaults.right` 跟着 `router-kernel` 里当前选中的内核走:`sing-box <版本>`(如 `sing-box 1.14.4-openbox-66`)或 `mihomo <版本>`(从 `mihomo -v` 第一行取,写法同设置页内核卡片,如 `mihomo 1.19.34-openbox-27`)。内核版本读不到时只显示内核名;内核选择文件无效时右边为空串。面板顶栏右侧实际按 `/api/openbox/kernel/version` 显示(写法同后端设置内核卡片,`helper/kernelVersionText`),只有该接口取不到时才用 `defaults.right`。
 另有 `GET /api/openbox/tutorial-videos`(前端没有调用,DESIGN 第 8 节规定):固定回 `{ "videos": [], "updatedAt": 0, "staleAfterMs": 86400000 }`。
 
 ## `/api/openbox/backup`
@@ -125,17 +125,9 @@
 | POST | `/api/openbox/client-config/file` | `fetchClientConfigFile` (api/clientApp.ts) | OpenboxClientBundle | (lan: string, publicBase: string) |
 | POST | `/api/openbox/client-config/rotate` | `rotateClientConfig` (api/clientApp.ts) | OpenboxClientConfigIssue | () |
 
-实现约定(M2,前三条):状态存在 `client-app.json`(与路由器 ID 同一文件)。`GET` 第一次读时生成配对码(8 个字符,取自去掉 I / O / 0 / 1 的 32 字符表,大写)和 nonce(16 位小写十六进制)并保存,**同步开关默认关**;其余字段 `routerId` / `routerName` / `lanAddresses` / `panelPort` 与 `client-app/info` 同源。`PUT enabled` 请求体必须是 `{"enabled": true|false}`(其它一律 400,上限 1 KiB),返回 `{enabled}`,不动配对码。`POST rotate` 换配对码和 nonce、`lastSyncAt` 清零、开关保持,返回换完的整份。三条响应都带 `Cache-Control: no-store`,配对码不写日志、错误响应里不出现。`lastSyncAt` 要等 App 用的公开同步接口(未做)来更新,现在恒为 0。App 用的公开同步接口见下面 `/client/v1/config`。
+实现约定(M2,前三条):状态存在 `client-app.json`(与路由器 ID 同一文件)。`GET` 第一次读时生成配对码(8 个字符,取自去掉 I / O / 0 / 1 的 32 字符表,大写)和 nonce(16 位小写十六进制)并保存,**同步开关默认关**;其余字段 `routerId` / `routerName` / `lanAddresses` / `panelPort` 与 `client-app/info` 同源。`PUT enabled` 请求体必须是 `{"enabled": true|false}`(其它一律 400,上限 1 KiB),返回 `{enabled}`,不动配对码。`POST rotate` 换配对码和 nonce、`lastSyncAt` 清零、开关保持,返回换完的整份。三条响应都带 `Cache-Control: no-store`,配对码不写日志、错误响应里不出现。`lastSyncAt` 由 App 按 token 取配置(`GET /client/v1/:routerId/config/:token`)时更新。
 
 `POST /client-config/file`(M2):请求体 `{lan, publicBase}`,两项都可以不传或为空,前后空白去掉;`lan` 只收空、IP 或主机名(字母数字 . - _,最长 253),`publicBase` 只收空或 http(s) 地址(要有主机名、不带账号密码、最长 2048),不合格 400(中文原因)且什么都不写,请求体上限 8 KiB。返回导出文件(前端当 `Record<string, unknown>` 原样存成 .json):`{format:"open-box-client-sealed", version:1, router:{id,name}, kdf:{alg:"pbkdf2-sha256",iterations,salt}, data, exportedAt?}`。**对齐上游**:密钥 = PBKDF2-HMAC-SHA256(配对码, salt, iterations, 32 字节),`iterations` 默认 20 万次;`salt` 每个封包随机 16 字节(base64url);`data` = base64url(iv(12) || ciphertext || tag(16)),AES-256-GCM,无 AAD。明文含 `{v, kind:"client-config", generatedAt, router, shareRegions, contentFilter?, importCode?}` 等,见实现;`importCode` 是 `openbox://import?v=2&r=&n=&lan=&port=[&pub=]&p=nonce`,与前端 `buildClientImportCode` 一致。内容过滤快照口径与下列公开同步相同。导出不看同步开关。响应 no-store。**与上游 App 互通**。
-
-## `/client/v1/config`(App 用的公开同步接口,不在 `/api/` 下)
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/client/v1/config?p=<nonce>` | App 同步本地分流配置;不需要登录,凭 nonce(导入码里的 `p`)访问 |
-
-前端没有这个接口的调用(它是给 App 的)。路由在 `/api/` 之外,不过登录鉴权。判断顺序:同步开关关着 403 `{error:"disabled"}` → 来源 IP 限速 429 → nonce 不对 404 → 成功返回与 `client-config/file` 同一套上游对齐封包(`open-box-client-sealed`),并更新 `lastSyncAt`。内容过滤过大 409。来源 IP 取连接对端,**不信任 `X-Forwarded-For`**。响应 no-store。配对码 4 位、20 万次 PBKDF2,文件被拿走后仍可离线尝试,故 nonce 对上才给封包。
 
 ## `/client/v1/share`(App 取回共享服务器节点配置的公开接口,不在 `/api/` 下)
 
@@ -143,7 +135,7 @@
 |---|---|---|
 | GET | `/client/v1/share?sid=<服务器 id>&g=<代数>` | App 扫了 share 码(`openbox://share?...&g=代数&sid=服务器ID`)后取回封包;不需要登录,凭 sid 和代数访问,封包要用这台服务器的配对码才解得开 |
 
-前端没有这个接口的调用(它是给 App 的),口径照 `/client/v1/config`,外壳自己定的部分:同一个同步开关(`client-config/enabled`)、同一份按来源 IP 的限速、同样的 `Retry-After` 和「不信任 `X-Forwarded-For`」。判断顺序:一、同步开关关着 403 `{error:"disabled"}`,只读状态文件,不进密码运算、不记失败;二、来源 IP 被锁 429 加 `Retry-After`;三、`sid` 不合格 / 这台服务器还没出过码 / `g` 和当前代数(常数时间比较)对不上 / 这台服务器已不在档案里,一律 404 `{error:"not found"}` 并给这个 IP 记一次失败(同一个失败计数,与 `/client/v1/config` 共用);四、通过后 200 `{format:"open-box-share", v:1, routerId, sid, gen, exportedAt, seal}`,`seal` 是最近一次 `share-codes` 封好的那份(`exportedAt` 是封的时刻),不重新封、不进密码运算,也不更新 `lastSyncAt`(那是本地分流的)。链接停留在最近一次面板交来的版本:服务器改了而面板没再打开过「共享网络」页时,这里还是旧的;换码(`rotate`)会立刻让旧 `gen` 失效。内部错误只回「取回失败」,不带细节。响应 no-store,日志只记方法、路径和状态,query 不进日志。
+前端没有这个接口的调用(它是给 App 的),口径沿用本地分流的同步开关(`client-config/enabled`)、按来源 IP 的限速、`Retry-After` 和「不信任 `X-Forwarded-For`」。判断顺序:一、同步开关关着 403 `{error:"disabled"}`,只读状态文件,不进密码运算、不记失败;二、来源 IP 被锁 429 加 `Retry-After`;三、`sid` 不合格 / 这台服务器还没出过码 / `g` 和当前代数(常数时间比较)对不上 / 这台服务器已不在档案里,一律 404 `{error:"not found"}` 并给这个 IP 记一次失败(同一个失败计数);四、通过后 200 `{format:"open-box-share", v:1, routerId, sid, gen, exportedAt, seal}`,`seal` 是最近一次 `share-codes` 封好的那份(`exportedAt` 是封的时刻),不重新封、不进密码运算,也不更新 `lastSyncAt`(那是本地分流的)。链接停留在最近一次面板交来的版本:服务器改了而面板没再打开过「共享网络」页时,这里还是旧的;换码(`rotate`)会立刻让旧 `gen` 失效。内部错误只回「取回失败」,不带细节。响应 no-store,日志只记方法、路径和状态,query 不进日志。
 
 ## `/api/openbox/clients`
 
@@ -183,7 +175,7 @@
 - Quantumult X:`[filter_local]`(`host` / `host-suffix` / `host-keyword` / `host-wildcard` / `ip-cidr` / `ip6-cidr` / `ip-asn` / `geoip` / `user-agent` / `url-regex` / `final`)算规则;`[rewrite_local]` 的行形如 `<正则> url <类型> [值]`,类型是 reject* / 302 / 307 / header / request-* / response-* / echo-* / jsonjq-* / mock-* 算规则,`script-*` 算脚本;`[task_local]` 里带 `.js` 的 cron 行(5 段时间 + 脚本路径)或 `event-*` 行算脚本。`[rewrite_remote]`(别的文件的链接)、`[mitm]`、`[general]` 整段忽略;没有段头的文件按 `[filter_local]` 的规则行算。
 - Stash(YAML 覆写文件,不做完整 YAML 解析,只按缩进逐行认):顶层 `rules:` 的每个 `- 规则` 认得出的算规则;`http:` 下 `url-rewrite` / `header-rewrite` / `body-rewrite` 是字符串列表,口径同 Surge;`map-local` 每个条目算一条规则,`script` 每个条目算一个脚本(条目是多行映射,只数 `- key:` 开头的那一行,条目里嵌套的列表不数);`cron:` 下 `script` 的每个条目算一个脚本。`mitm`、`script-providers`、`name` / `desc` 等其它键整段忽略。
 - 五种格式都已支持;格式字符串不是这五种之一回 400。
-- 同步给 App:启用的集合连文本一起并进本地分流的同步明文(`client-config/file` 和 `/client/v1/config` 共用,字段、上限与 409 见上面 `client-config` 一节);实现是 `contentfilter.Service.Snapshot`,持着服务的锁一次读出记录、文本和摘要,所以拿到的是同一时刻的内容。
+- 同步给 App:启用的集合连文本一起并进本地分流的同步明文(`client-config/file` 导出与 App 按 token 取配置共用,字段、上限与 409 见上面 `client-config` 一节);实现是 `contentfilter.Service.Snapshot`,持着服务的锁一次读出记录、文本和摘要,所以拿到的是同一时刻的内容。
 - 恢复默认:随包默认放在内嵌的 `internal/contentfilter/defaults.json`(对齐上游 三份:综合省流 / Youtube-Surge / Youtube-补丁)。每份默认回到随包内容和启用状态、被删的补回、自己加的保留;若将来 defaults 为空则 = 列表清空(按钮不报错)。
 - 错误:400 参数 / 内容不合法,404 没有这份规则集,502 抓取失败,500 其它;`{error}` 为中文信息。
 
@@ -375,7 +367,7 @@
 
 另有 `GET /api/openbox/nodes/latency/queue`(前端没有调用,对齐上游;上游界面在手动测速前用它提示「已排队」):回 `{ busy, running, waiting }`。向内核控制接口的 `GET /openbox/probes`(3 秒时限,带 secret)取 `running` / `interactive` / `background` / `limit`,`waiting` = `interactive` + `background`,`busy` = `waiting > 0` 或(`limit > 0` 且 `running >= limit`)。内核没在跑 / 读不到控制接口 / 超时 / 非 2xx / 回的不是 JSON 对象(老内核没有这个接口)一律回 `{ busy:false, running:0, waiting:0 }`,状态码仍是 200;只有 GET(HEAD 兼容),其它方法 405。
 
-> 实现约定(M1):请求体有 `url` / `urls` / `content` / `loginId` 之一 = 预览(拉取、解析、改名后按 `tags` 测,不落盘,测速地址取档案 `testUrl`;`loginId` 返回 501),否则按 `jobs` 测已保存节点(`url` 缺省取档案 `testUrl`)。`results` 与 `tags` / `jobs` 一一对应。`reason`:`not-found`(是组或已不在订阅里)、`invalid`(地址不合法或 sing-box 起不来,`error` 带原因)、`timeout`、`failed`。`timeoutMs` 默认 5000,上限 30000;一次最多 500 个,同时测 16 个。`progress:true`(仅 jobs)回 NDJSON:每测完一个 `{"done":[下标]}`,最后 `{"results":[...]}`,出错 `{"error":"..."}`。找不到 sing-box 返回 503。**未做**:延迟历史(`record` 忽略,响应没有 `history`)。
+> 实现约定(M1):请求体有 `url` / `urls` / `urlEntries` / `content` / `loginId` 之一 = 预览(拉取、解析、改名后按 `tags` 测,不落盘,测速地址取档案 `testUrl`),否则按 `jobs` 测已保存节点(`url` 缺省取档案 `testUrl`)。`loginId` 与订阅预览同一套登录来源:错误回 400(站点那头出错 / 凭据失效),不再回 501。`results` 与 `tags` / `jobs` 一一对应。`reason`:`not-found`(是组或已不在订阅里)、`invalid`(地址不合法或 sing-box 起不来,`error` 带原因)、`timeout`、`failed`。`timeoutMs` 默认 5000,上限 30000;一次最多 500 个,同时测 16 个。`progress:true`(仅 jobs)回 NDJSON:每测完一个 `{"done":[下标]}`,最后 `{"results":[...]}`,出错 `{"error":"..."}`。找不到 sing-box 返回 503。延迟历史已实现:`record` 默认记,响应带 `history`;另有 `/api/openbox/latency-history*` 四个接口。预览和链式代理测速不记。
 
 ## `/api/openbox/penetration`
 
@@ -452,6 +444,7 @@
 |---|---|---|---|---|
 | GET | `/api/openbox/rulesets/entries?{x}` | `fetchRulesetEntries` (api/openbox.ts) | OpenboxRulesetEntries | ( tag: string, { q = '', offset = 0, limit = 50 }: { q?: string; offset?: number |
 | GET | `/api/openbox/rulesets/import?{x}` | `importRuleList` (api/openbox.ts) | OpenboxRulesetEntries | (url: string) |
+| GET | `/api/openbox/rulesets/raw?{x}` | `fetchRuleListRaw` (api/openbox.ts) | { url, text } | (url: string) |
 | GET | `/api/openbox/rulesets/preview?{x}` | `fetchRuleListPreview` (api/openbox.ts) | OpenboxRulesetEntries | ( url: string, { q = '', offset = 0, limit = 50 }: { q?: string; offset?: number |
 | POST | `/api/openbox/rulesets/refresh` | `refreshRuleList` (api/openbox.ts) | OpenboxRulesetRefreshResult | (url: string) |
 
@@ -493,7 +486,7 @@
 
 ## `/api/openbox/subscriptions`
 
-实现约定(M1):错误码 400 = 输入有问题(含订阅内容里没有可用节点),404 = 订阅不存在,501 = `login`(账号登录来源暂不支持),502 = 订阅服务器那头出错(连不上 / 超时 / HTTP 非 2xx)。`url` 与 `urls` 同时给时 `url` 排第一;`content` 优先于地址。传 `urlEntries`(`[{url, enabled}]`)时以它为准,停用的链接保留在列表里但不拉取,至少要启用一条(400);记录里 `url` / `urls` 只含启用的,老记录按全部启用读。`directSubscription` / `directNodes`(布尔,没设置 = 开)控制这条订阅的链接主机 / 节点服务器地址是否进「订阅和节点站点直连」,只写出明确关掉的那个,改它们不重新拉取、`changed` 为真。时间戳 `createdAt` / `updatedAt` 是毫秒。`PATCH` 只改传了的字段,`autoUpdate` / `nodeDns` 传 `null` = 清除。
+实现约定(M1):错误码 400 = 输入有问题(含订阅内容里没有可用节点;以及登录来源那头出错——站点连不上 / 返回非 JSON / 找不到 API 地址 / 凭据失效 / `loginId` 不认),404 = 订阅不存在,502 = 订阅服务器那头出错(连不上 / 超时 / HTTP 非 2xx)。`url` 与 `urls` 同时给时 `url` 排第一;`content` 优先于地址。传 `urlEntries`(`[{url, enabled}]`)时以它为准,停用的链接保留在列表里但不拉取,至少要启用一条(400);记录里 `url` / `urls` 只含启用的,老记录按全部启用读。`directSubscription` / `directNodes`(布尔,没设置 = 开)控制这条订阅的链接主机 / 节点服务器地址是否进「订阅和节点站点直连」,只写出明确关掉的那个,改它们不重新拉取、`changed` 为真。时间戳 `createdAt` / `updatedAt` 是毫秒。`PATCH` 只改传了的字段,`autoUpdate` / `nodeDns` 传 `null` = 清除。`nodeDnsAuto` 只在和 `nodeDns` 一起传时有意义:`true` 表示这份地址是预览时按订阅原文 `dns` 段自动填的,`false` / 不传 = 手填(记录里存 `nodeDnsAuto`,手填即 `false`,下次预览不再覆盖)。`POST /preview` 与 `POST /login` 的响应带 `detectedNodeDns`(`{url[, bootstrap]}`),就是从原文 `dns` 段读出来的可用解析器;链接类订阅没有这项,响应里不出现;来源字段(`url` / `urls` / `urlEntries` / `content` / `loginId` / `userAgent`)一个都不传就沿用记录里的,不重新拉取(上游 v0.1.500 的保存也是这么判的)。登录来源:只带 `loginId` 时订阅地址由站点的账号接口现取(`internal/subs/login.go`),预览 / 保存 / 测速 / 定期更新都走同一条路;密码只在 `POST /login` 那一次出现,加密存进本机会话,`account.hasSavedPassword` 表示它还在。
 
 | 方法 | 路径 | 前端函数(文件:行) | 响应类型 | 参数 |
 |---|---|---|---|---|
@@ -509,6 +502,8 @@
 | GET | `/api/openbox/subscriptions/updates?since={x}` | `fetchSubscriptionUpdates` (api/openbox.ts) | OpenboxSubscriptionUpdates { revision, nodesRevision } | (since: string, signal?) |
 
 实现约定(M4,订阅定时更新):订阅的 `autoUpdate` 由后端调度器执行(没有对应的 HTTP 接口)。`mode` 为 `hours` 时是上次更新后每隔 `hours` 小时;否则是上次更新那天起每隔 `days` 天的 `hour` 点(进程本地时区)。只更新订阅里的节点,不自动部署、不重启内核;节点变了以后 `service/status` 的 `pendingRestart`(原因 `nodes`)会提示。停用的订阅、没开定时的订阅、只有粘贴内容没有地址的订阅不更新。失败后 10 分钟 / 30 分钟 / 1 小时退避重试。
+
+应用约定(462 `applyIfChanged` + 511 增量):`POST /subscriptions`、`PATCH /subscriptions/{id}`、`POST /subscriptions/{id}/refresh` 改到节点池时,返回前同步跑一轮在线热更新(`hotapply.Service.RunNow`:mihomo 在 `data/mihomo/mihomo.hot.yaml` 生成热配置后 `PUT /configs?force=true`,sing-box `PUT /openbox/outbounds`),**不重启内核**;响应 `applied:{ok, changed, skipped?, message?, pendingRestart:{pending, reasons}}` 里 `ok` 是这次热更新是否成功、`changed` 是换掉的出站/endpoint 数,`message` 是失败原因;511 面板按最终 `pendingRestart.pending` 决定是否提示「重启内核后生效」,节点没变时仍不带 `applied`。内核没在跑 / 还没部署过配置时 `applied:{ok:false, changed:0, skipped:"not-running"|"not-deployed"}` 且不跑热更新。`pendingRestart` 仍按已部署输入指纹算,热更新只清 `nodes` 组,其它组该报照报。
 
 > **`subscriptions/updates`(订阅页长轮询,`subs.WaitRevision`)**:`?since=` 是上次拿到的 `revision`(第一次传空)。版本和 `since` 不同(含空)就立刻返回 `{revision, nodesRevision}`;相同就挂住,等订阅 / 节点写盘(`persist` 和 `Delete` 之后唤醒)或挂满 20 秒(面板 25 秒没回就掐掉重来)再返回,没变时 `revision` 原样。两个版本都是内容摘要(不是计数器,后端重启后同样的数据版本不变):`revision` 随订阅列表任何变化(含刷新时的用量 / 更新时间)而变,`nodesRevision` 只随还有订阅引用的节点而变——面板据此决定只刷新订阅列表,还是连节点数据和服务状态(待重启提示)一起刷新。客户端断开不回响应;路由是字面路径,比 `{id}` 优先。面板侧:`useSubscriptionUpdates`(store/openboxSubscriptions.ts)在代理页和订阅页可见时挂着问;404 或响应里没有版本号(老后端)就不再轮询。
 
@@ -585,7 +580,7 @@
 - `GET /client/v1/:routerId/config/:token` → `{v:1,iv,data}`(标准 base64,设备 key AES-GCM)。设备校验(本节 `config/:token` 及下面的子资源共用):路由器 ID 不对、token 格式不对、库里没有这个 token,一律 `404 {"error":"unpaired"}`;认出设备之后同步开关关着才回 `403 {"error":"disabled"}`(只有拿着有效 token 的看得到这个状态)。响应都带 `Cache-Control: no-store`。
 - `GET /client/v1/:routerId/config/:token/rule-set/:tag`(App 取规则集文件):`tag` 可带 `.srs` 后缀;只认随包规则库的 `geosite-*` / `geoip-*`(从规则库目录取)和用户规则集链接编出的 `list-<8 位十六进制>[-ip]`(从 `<数据目录>/rules` 取),别的名字(含路径穿越)和不存在的文件都是 `404 {"error":"not found"}`;成功回 `application/octet-stream`,支持 `Range`。
 - `GET /client/v1/:routerId/config/:token/background`(App 取面板背景图,就是 `/api/background-image` 存的那一张):成功回原图字节,`Content-Type` 取自 data URL(`image/<子类型>`),响应头 `X-Openbox-Background-Version` 是内容的 16 位十六进制摘要;没设置背景图 `404 {"error":"not found"}`。上游背景图还可以是一个远程链接(回 302),自研只存上传的图片,没有这一支。
-- 面板侧 `GET /client/v1/config?p=<nonce>` 暂留兼容。
+- 旧 `GET /client/v1/config?p=<nonce>` 已删除(对齐上游 v0.1.462:上游没有这个口,客户端配置只走 `config/:token` 和导出文件)。
 
 
 

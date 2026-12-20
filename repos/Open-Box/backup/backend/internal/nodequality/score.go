@@ -146,32 +146,47 @@ func evaluate(sm summary, dl *download, nowMs, periodMs, freshMs int64, w scorew
 	}
 
 	if ev.State == "healthy" && ev.Latency != nil {
-		// v0.1.490 起口径固定:分母恒为总权重(三项之和 = 100),**缺测项按 0 分计入**,
-		// 不再像旧版那样跳过缺测项、把其余维度的权重归一化放大。
-		// 为什么这样改:旧口径下「只测到延时、没测带宽」的节点会因为分母变小而虚高,
-		// 反超真正实测过的节点,选路时把流量引到没验证过的节点上(上游 490 的 release notes
-		// 与面板文案都是这个说法,见 i18n 的 nodeScoreWeightsHelpIntro / bandwidthHealthFirst)。
-		// 只有一项权重为 0% 时该项才真正「不参与」——权重是 0 就不影响分母,与旧版一致。
+		// 口径按上游 v0.1.511 的说明(节点评分帮助 nodeScoreWeightsHelpIntro):
+		//   - 固定按总权重 100% 计算,不放大其余维度;
+		//   - 缺延时或缺抖动时,该项按 0 分计入;
+		//   - 下载带宽没测时,按「已测延时 / 抖动的综合表现 × 0.85」估算,而不是直接记 0
+		//     (没有任何已测项时仍按 0);
+		//   - 近期测速失败按 0 分严格计入,并在可用率低于 85% 时按 可用率/85 衰减。
 		total := w.Latency + w.Download + w.Jitter
 		var sv float64
-		add := func(v *float64, wt float64, k []knot) {
-			if wt <= 0 {
-				return // 权重 0%:该项被排除,不计入分母也不计分
-			}
-			if v != nil {
-				sv += wt * interp(*v, k)
-			}
-			// v 为 nil(缺测 / 测速失败):这一项按 0 分计入,分母仍然包含它
+		var latScore, jitScore float64
+		hasLat, hasJit := false, false
+		if w.Latency > 0 && ev.Latency != nil {
+			latScore, hasLat = interp(*ev.Latency, latencyKnots), true
+			sv += w.Latency * latScore
 		}
-		add(ev.Latency, w.Latency, latencyKnots)
-		add(ev.Download, w.Download, downloadKnots)
-		add(ev.Jitter, w.Jitter, jitterKnots)
-		// v0.1.491:窗口内的带宽测速失败次数按 1.5 倍几何阶梯**扣减下载单项分**
-		// (默认 30% 权重下依次扣 3 / 7.5 / 14.25 / 24.375 / 30 分),按带宽权重等比折算,
+		if w.Jitter > 0 && ev.Jitter != nil {
+			jitScore, hasJit = interp(*ev.Jitter, jitterKnots), true
+			sv += w.Jitter * jitScore
+		}
+		if w.Download > 0 {
+			if ev.Download != nil {
+				sv += w.Download * interp(*ev.Download, downloadKnots)
+			} else {
+				// 「已测延时与抖动的综合表现」:按两者各自的权重加权;只有一项时就用那一项。
+				base := 0.0
+				switch {
+				case hasLat && hasJit:
+					base = (w.Latency*latScore + w.Jitter*jitScore) / (w.Latency + w.Jitter)
+				case hasLat:
+					base = latScore
+				case hasJit:
+					base = jitScore
+				}
+				sv += w.Download * 0.85 * base
+			}
+		}
+		// 上游 v0.1.511:窗口内的带宽测速失败次数按 2 倍几何阶梯**扣减下载单项分**
+		// (默认 30% 权重下依次扣 6 / 18 / 30 分,第 3 次起封顶),按带宽权重等比折算,
 		// **不倒扣延时与抖动**——所以这里是从 sv 里减掉「下载那一项已有的分」,
 		// 而不是直接把总分压低。下载分扣到 0 即视为带宽失败(标记由 downloadOf 给出)。
 		if downloadDroppedOut := ev.Download != nil && dl != nil && dl.Fails > 0 && w.Download > 0; downloadDroppedOut {
-			// 扣减量由 bwDrop 给出(封闭公式,见 query.go 里的推导:相邻差的公比 1.5)。
+			// 扣减量由 bwDrop 给出(封闭公式,见 query.go 里的推导:相邻增量的公比 2、首项 6)。
 			// 权重不是 30% 时按比例折算,保证等比缩放。
 			drop := bwDrop(dl.Fails)
 			// 折算:扣的是「下载项分数 ×(权重/100)」,再乘 (100/权重) 还原成下载项自己的分,
@@ -185,6 +200,11 @@ func evaluate(sm summary, dl *download, nowMs, periodMs, freshMs int64, w scorew
 		}
 		if total > 0 {
 			sc := int(math.Floor(sv/total + 0.5))
+			// 上游还有一条可用率惩罚:窗口内至少 3 次检测、失败至少 2 次、可用率低于 85% 时,
+			// 分数按 可用率/85 等比下调。
+			if ev.Checks >= 3 && sm.Failure >= 2 && ev.Availability != nil && *ev.Availability < 85 {
+				sc = int(math.Floor(float64(sc)*(*ev.Availability/85) + 0.5))
+			}
 			if sc < 0 {
 				sc = 0
 			}
@@ -228,38 +248,39 @@ func aggregateNodes(rows []nodeRow) aggregate {
 		if r.ev.Availability != nil {
 			avail = append(avail, *r.ev.Availability)
 		}
+		healthy := r.ev.State == "healthy"
 		isDown := r.ev.State == "down"
 		hasScore := r.ev.Score != nil
-		if isDown || hasScore {
-			ag.Assessed++
+		// 口径与上游 Ph 一致:已评估 = 「健康且有分」+「down」。
+		// 不能把「沿用了上次分数的 stale / unknown 节点」算进分母——它有分但不是这一轮的,
+		// 算进去会把订阅整体分往下拉(甚至拉成 0)。
+		if healthy {
+			ag.Usable++
+			if hasScore {
+				ag.Assessed++
+				scoreSum += *r.ev.Score
+				if r.ev.Provisional {
+					ag.Provisional = true
+				}
+			}
+			if r.ev.Latency != nil {
+				lats = append(lats, *r.ev.Latency)
+			}
+			if r.ev.Jitter != nil {
+				jits = append(jits, *r.ev.Jitter)
+			}
+			if r.ev.Download != nil {
+				downs = append(downs, *r.ev.Download)
+				ag.BandwidthCount++
+			}
+			continue
 		}
 		if isDown {
 			ag.Failed++
-		}
-		if !isDown && !hasScore {
-			ag.Unknown++
-		}
-		if r.ev.State != "healthy" {
-			continue
-		}
-		ag.Usable++
-		if hasScore {
-			scoreSum += *r.ev.Score
-			if r.ev.Provisional {
-				ag.Provisional = true
-			}
-		}
-		if r.ev.Latency != nil {
-			lats = append(lats, *r.ev.Latency)
-		}
-		if r.ev.Jitter != nil {
-			jits = append(jits, *r.ev.Jitter)
-		}
-		if r.ev.Download != nil {
-			downs = append(downs, *r.ev.Download)
-			ag.BandwidthCount++
+			ag.Assessed++
 		}
 	}
+	ag.Unknown = ag.Total - ag.Assessed
 	if ag.Total > 0 {
 		ag.Coverage = float64(ag.Assessed) / float64(ag.Total)
 	}

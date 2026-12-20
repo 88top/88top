@@ -17,8 +17,8 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 )
 
-// ErrNotFound 是没有这个 tag 的节点或链式代理(404)。
-var ErrNotFound = errors.New("没有这个节点")
+// ErrNotFound 是没有这个 tag 的节点或链式代理(404)。文案与上游 v0.1.462 / v0.1.509 逐字一致。
+var ErrNotFound = errors.New("找不到这个节点(只有订阅节点和链式代理能看)")
 
 // Addresses 是解析出来的入口地址。两个数组都不为 nil。
 type Addresses struct {
@@ -113,11 +113,11 @@ func (s *Service) find(ctx context.Context, tag string) (sub.Node, string, error
 			}
 			link, _ := m["link"].(string)
 			up, _ := m["upstream"].(string)
-			res, err := sub.Parse([]byte(link))
-			if err != nil || len(res.Nodes) == 0 {
+			n, err := sub.ParseChainNode(link)
+			if err != nil || n == nil {
 				return sub.Node{}, "", errors.New("这个链式代理的链接解析不了")
 			}
-			return res.Nodes[0], up, nil
+			return *n, up, nil
 		}
 	}
 	return sub.Node{}, "", ErrNotFound

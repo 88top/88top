@@ -212,10 +212,15 @@ func TestValidTag(t *testing.T) {
 }
 
 func TestServiceStatusRunCancel(t *testing.T) {
-	s := &Service{Checker: &Checker{}, Version: "v0.1.382-main.1", BuiltAt: "2026-10-30 12:00", KernelVersion: func(context.Context) string { return "1.14.4" }}
+	s := &Service{Checker: &Checker{}, Version: "v0.1.382-main.1", BuiltAt: "2026-10-30 12:00",
+		KernelVersion: func(context.Context) string { return "1.14.4" },
+		MihomoVersion: func(context.Context) string { return "1.19.0" }}
 	st := s.Status(context.Background())
-	if st.Version != "v0.1.382-main.1" || st.SingboxVersion != "1.14.4" || st.BuiltAt == "" || st.Channel != (Channel{"direct", ""}) || st.Status.Running || st.Status.Stage != "idle" {
+	if st.Version != "v0.1.382-main.1" || st.SingboxVersion != "1.14.4" || st.MihomoVersion != "1.19.0" || st.BuiltAt == "" || st.Channel != (Channel{"direct", ""}) || st.Status.Running || st.Status.Stage != "idle" {
 		t.Errorf("%+v", st)
+	}
+	if st.Status.Pid != "" || st.Status.Attempts != "" || st.Status.Item != "" || st.Status.Source != "" || st.Status.SourceLabel != "" || st.Status.SpeedBps != nil {
+		t.Errorf("空闲进度的空字段不对: %+v", st.Status)
 	}
 	s.Checker.MirrorPrefix = " https://m.example/ "
 	if c := s.Status(context.Background()).Channel; c.Mode != "mirror" || c.Prefix != "https://m.example/" {
@@ -236,22 +241,14 @@ func TestServiceStatusRunCancel(t *testing.T) {
 	_ = time.Second
 }
 
-// LatestTagOnly 只认 tag,不要求带本架构安装包——概览顶栏显示版本号用。
-// 这条用例覆盖 2026-11-25 真机发现的问题:本仓库的发布是上游命名(open-box-linux-x64.tar.gz),
-// 没有 openbox-<版本>-linux-amd64.tar.gz,`Latest` 取不到,但 `LatestTagOnly` 必须能取到。
-func TestLatestTagOnlyWithoutArchAsset(t *testing.T) {
-	f := &fakeGH{releases: `[
-	 {"tag_name":"v0.1.487","draft":false,"assets":[{"name":"open-box-linux-x64.tar.gz","browser_download_url":"http://x/a"}]},
-	 {"tag_name":"v0.1.486","draft":false,"assets":[{"name":"open-box-linux-x64.tar.gz","browser_download_url":"http://x/b"}]},
-	 {"tag_name":"v0.1.488","draft":true,"assets":[{"name":"open-box-linux-x64.tar.gz","browser_download_url":"http://x/c"}]},
-	 {"tag_name":"nightly","draft":false,"assets":[]}]`}
-	c := newChecker(t, f)
-	tag, via, err := c.LatestTagOnly(context.Background())
-	if err != nil || tag != "v0.1.487" || via != "api" {
-		t.Fatalf("应取到 v0.1.487(跳过草稿与认不出的 tag): %q %q %v", tag, via, err)
+func TestStatusShortensMihomoVersionLike511(t *testing.T) {
+	s := &Service{Checker: &Checker{}, MihomoVersion: func(context.Context) string {
+		return "Mihomo Meta v1.19.34-openbox.32 linux amd64 with go1.26.11 unknown time"
+	}}
+	if got := s.Status(context.Background()).MihomoVersion; got != "v1.19.34-openbox.32" {
+		t.Fatalf("mihomoVersion=%q, want v1.19.34-openbox.32", got)
 	}
-	// 同一份数据下 Latest(要安装包)按设计取不到
-	if _, _, err := c.Latest(context.Background()); err == nil {
-		t.Error("Latest 应当因为没有本架构安装包而失败")
+	if got := shortMihomoVersion("v1.19.0"); got != "v1.19.0" {
+		t.Fatalf("已是短版本时不应变化: %q", got)
 	}
 }

@@ -15,7 +15,7 @@ import (
 //   - auto_redirect = profile.tun 为真值、tun.autoRedirect 真值、DNS 模式不是 "off"(缺省模式是 hijack);开着时 dns_mode = hijack,
 //     dns_address = tun 对端(v6 进内核时再加 v6 对端),没开时 dns_mode = disabled 且没有 dns_address;
 //   - route_exclude_address = 私网 / 链路本地 / 组播这几段(v6 进内核再加 fc00::/7、fe80::/10、ff00::/8)减去「洞」:
-//     洞默认是 tun 自己的两个网段;auto_redirect 且模式是 hijack 时再加 localSubnets;开着 FakeIP 且 ipv6Proxy 是 node(含缺省)时再加 fc00::/18;
+//     洞默认是 tun 自己的两个网段;auto_redirect 且模式是 hijack 时再加 localSubnets;开着 FakeIP 且 ipv6Proxy 是 node(含缺省)时再加 2001:2::/49;
 //     自定义分流(routing.custom 启用)里类型 ipCidr、值是合法网段、目标是已有的非内置出站、且与排除段重叠的行,
 //     把「该网段减去受保护网段(localSubnets、tun 网段、127/8、169.254/16、::1/128、fe80::/10)」的剩余也加进洞;
 //     auto_redirect 时再挖掉地址空间最后一个地址(255.255.255.255/32 与 v6 全 1 的 /128);
@@ -170,6 +170,9 @@ func TestBuildTunStackAndMTU(t *testing.T) {
 		if _, has := m["auto_redirect"]; has {
 			t.Errorf("tun=%s 不该开 auto_redirect", bad)
 		}
+		if _, has := m["auto_redirect_output_mark"]; has {
+			t.Errorf("tun=%s 不该写 auto_redirect_output_mark", bad)
+		}
 	}
 }
 
@@ -180,6 +183,10 @@ func TestBuildTunAutoRedirect(t *testing.T) {
 	m := tunBuild(t, on, "")
 	if m["auto_redirect"] != true || m["dns_mode"] != "hijack" || bhJSON(t, m["dns_address"]) != `["172.19.0.2"]` {
 		t.Errorf("auto_redirect 开启: %v", m)
+	}
+	// 输出标记:与 511 的 tun 入站逐字一致(sing-box auto_redirect 的固定默认值 0x02000024)
+	if got := m["auto_redirect_output_mark"]; got != float64(33554468) {
+		t.Errorf("auto_redirect 开启应写 auto_redirect_output_mark=33554468,得到 %v", got)
 	}
 	if got := tunExclude(t, m); !sameList(got, o["v4"]) {
 		t.Errorf("v4 下 auto_redirect 的排除段该和默认一致(v4 里没有地址空间末尾的地址),条数 %d", len(got))
@@ -313,7 +320,7 @@ func TestBuildTunHoles(t *testing.T) {
 	if got := tunExclude(t, tunBuild(t, `,"routing":{"custom":{"enabled":true,"rules":[{"type":"domainSuffix","value":"10.1.0.0/16","outbound":"S"}]}}`, "")); !sameList(got, o["v4"]) {
 		t.Errorf("非 ipCidr 行不该挖洞,条数 %d", len(got))
 	}
-	// FakeIP:ipv6 进内核且 ipv6Proxy 是 node(含缺省)时再挖 fc00::/18;别的情形不挖
+	// FakeIP:ipv6 进内核且 ipv6Proxy 是 node(含缺省)时再挖 2001:2::/49;别的情形不挖
 	fake := `,"dns":{"fakeIpForProxy":true}`
 	build2 := func(extra string) []string {
 		a := sk("A", "s1.example.com", 1)
@@ -329,7 +336,7 @@ func TestBuildTunHoles(t *testing.T) {
 	}
 	for name, extra := range map[string]string{"ipv6Proxy=ipv4": `,"ipv6":true,"ipv6Proxy":"ipv4"`} {
 		if got := build2(extra); !sameList(got, o["v46"]) {
-			t.Errorf("FakeIP + %s 不该挖 fc00::/18,条数 %d", name, len(got))
+			t.Errorf("FakeIP + %s 不该挖 2001:2::/49,条数 %d", name, len(got))
 		}
 	}
 	if got := build2(``); !sameList(got, o["v4"]) {
@@ -340,7 +347,60 @@ func TestBuildTunHoles(t *testing.T) {
 	for _, d := range []string{`{"split":false,"fakeIpForProxy":true}`, `{"fakeIpForProxy":"true"}`, `{"fakeIpForProxy":1}`, `{}`} {
 		res := bhMust(t, `{"nodes":[`+a+`],"profile":{"dns":`+d+`,"ipv6":true}}`)
 		if got := tunExclude(t, tunOf(t, res)); !sameList(got, o["v46"]) {
-			t.Errorf("dns=%s 不该挖 fc00::/18,条数 %d", d, len(got))
+			t.Errorf("dns=%s 不该挖 2001:2::/49,条数 %d", d, len(got))
+		}
+	}
+}
+
+// 内核自身出站的防回环标记(对齐 511 的运行配置):
+// auto_redirect 开时写 tun.auto_redirect_output_mark,route 里不写 default_mark;
+// auto_redirect 关(纯 tun / DNS「禁用」)时反过来,写 route.default_mark、tun 里没有输出标记。
+// 两个值都是 33554468(0x02000024)。没这个标记,auto_detect_interface=false 时内核自己的 DNS 出站
+// 会被 iif lo 的 ip rule 重新送回 tun 自环。
+func TestBuildTunOutputMark(t *testing.T) {
+	a := sk("A", "s1.example.com", 1)
+	cases := []struct {
+		name     string
+		profile  string
+		wantMark string // "tun" / "route" / ""
+	}{
+		{name: "auto_redirect 开", profile: `"dns":{},"tun":{"autoRedirect":true}`, wantMark: "tun"},
+		{name: "纯 tun(autoRedirect=false)", profile: `"dns":{},"tun":{"autoRedirect":false}`, wantMark: "route"},
+		{name: "纯 tun(tun 缺失)", profile: `"dns":{}`, wantMark: "route"},
+		{name: "DNS off 强制纯 tun", profile: `"dns":{"mode":"off"},"tun":{"autoRedirect":true}`, wantMark: "route"},
+		{name: "dnsmasq 纯 tun", profile: `"dns":{"mode":"dnsmasq"},"tun":{"autoRedirect":false}`, wantMark: "route"},
+	}
+	for _, c := range cases {
+		res := bhMust(t, `{"nodes":[`+a+`],"userGroups":[{"id":"s","name":"S","members":["A"]}],"profile":{`+c.profile+`}}`)
+		cfg := bhCfg(res)
+		route := cfg["route"].(map[string]any)
+		tun := tunOf(t, res)
+		_, hasTun := tun["auto_redirect_output_mark"]
+		dm, hasRoute := route["default_mark"]
+		switch c.wantMark {
+		case "tun":
+			if !hasTun || tun["auto_redirect_output_mark"] != float64(TunOutputMark) {
+				t.Errorf("%s: tun 该写 auto_redirect_output_mark=%d,得到 %v", c.name, TunOutputMark, tun["auto_redirect_output_mark"])
+			}
+			if hasRoute {
+				t.Errorf("%s: route 不该写 default_mark,得到 %v", c.name, dm)
+			}
+		case "route":
+			if hasTun {
+				t.Errorf("%s: tun 不该写 auto_redirect_output_mark,得到 %v", c.name, tun["auto_redirect_output_mark"])
+			}
+			if !hasRoute || dm != float64(TunOutputMark) {
+				t.Errorf("%s: route 该写 default_mark=%d,得到 %v", c.name, TunOutputMark, dm)
+			}
+		}
+		if route["auto_detect_interface"] != false {
+			t.Errorf("%s: auto_detect_interface 应保持 false,得到 %v", c.name, route["auto_detect_interface"])
+		}
+		if c.wantMark == "route" && dm != float64(TunOutputMark) {
+			t.Fatalf("纯 tun 配置必须含 route.default_mark=%d，实际 %v（profile=%s）", TunOutputMark, dm, c.profile)
+		}
+		if c.wantMark == "tun" && (hasRoute || !hasTun) {
+			t.Fatalf("auto_redirect 配置应只写 tun 输出标记、不写 route.default_mark（profile=%s）", c.profile)
 		}
 	}
 }

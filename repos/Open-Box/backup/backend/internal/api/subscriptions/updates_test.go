@@ -21,6 +21,8 @@ func newUpdatesEnv(t *testing.T, wait time.Duration) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	e := &env{pages: map[string]string{}}
 	e.svc = subs.New(st, func(_ context.Context, u, _ string) (*sub.Fetched, error) {
 		p, ok := e.pages[u]
@@ -66,12 +68,12 @@ func TestUpdatesImmediate(t *testing.T) {
 	if _, r := e.poll(t, "old-revision"); r != r0 { // 版本不同:立刻回当前的
 		t.Errorf("同样的数据版本该一样: %v %v", r, r0)
 	}
-	// 路由没被 {id} 接走(接走会回 405 / 404)
+	// 路由没被 {id} 接走(接走会回 404 / 404)
 	if code, _ := e.do("GET", "/api/openbox/subscriptions/updates?since=", nil); code != 200 {
 		t.Errorf("updates 被别的路由接走了: %d", code)
 	}
-	if code, _ := e.do("POST", "/api/openbox/subscriptions/updates", nil); code != http.StatusMethodNotAllowed {
-		t.Errorf("POST 该 405: %d", code)
+	if code, _ := e.do("POST", "/api/openbox/subscriptions/updates", nil); code != http.StatusNotFound {
+		t.Errorf("POST 该 404: %d", code)
 	}
 }
 
@@ -179,5 +181,17 @@ func TestUpdatesClientGoneReturns(t *testing.T) {
 	}
 	if strings.TrimSpace(rec.Body.String()) != "" {
 		t.Errorf("断开后不该再写响应: %q", rec.Body.String())
+	}
+}
+
+func TestUpdatesKeyOrderMatches511(t *testing.T) {
+	e := newEnv(t)
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/openbox/subscriptions/updates?since=abc", nil))
+	body := rec.Body.String()
+	ri := strings.Index(body, `"revision"`)
+	ni := strings.Index(body, `"nodesRevision"`)
+	if rec.Code != 200 || ri < 0 || ni < 0 || ri > ni {
+		t.Fatalf("updates 键序应为 revision,nodesRevision: %d %s", rec.Code, body)
 	}
 }

@@ -24,6 +24,11 @@ func TestCheckEntryDNS(t *testing.T) {
 	for _, key := range []string{"chainProxies", "clientRoutes"} {
 		for _, c := range cases {
 			entry := map[string]any{"id": "a", "name": "n"}
+			if key == "chainProxies" {
+				entry["link"], entry["upstream"] = "ss://YWVzLTEyOC1nY206cA==@1.2.3.4:443#x", "u"
+			} else {
+				entry["sources"], entry["outbound"] = []any{"192.168.1.0/24"}, "direct"
+			}
 			if c.dns != nil {
 				entry["dns"] = c.dns
 			}

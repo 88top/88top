@@ -809,10 +809,15 @@ func TestNodeShareBadInput(t *testing.T) {
 		"occurrence-neg":  {"url": "https://a", "originalTag": "A", "occurrence": -1},
 		"occurrence-frac": {"url": "https://a", "originalTag": "A", "occurrence": 0.5},
 		"occurrence-str":  {"url": "https://a", "originalTag": "A", "occurrence": "0"},
+		"occurrence-over": {"url": "https://a", "originalTag": "A", "occurrence": 9007199254740992.0},
 	} {
 		if code, m := e.do("POST", path, body); code != 400 || m["error"] == nil {
 			t.Errorf("%s: %d %v", name, code, m)
 		}
+	}
+	// 511 occurrence 上限是 JS 安全整数 2^53-1;大于节点数返回 404
+	if code, _ := e.do("POST", path, map[string]any{"url": "https://a", "originalTag": "A", "occurrence": 1000001}); code != 404 {
+		t.Errorf("occurrence 大值应 404,得到 %d", code)
 	}
 	// 511 对非字符串 newTag 当没传
 	if code, m := e.do("POST", path, map[string]any{"url": "https://a", "originalTag": "A", "newTag": 1}); code != 200 {
@@ -832,12 +837,12 @@ func TestNodeShareBadInput(t *testing.T) {
 	}
 }
 
-// 能解析成节点、但生成不出分享链接(sing-box 订阅里的 vless 出站没写 uuid):应是 400 并带原因,不是 500。
-func TestNodeShareUnencodableIs400(t *testing.T) {
+// 511:sing-box 订阅里的 vless 出站没写 uuid 仍可生成分享链接(空 userinfo),不是 400。
+func TestNodeShareMissingUUIDStillEncodes(t *testing.T) {
 	e := newEnv(t)
 	e.pages["https://a"] = `{"outbounds":[{"type":"vless","tag":"NoID","server":"v.example.com","server_port":443}]}`
 	code, m := e.do("POST", "/api/openbox/subscriptions/node-share", map[string]any{"url": "https://a", "originalTag": "NoID", "renameOptions": map[string]any{"enabled": false}})
-	if code != 400 || m["error"] == nil || !strings.Contains(m["error"].(string), "uuid") {
+	if code != 200 || !strings.HasPrefix(m["link"].(string), "vless://@v.example.com:443") {
 		t.Fatalf("%d %v", code, m)
 	}
 }

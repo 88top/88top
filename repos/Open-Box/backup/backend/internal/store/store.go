@@ -1,9 +1,14 @@
-// Package store 是 JSON 文件持久化:写临时文件 → fsync → rename,
-// 进程内对同一个文件的读改写用互斥锁串行化。配置数据量小,先不引入数据库(D6)。
+// Package store 是持久化。存储结构与上游一致:data/openbox.sqlite 的 app_storage 表
+// (key / value / updated_at,value 存 JSON,key 带 openbox/ 前缀)。
+//
+// 为什么从 JSON 文件换成 SQLite:main 早先用 data/state/<name>.json,官方面板用
+// data/openbox.sqlite 的 app_storage,两套完全隔离 —— 官方版用过的 data/ 拿到 main
+// 上,节点、订阅、档案全都读不到(真机:面板一片空白,.sqlite 里数据都在)。
+// 现在两边同一张表、同一套 key,互相能读。
 package store
 
 import (
-	"encoding/json"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -23,14 +28,45 @@ var ErrInvalidName = errors.New("store: 文件名不合法")
 // Store 管理一个目录下的若干 <name>.json 文件。
 type Store struct {
 	dir   string
-	mu    sync.Mutex // 保护 locks
+	mu    sync.Mutex // 保护 locks / onChange
 	locks map[string]*sync.Mutex
+	// onChange 是「写成功之后」的通知(在线热更新靠它知道档案 / 节点 / 订阅变了),见 OnChange。
+	onChange func(name string)
 }
 
-// Open 打开(必要时创建)目录。目录权限 0700,文件权限 0600。
+// OnChange 注册一个写入通知:Save / Update / Delete 成功之后以存储键调用(同一时刻只有一个回调,
+// 再调用一次就替换)。回调在写锁之外执行,但仍在调用方的 goroutine 里,所以不能在这里做重活 ——
+// 热更新自己会攒批(见 backend/internal/hotapply)。
+//
+// 为什么放在存储层:档案、节点组、订阅、节点是四个不同的接口分组写进去的,逐个接口挂回调容易漏;
+// 上游 v0.1.462 的 store.onChange 也是同一种做法(api/hot-apply.mjs 的 createHotApplier)。
+func (s *Store) OnChange(fn func(name string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onChange = fn
+}
+
+// notify 在写成功之后叫一声;回调 panic 不能把写入结果弄成失败(数据已经落库了)。
+func (s *Store) notify(name string) {
+	s.mu.Lock()
+	fn := s.onChange
+	s.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	fn(name)
+}
+
+// Open 打开(必要时创建)数据目录并接上 SQLite。目录权限 0700。
+//
+// dir 是 data/ 目录(不是 state/):库里放的是 openbox.sqlite,与上游同一个位置。
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: 创建目录失败: %w", err)
+	}
+	if err := withDB(dir, func(*sql.DB) error { return nil }); err != nil {
+		return nil, err
 	}
 	return &Store{dir: dir, locks: map[string]*sync.Mutex{}}, nil
 }
@@ -41,6 +77,21 @@ func (s *Store) path(name string) (string, error) {
 	}
 	return filepath.Join(s.dir, name+".json"), nil
 }
+
+// ValidName 检查 name 是否可用作 key(只允许字母数字、下划线、连字符)。
+func ValidName(name string) error {
+	if !nameRe.MatchString(name) {
+		return fmt.Errorf("%w: %q", ErrInvalidName, name)
+	}
+	return nil
+}
+
+// Dir 返回数据目录(迁移、诊断用)。
+func (s *Store) Dir() string { return s.dir }
+
+// Close 是兼容用的空操作:存储用短连接,任何时刻都不持有文件句柄,
+// 所以没有需要释放的东西。保留它让调用点和测试的 t.Cleanup 不必改。
+func (s *Store) Close() error { return nil }
 
 func (s *Store) lockFor(name string) *sync.Mutex {
 	s.mu.Lock()
@@ -64,14 +115,20 @@ func (s *Store) Load(name string, v any) (bool, error) {
 	return s.load(name, v)
 }
 
-// Save 用 v 整体替换 name。
+// Save 用 v 整体替换 name。写成功之后通知一次(见 OnChange)。
+//
+// 通知在放锁之后:回调里如果要读同一个键(判断「到底改了什么」),不会把自己锁死。
 func (s *Store) Save(name string, v any) error {
 	l, err := s.lock(name)
 	if err != nil {
 		return err
 	}
-	defer l.Unlock()
-	return s.save(name, v)
+	werr := s.save(name, v)
+	l.Unlock()
+	if werr == nil {
+		s.notify(name)
+	}
+	return werr
 }
 
 // Update 在持有锁的情况下完成「读 → 改 → 写」:
@@ -81,14 +138,53 @@ func (s *Store) Update(name string, v any, fn func() error) error {
 	if err != nil {
 		return err
 	}
-	defer l.Unlock()
+	var werr error
 	if _, err := s.load(name, v); err != nil {
-		return err
+		werr = err
+	} else if err := fn(); err != nil {
+		werr = err
+	} else {
+		werr = s.save(name, v)
 	}
-	if err := fn(); err != nil {
-		return err
+	l.Unlock()
+	if werr == nil {
+		s.notify(name)
 	}
-	return s.save(name, v)
+	return werr
+}
+
+// RawList 只读地列出库里 key 以 prefix 开头的全部行(原样的 key 和 value)。
+// 用于官方不带 openbox/ 前缀、main 没有对应 name 的数据(例如面板设置的 config/*)。
+func (s *Store) RawList(prefix string) (map[string]string, error) {
+	return sqlRawList(s.dir, prefix)
+}
+
+// ReplaceRawPrefix 让库里 key 以 prefix 开头的行恰好等于 rows(原样的 key 和 value,事务内完成),
+// rows 里没有的行删掉,keep 返回 true 的行除外。用于官方一键一行的数据(面板设置 config/*)。
+func (s *Store) ReplaceRawPrefix(prefix string, rows map[string]string, keep func(string) bool) error {
+	return sqlReplaceRawPrefix(s.dir, prefix, rows, keep)
+}
+
+// RawUpdatedAt 只读地列出库里 key 以 prefix 开头的行各自的 updated_at(原样的 key 和时间文本)。
+// 用于比较两份数据哪一份更新(面板设置聚合行的迁移)。
+func (s *Store) RawUpdatedAt(prefix string) (map[string]string, error) {
+	return sqlRawUpdatedAt(s.dir, prefix)
+}
+
+// SettingRaw 读一条原样 key 的行(不带 openbox/ 前缀、不做 JSON 处理)。没有这行返回 ("", false, nil)。
+// 用于与官方面板共用的设置行:config/access-password 这类值官方就是裸字符串。
+func (s *Store) SettingRaw(key string) (string, bool, error) {
+	return sqlGetRawKey(s.dir, key)
+}
+
+// PutSettingRaw 写一条原样 key 的行(值原样存,不加引号、不做 JSON 编码)。
+func (s *Store) PutSettingRaw(key, value string) error {
+	return sqlPutRawKey(s.dir, key, value)
+}
+
+// DeleteSettingRaw 删一条原样 key 的行;不存在不算错误。
+func (s *Store) DeleteSettingRaw(key string) error {
+	return sqlDeleteKey(s.dir, key)
 }
 
 // Delete 删除 name;不存在不算错误。
@@ -97,32 +193,45 @@ func (s *Store) Delete(name string) error {
 	if err != nil {
 		return err
 	}
-	defer l.Unlock()
-	p, _ := s.path(name)
-	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("store: 删除 %s 失败: %w", name, err)
+	if err := ValidName(name); err != nil {
+		l.Unlock()
+		return err
 	}
-	return syncDir(s.dir)
+	derr := sqlDelete(s.dir, name)
+	l.Unlock()
+	if derr == nil {
+		s.notify(name)
+	}
+	return derr
 }
 
-// Clear 删除目录里所有 <name>.json,keep 里列出的名字除外;返回实际删掉的名字(按文件名排序)。
-// 每个文件都经过它自己的锁,所以和别处正在进行的读改写不会交错。只认合法文件名的 .json:
-// 临时文件、别的东西不碰。某个文件删不掉不会停,其余照删,最后把所有失败合成一个 error 返回。
-// 用于恢复出厂设置:新增的数据文件不用回来改清单就会被清掉。
+// Clear 删掉库里所有业务 key(openbox/ 前缀)、背景图和面板设置行(config/*),keep 里列出的名字除外;
+// 返回实际删掉的名字(按 key 排序)。用于恢复出厂设置 ——
+// 新增的数据只要走 store 就会被清掉,不用回来改清单。
+//
+// 老版本遗留的 data/state/*.json 也一并清理(如果还能读到),但不动别的东西:
+// 非 .json、不合法的文件名、子目录一概不碰。
 func (s *Store) Clear(keep ...string) ([]string, error) {
-	entries, err := os.ReadDir(s.dir)
+	names, err := sqlList(s.dir)
 	if err != nil {
-		return nil, fmt.Errorf("store: 读取目录失败: %w", err)
+		return nil, err
 	}
 	var removed []string
 	var errs []error
-	for _, e := range entries {
-		fn := e.Name()
-		if e.IsDir() || !strings.HasSuffix(fn, ".json") {
+	for _, name := range names {
+		if slices.Contains(keep, name) {
 			continue
 		}
-		name := strings.TrimSuffix(fn, ".json")
-		if !nameRe.MatchString(name) || slices.Contains(keep, name) {
+		// 官方库里有带子路径的 key(openbox/repair/login-defaults-…、openbox/private/overview-links、
+		// openbox/subscription-login/<uuid>…),去掉前缀后不是合法文件名。它们不是我们写的,
+		// 但确实属于用户数据,恢复出厂设置要连它们一起清掉;以前这里会报「文件名不合法」,
+		// 于是从官方版转过来的机器一按恢复出厂就整段失败。
+		if ValidName(name) != nil {
+			if err := sqlDeleteKey(s.dir, keyPrefix+name); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			removed = append(removed, name)
 			continue
 		}
 		if err := s.Delete(name); err != nil {
@@ -130,6 +239,28 @@ func (s *Store) Clear(keep ...string) ([]string, error) {
 			continue
 		}
 		removed = append(removed, name)
+	}
+	// 背景图的 key 不带 openbox/ 前缀,上面那条 LIKE 列不到,单独删
+	if err := sqlDeleteKey(s.dir, keyBackgroundImage); err != nil {
+		errs = append(errs, err)
+	}
+	// 面板设置与官方一样一键一行(config/xxx,同样不带 openbox/ 前缀),一并清掉;名字带 password 的不动
+	if err := sqlDeleteSettingRows(s.dir); err != nil {
+		errs = append(errs, err)
+	}
+	// 老版本的 JSON 文件顺手清掉,免得它们继续占着地方让人误会
+	if entries, rerr := os.ReadDir(filepath.Join(s.dir, "state")); rerr == nil {
+		for _, e := range entries {
+			fn := e.Name()
+			if e.IsDir() || !strings.HasSuffix(fn, ".json") {
+				continue
+			}
+			name := strings.TrimSuffix(fn, ".json")
+			if !nameRe.MatchString(name) || slices.Contains(keep, name) {
+				continue
+			}
+			_ = os.Remove(filepath.Join(s.dir, "state", fn))
+		}
 	}
 	return removed, errors.Join(errs...)
 }
@@ -144,27 +275,17 @@ func (s *Store) lock(name string) (*sync.Mutex, error) {
 }
 
 func (s *Store) load(name string, v any) (bool, error) {
-	p, _ := s.path(name)
-	data, err := os.ReadFile(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+	if err := ValidName(name); err != nil {
+		return false, err
 	}
-	if err != nil {
-		return false, fmt.Errorf("store: 读取 %s 失败: %w", name, err)
-	}
-	if err := json.Unmarshal(data, v); err != nil {
-		return false, fmt.Errorf("store: %s 内容损坏: %w", name, err)
-	}
-	return true, nil
+	return sqlLoad(s.dir, name, v)
 }
 
 func (s *Store) save(name string, v any) error {
-	p, _ := s.path(name)
-	data, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Errorf("store: 编码 %s 失败: %w", name, err)
+	if err := ValidName(name); err != nil {
+		return err
 	}
-	return WriteFileAtomic(p, data, 0o600)
+	return sqlSave(s.dir, name, v)
 }
 
 // WriteFileAtomic 把 data 写到 path:同目录临时文件 → 写入 → fsync → 改名 → fsync 目录。

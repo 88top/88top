@@ -2,6 +2,8 @@ package bandwidth
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -54,6 +56,30 @@ func TestQueue(t *testing.T) {
 	}
 }
 
+func TestQueueValidationMatches462(t *testing.T) {
+	svc := &Service{
+		Nodes: func(ctx context.Context) ([]NodeRef, error) {
+			return []NodeRef{{Name: "a", SubscriptionID: "s1"}}, nil
+		},
+		Subscriptions: func(ctx context.Context) ([]SubscriptionRef, error) {
+			return []SubscriptionRef{{ID: "s1", Enabled: true}, {ID: "s2", Enabled: false}}, nil
+		},
+	}
+	if _, err := svc.QueueSubscription(context.Background(), "missing"); !errors.Is(err, ErrSubscriptionNotFound) {
+		t.Fatalf("未知订阅应 404: %v", err)
+	}
+	if _, err := svc.QueueSubscription(context.Background(), "s2"); !errors.Is(err, ErrSubscriptionDisabled) {
+		t.Fatalf("停用订阅应 409: %v", err)
+	}
+	if _, err := svc.QueueNode(context.Background(), "missing"); !errors.Is(err, ErrNodeNotFound) {
+		t.Fatalf("未知节点应 404: %v", err)
+	}
+	st, _ := svc.Status(context.Background())
+	if len(st.PendingBySubscription) != 0 {
+		t.Fatalf("失败的排队不能写 pending: %+v", st.PendingBySubscription)
+	}
+}
+
 func TestRunOnceWithMeasurer(t *testing.T) {
 	svc := &Service{
 		Nodes: func(ctx context.Context) ([]NodeRef, error) {
@@ -78,6 +104,8 @@ func TestEnqueueDueAndPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	svc := &Service{
 		Store: st,
 		Profile: func(ctx context.Context) (map[string]any, error) {
@@ -210,5 +238,30 @@ func TestEnqueueDueDailyStartHour(t *testing.T) {
 	clock = time.Date(2026, 11, 2, 4, 0, 0, 0, loc)
 	if n, err := svc.EnqueueDue(context.Background()); err != nil || n != 1 {
 		t.Fatalf("04:00 整该入队: %d %v", n, err)
+	}
+}
+
+// 511: 没有排队时 status 仍必须带 pendingBySubscription:{}，不能被 omitempty 省略。
+func TestStatusIncludesEmptyPendingBySubscription(t *testing.T) {
+	svc := &Service{Nodes: func(context.Context) ([]NodeRef, error) { return nil, nil }}
+	st, err := svc.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	v, ok := m["pendingBySubscription"]
+	if !ok {
+		t.Fatalf("status 缺 pendingBySubscription: %s", b)
+	}
+	obj, ok := v.(map[string]any)
+	if !ok || len(obj) != 0 {
+		t.Fatalf("pendingBySubscription 应为空对象: %s", b)
 	}
 }

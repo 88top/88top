@@ -49,7 +49,7 @@ func TestRunShapeAndInput(t *testing.T) {
 	if f.got != (routetest.Input{Target: "example.com", Port: 8443, Method: "HEAD"}) {
 		t.Errorf("传给服务的输入不对: %+v", f.got)
 	}
-	if rec.Header().Get("Cache-Control") == "" {
+	if rec.Header().Get("Cache-Control") != "" {
 		t.Errorf("应该是 no-store")
 	}
 	var out map[string]any
@@ -91,7 +91,7 @@ func TestErrors(t *testing.T) {
 		{"输入有问题", &fake{err: &routetest.InputError{Msg: "请填写要测试的域名或 IP"}}, http.MethodPost, `{}`, 400, "请填写"},
 		{"不是 JSON", &fake{}, http.MethodPost, `不是json`, 400, ""},
 		{"其它错误", &fake{err: errors.New("boom")}, http.MethodPost, `{"target":"a.com"}`, 500, "boom"},
-		{"只收 POST", &fake{}, http.MethodGet, ``, 405, ""},
+		{"只收 POST", &fake{}, http.MethodGet, ``, 404, ""},
 	} {
 		rec := do(t, c.f, c.method, c.body)
 		if rec.Code != c.code {

@@ -74,6 +74,8 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	e := &env{subs: subs.New(st, nil)}
 	e.prof = profile.New(st, profile.CoreAdapter{C: cc}, nil)
 	mux := http.NewServeMux()
@@ -197,8 +199,8 @@ func TestPutRoundTripAndPersist(t *testing.T) {
 	if res["dropped"] == nil || len(list(res, "dropped")) != 0 {
 		t.Fatalf("dropped 应为空数组: %v", res["dropped"])
 	}
-	if _, has := res["dangling"]; has {
-		t.Fatalf("不该有 dangling: %v", res["dangling"])
+	if _, has := res["dangling"]; !has || len(list(res, "dangling")) != 0 {
+		t.Fatalf("dangling 应为空数组: %v", res["dangling"])
 	}
 	_, again := e.do("GET", "/api/openbox/groups", nil)
 	found := false
@@ -301,7 +303,7 @@ func TestRenameMigratesReferences(t *testing.T) {
 			}
 		}
 	}
-	if _, has := res["dangling"]; has {
+	if _, has := res["dangling"]; !has || len(list(res, "dangling")) != 0 {
 		t.Fatalf("迁移之后不该悬空: %v", res["dangling"])
 	}
 }
@@ -362,7 +364,7 @@ func TestFailoverLaneMembersRenamed(t *testing.T) {
 			}
 		}
 	}
-	if _, has := res["dangling"]; has {
+	if _, has := res["dangling"]; !has || len(list(res, "dangling")) != 0 {
 		t.Fatalf("dangling=%v", res["dangling"])
 	}
 }
@@ -383,7 +385,7 @@ func TestCoreUnavailable(t *testing.T) {
 
 func TestMethodNotAllowed(t *testing.T) {
 	e := newEnv(t)
-	if code, _ := e.do("DELETE", "/api/openbox/groups", nil); code != http.StatusMethodNotAllowed {
+	if code, _ := e.do("DELETE", "/api/openbox/groups", nil); code != http.StatusNotFound {
 		t.Fatalf("code=%d", code)
 	}
 }

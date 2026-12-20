@@ -1,0 +1,15 @@
+file	line	kind	symbol	status	main_location	v511_behavior	evidence	strength	exception
+groups.mjs	1	import	FALLBACK_TAG	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	6	constant	UNKNOWN_REGION_GROUP	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	8	export	groupNodesByRegion	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	8	function	groupNodesByRegion	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	9	default	groupType	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	12	branch	for (const node of nodes)	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	15	field	region	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	16	branch	if (!byRegion.has(region))	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	22	branch	order.map	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	23	branch	region === FALLBACK_TAG ? UNKNOWN_REGION_GROUP : region	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	27	branch	return { groups }	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	30	export	buildProxyGroupModel	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	30	function	buildProxyGroupModel	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.mjs	32	branch	return { regionGroups, allGroupTags }	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	

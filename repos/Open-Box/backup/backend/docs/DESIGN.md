@@ -1,4 +1,4 @@
-# 后端设计与计划
+# 后端设计
 
 ## 1. 目标与非目标
 **目标**:实现 `docs/ENDPOINTS.md` 列出的全部接口,让 `panel/` 前端在真实路由器上完整可用;单个静态二进制,能在 OpenWrt(arm64/amd64)和 Debian 上运行,内存占用小。
@@ -32,24 +32,7 @@
 5. 所有会改系统的代码放在 `internal/system/`,通过接口抽象,单元测试用假实现;**真机验证一律用隔离安装根 + 独立端口 + 独立服务名**(`/tmp/<名字>/root`),不碰 `/opt/open-box`;结果与备份位置记在 `STATUS.md`。
 
 ## 5. 分阶段计划
-每个阶段结束都应该能被前端联调验证。条目的细分和勾选在 `STATUS.md`。
-
-**M0 骨架**:`cmd/openbox-backend`、配置/路径、HTTP 服务、静态文件、日志、优雅退出;`/api/auth/*`(setup / login / logout / status / change-password);原子写存储;`/api/storage`;健康检查。
-*验收*:前端能打开、设置密码、登录、退出;`go vet` 和 `go test ./...` 通过;云端 Actions 能编译 amd64 / arm64。
-
-**M1 配置流水线(核心价值)**:`/api/openbox/profile`、`defaults`、`subscriptions*`(增删改查、排序、预览、刷新、`login` 暂返回「未实现」错误)、`groups`、`policies`、`rulesets`、`chain-proxies`、`nodes`;`core` 子进程客户端;`config`(调用 `configDetailed`)→ 落盘 → `sing-box check` → 应用;`service`(启动/停止/重启/状态)、`kernel`。
-*验收*:在真机上添加订阅、生成配置、sing-box 能启动,前端能看到节点和策略组。**需真机**。
-
-**M2 DNS 与过滤**:`dns*`、`dns-filter*`、`content-filter*`、`client-config*`、`client-app*`、`clients`、`servers`、`subscription-shares*`、`background-image`。
-*验收*:DNS 设置、内容过滤、终端分流、共享网络页面能读写并生效。**需真机**。
-
-**M3 观测**:`traffic*`、`latency-history*`、`node-info*`、`site-latency*`、`route-test`、`terminal-test`、`penetration`、`controller-ws/{x}`(到 sing-box 控制接口的 WebSocket 转发)、`diagnostics`。
-
-**M4 自动化**:订阅定时更新(对应 `subscriptions` 的 auto-update 字段)、`failover*`、延迟历史采集调度器。
-
-**M5 系统运维**:`backup`(导出/导入,含 query 参数)、`deploy*`、`factory-reset`、`system*`、`update*`(组件更新:自己的二进制、sing-box 内核、规则集)、时区、`tutorial-videos`(默认返回空列表)。
-
-**M6 打包与发布**:GitHub Actions 里编译 amd64 / arm64 的 `openbox-backend`,打包 `panel/dist`、`openbox-core`、sing-box 内核、安装与卸载脚本;与 `main` 的发布流程对接(见 `.github/workflows/`);版本号规则 `v0.1.<上游号>-main.<n>` 仅用于过渡。
+(已删除)M0~M6 全部完成;各阶段的范围与做法见 `git log -- backend`,当前状态与待办见 `STATUS.md`。
 
 ## 6. 工程约定
 - 每个接口分组一个包:`internal/api/<分组>`,导出 `Register(mux, deps)`;处理函数只做参数解析、校验、调用服务层、写响应。业务逻辑放服务层,系统副作用放 `internal/system`。
@@ -69,17 +52,17 @@
 ## 8. 已按默认处理的事项(原「待维护者确认」;接手者直接按默认做,不用停下来问)
 | 事项 | 默认做法 |
 |---|---|
-| 订阅「登录」来源(`/api/openbox/subscriptions/login`) | M1 返回 501 + 中文错误「暂不支持」;以后需要再设计 |
+| 订阅「登录」来源(`/api/openbox/subscriptions/login`) | 已实装(对齐上游 v0.1.462 的 Node 明文实现 + v0.1.500 前端契约):站点探测 → Xboard / V2Board 登录 → 账号接口取 `subscribe_url` → 返回预览 + `loginId` + 账号信息;密码 AES-256-GCM 加密存进本机会话,定期更新用它自动重登。细节见 `internal/subs/login.go` 文首 |
 | 教程视频(`tutorial-videos`) | 返回 `{ "videos": [], "updatedAt": 0, "staleAfterMs": 86400000 }` |
 | 激活接口 | 固定的「无需激活」状态(D9) |
 | 默认监听地址与端口 | `0.0.0.0:3036`(与现有联调用的端口一致),可由参数覆盖 |
 | v0.1.318 快照的许可 | 不可用,见第 7 节 |
 | 版本号 | 过渡期 `v0.1.<上游号>-main.<n>` |
-| 默认分流(`defaults/routing`) | 一个「国内直连」站点集(`geosite-cn` + `geoip-cn`,默认直连),兜底「其他」走第一个节点组;自研定的起点,没有参照上游。规则集名在随包规则库里没有时会被 core 过滤 |
-| 默认节点组(`defaults/groups`) | 内置直连 / 拒绝 + 一个动态 urltest 组「自动选择」(全部节点),由 core `normalizeGroups` 补全字段 |
+| 默认分流(`defaults/routing`) | 上游 `panel/server/defaults/profile-defaults.json` 原样(go:embed):12 个站点集(Speed / AI / Youtube / TikTok / Netflix / Github / Google / Microsoft / Apple / Games / 国外 / 国内)+ 前置自定义分流 + 兜底「其他」(icon `globe:generic`,默认直连)。策略里的 `default` 是种子原值占位符 `proxy` / `direct`,由 core 的 `effectiveOutbound` 解析,不存组名。规则集名在随包规则库里没有时会被 core 过滤 |
+| 默认节点组(`defaults/groups`) | 内置直连 + `all-auto`「所有-自动」(urltest,300s,容差 100,idle 12h)+ `all-manual`「所有-手动」(selector)+ 内置拒绝,由 core `normalizeGroups` 补全字段;只在首次读取(存盘里还没有 `openbox/groups`)时落盘,老用户配置不动 |
 | DNS 重写默认项(`dnsRewriteDefaults`) | 空数组:没有可靠依据的规则不预置,「恢复默认」= 清空;以后有依据再补 |
 | 客户端 App 的默认地区分流(`client-app/info` 的 `defaultShareRegions`,「恢复默认」= 存空数组) | 三组:「中国大陆」(`CN`;geosite cn、geoip cn 本地直连,其余经路由器;DNS 直连系统 DNS、代理 TCP 1.1.1.1)、「港澳」(`HK`、`MO`)、「其他地区」(默认组,`CN` / `HK` / `MO` 之外);后两组本地直连、只把 geosite cn、geoip cn 送回路由器,DNS 两侧都是系统 DNS(与前端 `regionDnsDefaults` 一致)。自研定的起点,没有参照上游;用户可随时改 |
-| 档案默认值 | `region` 默认 `cn`;DNS 上游按前端 `regionDefaultsPatch`;`testUrl` 用 gstatic 204,`directTestUrl` 用华为 connectivitycheck 204;流量保留 12 个月 |
+| 档案默认值 | `region` 默认 `cn`;DNS 上游按前端 `regionDefaultsPatch`;`testUrl` 用 HTTP 的 gstatic `generate_204`,`directTestUrl` 用 HTTP 的华为 connectivitycheck `generate_204`(与上游一致,协议就是 http,不要改成 https);流量保留 3 个月 |
 | DNS 查询日志位置(`-dns-query-log`) | 默认 `/var/run/openbox-dnsmasq.log`(内存盘,不写闪存 / SD 卡),DNS 接管时让 dnsmasq 写到这里;`off` = 不开不读;用户自己设了日志去向就不覆盖 |
 | 热切换开关状态(`flipFlags`) | core 在 `configDetailed` 的返回里多带 `flipFlags`(`{tag: bool}`),不新增方法;core 的金标准只手写期望值或用自己的测试向量,不用官方二进制 / 压缩 bundle 重新生成;后端不改 core,core 做完后在 `WriteLocalSets` 写 `obflip-*` 的初始状态,运行中热切换留到真机阶段 |
 | core 现有金标准 | 保留只读,不再重新生成,逐步换成自己写的测试向量(core/HANDOFF 第四节 2) |
@@ -88,14 +71,14 @@
 | 内容过滤五种格式的计数与 `arguments` | 按段落逐行计数:`ruleCount` 规则行、`scriptCount` 脚本或带脚本的重写、`skipped` 认不出的行(不报错);`arguments` 只做 `{{{名字}}}` 的文本代入,没给值的保持原样;先做 surge / loon / shadowrocket,再 quantumultx 和 stash;抓取复用 `rulelist.Fetch`(http(s),8 MiB) |
 | 配对码封包(`client-config/file`、公开同步) | 对齐上游 v0.1.402:`format=open-box-client-sealed` / `version=1` / `router` / `kdf:{alg:pbkdf2-sha256,iterations:200000,salt}` / `data=base64url(iv\|\|ct\|\|tag)`;配对码 4 位 `A-Z0-9`,nonce 24 位十六进制;AES-256-GCM 无 AAD;同步开关关着回 403,按 IP 限速;**与上游 App 互通** |
 | 订阅分享的对外链接 `/sub/<token>` | 按 User-Agent 或 `?format=` 选格式,默认 base64 分享链接,先做 base64 + `singbox`、后做 `clash`;路由在 `/api/` 鉴权之外;存 token 的 SHA-256、先哈希再查表;失败一律同样的 404,按 IP 对失败限速、超限 429;内容按「分享 id + 节点池版本 + 订阅更新时间」缓存,`ETag` / 304,最多并发生成 2 份;`no-store`,带 `subscription-userinfo`,日志不打 token |
-| 带宽择优(3414adff) | 整体回退(`git revert`,不改写历史),按前端 `BandwidthSettingsCard` 和 sing-box 公开文档重写;core 层 e5f8d5ab 保留。重写已完成(见 STATUS 的带宽择优条目),`GET /api/openbox/bandwidth` 已恢复 |
+| 带宽择优(3414adff) | 整体回退(`git revert`,不改写历史),按前端 `BandwidthSettingsCard` 和 sing-box 公开文档重写;core 层 e5f8d5ab 保留。重写已完成,`GET /api/openbox/bandwidth` 已恢复 |
 | `route-test` 的 `dns.stale` / `debug`、`penetration` 的 `firstLayer` / `preMatch` | 不做:前端没规定含义,或依据的是上游部署产物。`route-test` 的 `context` 留到 `terminal-test` 做探测时一起做 |
 | Docker 平台 | 不在范围(目标平台只有 OpenWrt 和 Debian);`docker/` 是上游同步目录,会被覆盖 |
-| M6 发布包设计 | 设计在 `docs/M6.md`,已按其第十二节的答复与默认推进完 M6-1~M6-7(代码与单测),只剩 M6-8 真机联调。发布签名 v1 不做(只做 SHA256 加 HTTPS),需要签名时生成密钥并放进 Actions secrets |
+| M6 发布包 | 已完成:打包在 `backend/packaging/`,安装 / 卸载 / 升级脚本在仓库根 `scripts/`,发布走 `release-backend.yml`(手动触发、默认建草稿)。发布签名 v1 不做(只做 SHA256 加 HTTPS),需要签名时生成密钥并放进 Actions secrets |
 
 ## 9. 双内核(sing-box / Mihomo)与内核切换
 
-上游 v0.1.477 起面板可以在两个内核之间切换(`panel/src/components/kernel/RouterKernelSwitch.vue`)。main 按「无脑对齐上游」的原则做完整套,细项勾选见 `STATUS.md` 的双内核条目。
+上游 v0.1.477 起面板可以在两个内核之间切换(`panel/src/components/kernel/RouterKernelSwitch.vue`)。main 按「无脑对齐上游」的原则做完整套,已全部完成(进度与待办见 `STATUS.md`)。
 
 ### 9.1 路径与选择
 - 选择文件 `<root>/etc/router-kernel`,内容 `sing-box` / `mihomo`,没有或认不出 = sing-box。
@@ -124,4 +107,4 @@
 发布包里带 `bin/mihomo`:`packaging/build-kernels.sh` 现编补丁版内核,`build-package.sh` 装进包,`release-backend.yml` 断言包里有它(没带时 `mihomoAvailable=false`,面板提示「当前安装包未包含 Mihomo」)。组件更新里的 Mihomo 版本检查是同步来的面板代码本来就有,行为与上游一致,没动。剩下的只是真机验证「装上后 `mihomoAvailable=true` 且能切过去」。
 
 ### 9.7 与上游的已知差异
-逐条列在 `STATUS.md` 的「最终差异清单」第 7、8 条(选中项不 `PUT /proxies` 回内核、guest / iot 类接口仍按地址收)。**双内核的预检、切换、回滚都需要真机验证**(两个方向、故意让某一步失败看回滚、NDJSON 逐项到达),见 `STATUS.md` 对应条目的「需真机」。
+选中项不 `PUT /proxies` 回内核;guest / iot 类接口仍按地址收。**双内核的预检、切换、回滚都需要真机验证**(两个方向、故意让某一步失败看回滚、NDJSON 逐项到达)。

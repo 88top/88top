@@ -1,3 +1,5 @@
+import type { OpenboxNodePorts } from '@/api/openbox'
+import { fetchProfile } from '@/api/openbox'
 import { nodeGroups, policyGroups, renderGroups } from '@/composables/proxies'
 import { useCtrlsBar } from '@/composables/useCtrlsBar'
 import { PROXY_SORT_TYPE, PROXY_TAB_TYPE } from '@/constant'
@@ -31,14 +33,16 @@ import {
   ChevronUpIcon,
   RectangleStackIcon,
   RssIcon,
+  LinkIcon,
   ServerIcon,
   WrenchScrewdriverIcon,
 } from '@heroicons/vue/24/outline'
 import { isEmpty } from 'lodash'
-import { computed, defineComponent, ref } from 'vue'
+import { computed, defineComponent, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import DialogWrapper from '../common/DialogWrapper.vue'
 import TextInput from '../common/TextInput.vue'
+import NodePortDrawer from '../proxies/NodePortDrawer.vue'
 import PolicyDisplayOrder from '../proxies/PolicyDisplayOrder.vue'
 
 // 三个页签各自的图标(策略 / 节点 / 订阅)
@@ -65,6 +69,24 @@ export default defineComponent({
     const isUpgrading = ref(false)
     const isAllLatencyTesting = ref(false)
     const settingsModel = ref(false)
+    // 节点端口抽屉(低频功能,放在节点页工具条而不是新开一级页签)
+    const nodePortOpen = ref(false)
+    const nodePorts = ref<OpenboxNodePorts | undefined>(undefined)
+    const loadNodePorts = async () => {
+      try {
+        const p = await fetchProfile()
+        nodePorts.value = p.nodePorts
+      } catch {
+        // 取不到就按空处理,抽屉里会显示"还没有节点端口"
+      }
+    }
+    watch(nodePortOpen, (v) => {
+      if (v) void loadNodePorts()
+    })
+    // 进节点页先读一次,让工具条按钮反映当前启用状态
+    onMounted(() => {
+      void loadNodePorts()
+    })
     const { isLargeCtrlsBar } = useCtrlsBar()
 
     // 订阅标签下的「全部刷新」现在刷的是 Open-Box 订阅,不再是 Clash provider——
@@ -269,6 +291,34 @@ export default defineComponent({
 
       const searchSection = <div class={['flex min-w-0 flex-1 items-center']}>{searchInput}</div>
 
+      // 节点端口:样式和同一排的其他按钮保持一致(不再因启用变绿),启用状态与已开条数放在悬停提示里,点开抽屉改细节。
+      // 不在按钮上做「一键开关」——那会绕过抽屉里的监听/认证校验,
+      // 监听 0.0.0.0 且没认证时直接打开等于把节点暴露出去。
+      const nodePortButton = (
+        <>
+          <button
+            class="btn btn-sm app-inline-gap"
+            aria-label={nodePorts.value?.enabled ? t('nodePortOn') : t('nodePortOff')}
+            title={
+              nodePorts.value?.enabled
+                ? t('nodePortOnWithCount', {
+                    count: nodePorts.value?.entries?.filter((e) => e.enabled).length ?? 0,
+                  })
+                : t('nodePortOffHint')
+            }
+            onClick={() => (nodePortOpen.value = true)}
+          >
+            <LinkIcon class="h-4 w-4" />
+            <span class="max-sm:hidden">{t('nodePort')}</span>
+          </button>
+          <NodePortDrawer
+            v-model={nodePortOpen.value}
+            nodePorts={nodePorts.value}
+            onSaved={() => void loadNodePorts()}
+          />
+        </>
+      )
+
       const settingsModal = (
         <>
           <button
@@ -346,6 +396,7 @@ export default defineComponent({
             {searchSection}
             <div class="ml-auto flex shrink-0 items-center gap-2">
               {moveRefreshToSecondRow && upgradeAllIcon}
+              {nodePortButton}
               {settingsModal}
               {toggleCollapseAll}
               {latencyTestAll}
@@ -357,6 +408,7 @@ export default defineComponent({
           {tabs}
           {searchSection}
           {upgradeAllIcon}
+          {nodePortButton}
           {settingsModal}
           {toggleCollapseAll}
           {latencyTestAll}

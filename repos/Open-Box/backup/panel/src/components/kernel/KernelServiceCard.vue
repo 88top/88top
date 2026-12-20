@@ -128,15 +128,6 @@
         </div>
       </div>
 
-      <div
-        v-if="conflicts.length > 0"
-        class="alert alert-warning flex items-start gap-2"
-      >
-        <ExclamationTriangleIcon class="mt-0.5 h-4 w-4 shrink-0" />
-        <!-- 常驻说明与右上角提示同一段话(上游只有提示);只列名字,不再逐条重复 -->
-        <span class="text-xs leading-relaxed">{{ $t(conflictToastKey, { names: conflictNamesText }) }}</span>
-      </div>
-
       <!-- 内核切换 + 当前内核版本 + 内核项目链接。上游 v0.1.488 的样子是:一行 flex-wrap,
            里面依次是「内核切换:[选择框] 未包含 Mihomo。」「(图标) 未知」「sing-box GitHub」;
            「内核版本:」这行标签在上游是给读屏用的(sr-only),界面上不显示——这一点 v0.1.488 的
@@ -247,6 +238,15 @@
         </div>
       </div>
 
+      <!-- 查询服务状态失败时把后端的原因显示出来:否则三项都是「—」,用户看不出是
+           /etc/init.d/openbox 被删了,只以为面板坏了。 -->
+      <p
+        v-if="serviceStatusError"
+        class="text-warning text-xs leading-relaxed"
+      >
+        {{ serviceStatusError }}
+      </p>
+
       <!-- 启动/重启 = 用当前设置重新生成配置并应用(server/api/service.mjs),
            所以界面上没有单独的「部署」按钮:各设置页保存完,来这里启动一下就生效。 -->
       <p class="text-base-content/60 text-xs">{{ $t('kernelApplyHint') }}</p>
@@ -344,16 +344,16 @@ import { useSystemAlerts } from '@/composables/systemAlerts'
 import KernelRestartButton from '@/components/kernel/KernelRestartButton.vue'
 import OpenboxUpdateCard from '@/components/kernel/OpenboxUpdateCard.vue'
 import {
-  conflictNames,
   conflictToastKey,
   isStartDisabled,
   isStopDisabled,
   pendingAction,
   serviceStatus,
-  useConflictBannerPresence,
+  serviceStatusError,
   useKernelActions,
 } from '@/composables/kernelService'
 import { refreshUpdateInfo, updateInfo } from '@/composables/openboxUpdate'
+import { kernelVersionText } from '@/helper/kernelVersionText'
 import { DARK_THEME, theme } from '@/store/settings'
 import logoUrl from '@/assets/logo.png'
 import {
@@ -373,7 +373,6 @@ import { useI18n } from 'vue-i18n'
 const { t } = useI18n()
 
 // 本卡片自带冲突横幅:在屏幕上时不再弹右上角的冲突提示
-useConflictBannerPresence()
 
 // Geo 数据、安装通道都来自更新状态(同卡的更新区也会拉;这里没有就自己拉一次)
 onMounted(() => {
@@ -502,20 +501,10 @@ const openboxVersion = computed(() => {
   return /^\d/.test(bare) ? `v${bare}` : bare
 })
 
-// 内核版本:不管服务端读到的是「1.14.1-xxx」「sing-box version 1.14.1-xxx」还是「sing-box-1.14.1-xxx」,
-// 界面统一写成「sing-box-1.14.1-xxx」(对齐上游 v0.1.396)
-const kernelText = computed(() => {
-  const raw = (props.kernelVersion?.ok === false ? '' : props.kernelVersion?.version) || updateInfo.value?.singboxVersion || ''
-  if (props.kernelVersion?.kernel === 'mihomo') {
-    // 「Mihomo Meta v1.19.0-openbox.2 …」界面写成「mihomo-1.19.0-openbox-2」(对齐上游 v0.1.477)
-    const mihomoRaw = (props.kernelVersion?.ok === false ? '' : props.kernelVersion?.version) || ''
-    const ver = mihomoRaw.match(/^Mihomo(?: Meta)?\s+v?(\d\S*)/i)?.[1]
-    if (ver) return `mihomo-${ver.replace(/-openbox\.(\d+)(?=$|[+-])/i, '-openbox-$1')}`
-    return mihomoRaw.trim() || t('kernelVersionUnknown')
-  }
-  const bare = raw.trim().replace(/^sing-box(?:\s+version)?[\s-]*/i, '')
-  return bare ? `sing-box-${bare}` : t('kernelVersionUnknown')
-})
+// 内核版本的写法见 helper/kernelVersionText(概览顶栏用同一个)
+const kernelText = computed(
+  () => kernelVersionText(props.kernelVersion, updateInfo.value?.singboxVersion) || t('kernelVersionUnknown'),
+)
 // 内核项目链接:当前内核是 mihomo 就指向 MetaCubeX/mihomo,否则指向 sing-box;没报内核名按 sing-box
 const kernelName = computed(() => props.kernelVersion?.kernel || 'sing-box')
 // 内核版本是否真的读到了:读不到时上游连内核图标都不画(v0.1.488 发布包实测:只有一个 CPU
@@ -527,12 +516,6 @@ const kernelGithubUrl = computed(() =>
 const kernelGithubLabel = computed(() => t('kernelGithubLabel', { kernel: kernelName.value }))
 
 // 冲突的代理工具读共享状态,不用页面传进来的那份快照:
-// 快照只在进页面和点动作后更新,进页面时拿到 null,横幅就一直不出现
-const conflicts = computed(() => serviceStatus.value?.conflicts ?? props.status?.conflicts ?? [])
-// 横幅的措辞与右上角提示同源(上游只弹提示,横幅是自研的常驻版本);共享状态还没到就用页面传入的快照
-const conflictNamesText = computed(() =>
-  (conflictNames.value.length ? conflictNames.value : conflicts.value.map((c) => c.label)).join(t('listSeparator')),
-)
 
 // 本机系统:发行版名 + 版本 + 架构。osRelease 的形状随服务端版本不同,按几种常见写法读
 const osName = computed(() => {

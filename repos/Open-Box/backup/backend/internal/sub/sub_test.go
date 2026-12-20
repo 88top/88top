@@ -5,9 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -88,10 +92,10 @@ func TestVMess(t *testing.T) {
 }
 
 func TestVLESS(t *testing.T) {
-	n := mustOne(t, "vless://uuid-1@host.example.com:443?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY&sid=ab12&type=tcp&flow=xtls-rprx-vision#R")
+	n := mustOne(t, "vless://uuid-1@host.example.com:443?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ab12&type=tcp&flow=xtls-rprx-vision#R")
 	tls := sub(n.Fields, "tls")
 	re := sub(tls, "reality")
-	if n.Fields["flow"] != "xtls-rprx-vision" || re["public_key"] != "PUBKEY" || re["short_id"] != "ab12" || tls["server_name"] != "www.microsoft.com" {
+	if n.Fields["flow"] != "xtls-rprx-vision" || re["public_key"] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" || re["short_id"] != "ab12" || tls["server_name"] != "www.microsoft.com" {
 		t.Fatalf("%+v", n.Fields)
 	}
 	if _, has := n.Fields["transport"]; has {
@@ -101,8 +105,21 @@ func TestVLESS(t *testing.T) {
 	if sub(n.Fields, "transport")["service_name"] != "svc" || sub(n.Fields, "tls")["enabled"] != true {
 		t.Fatalf("%+v", n.Fields)
 	}
-	// xhttp 不支持
-	res, _ := Parse([]byte("vless://u@h.com:443?type=xhttp#X"))
+	// 511:xhttp/splithttp 归一为 xhttp;quic 保留 transport
+	n = mustOne(t, "vless://u@h.com:443?type=xhttp&host=h.com&path=%2Fx#X")
+	if sub(n.Fields, "transport")["type"] != "xhttp" || sub(n.Fields, "transport")["path"] != "/x" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	n = mustOne(t, "vless://u@h.com:443?type=splithttp#X")
+	if sub(n.Fields, "transport")["type"] != "xhttp" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	n = mustOne(t, "vless://u@h.com:443?type=quic#X")
+	if sub(n.Fields, "transport")["type"] != "quic" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	// kcp 仍不支持
+	res, _ := Parse([]byte("vless://u@h.com:443?type=kcp#X"))
 	if len(res.Skipped) != 1 || res.Skipped[0].Reason != ReasonUnsupportedTransport || res.Skipped[0].Name != "X" {
 		t.Fatalf("%+v", res)
 	}
@@ -114,20 +131,20 @@ func TestTrojanHy2TuicAnyTLS(t *testing.T) {
 		t.Fatalf("%+v", n.Fields)
 	}
 	n = mustOne(t, "trojan://pw@t.example.com:443?security=none#T")
-	if _, has := n.Fields["tls"]; has {
-		t.Fatalf("%+v", n.Fields)
+	if sub(n.Fields, "tls")["enabled"] != true {
+		t.Fatalf("trojan 强制 TLS，security=none 也应有 tls: %+v", n.Fields)
 	}
 	n = mustOne(t, "hysteria2://pw@h.example.com:443?sni=a.com&obfs=salamander&obfs-password=op&mport=20000-30000&insecure=1#H")
-	if n.Fields["server_ports"] != "20000-30000" || sub(n.Fields, "obfs")["type"] != "salamander" || sub(n.Fields, "obfs")["password"] != "op" {
+	if !reflect.DeepEqual(n.Fields["server_ports"], []any{"20000:30000"}) || sub(n.Fields, "obfs")["type"] != "salamander" || sub(n.Fields, "obfs")["password"] != "op" || sub(n.Fields, "tls")["insecure"] != true {
 		t.Fatalf("%+v", n.Fields)
 	}
 	n = mustOne(t, "hy2://pw@h.example.com:443,5000-6000#H2")
-	if n.ServerPort != 443 || n.Fields["server_ports"] != "5000-6000" {
+	if n.ServerPort != 443 || !reflect.DeepEqual(n.Fields["server_ports"], []any{"443:443", "5000:6000"}) {
 		t.Fatalf("%+v", n)
 	}
-	n = mustOne(t, "hy2://pw@h.example.com#NoPort")
-	if n.ServerPort != 443 {
-		t.Fatalf("%+v", n)
+	// 511:分享链接必须显式带端口,缺端口按 invalid 跳过
+	if res, err := Parse([]byte("hy2://pw@h.example.com#NoPort")); err != nil || len(res.Nodes) != 0 || len(res.Skipped) != 1 || res.Skipped[0].Reason != ReasonInvalid {
+		t.Fatalf("res=%+v err=%v", res, err)
 	}
 	n = mustOne(t, "tuic://uuid-2:pw@tu.example.com:443?congestion_control=bbr&alpn=h3&sni=s.com#TU")
 	if n.Fields["uuid"] != "uuid-2" || n.Fields["password"] != "pw" || n.Fields["congestion_control"] != "bbr" {
@@ -144,14 +161,18 @@ func TestSocksHTTP(t *testing.T) {
 	if n.Type != "socks" || n.Fields["username"] != "user" || n.Fields["password"] != "pw" {
 		t.Fatalf("%+v", n)
 	}
-	n = mustOne(t, "https://u:p@proxy.example.com:8443#P")
-	if n.Type != "http" || sub(n.Fields, "tls")["enabled"] != true || n.Fields["username"] != "u" {
+	n = mustOne(t, "socks4://u:p@1.1.1.2:1080#S4")
+	if n.Type != "socks" || n.Fields["version"] != "4" || n.Fields["username"] != "u" {
 		t.Fatalf("%+v", n)
+	}
+	// 511:http(s):// 是网址不是分享链接,订阅正文首行直接判无法识别
+	if _, err := Parse([]byte("https://u:p@proxy.example.com:8443#P")); err != ErrUnrecognized {
+		t.Fatalf("err=%v", err)
 	}
 }
 
 func TestBadPortsAndTagFallback(t *testing.T) {
-	for _, l := range []string{"vless://u@h.com:0", "vless://u@h.com:70000", "vless://u@h.com", "vless://@h.com:1", "trojan://@h.com:1"} {
+	for _, l := range []string{"vless://u@h.com:0", "vless://u@h.com:70000", "vless://u@h.com", "vless://@h.com:0", "trojan://@h.com:0"} {
 		res, err := Parse([]byte(l))
 		if err != nil || len(res.Nodes) != 0 || len(res.Skipped) != 1 || res.Skipped[0].Reason != ReasonInvalid {
 			t.Errorf("%s → %+v err=%v", l, res, err)
@@ -200,7 +221,7 @@ func TestSingBox(t *testing.T) {
 	  {"type":"vmess","tag":"k","server":"3.3.3.3","server_port":1,"uuid":"u","transport":{"type":"kcp"}}
 	]}`
 	res, err := Parse([]byte(cfg))
-	if err != nil || res.Format != FormatSingBox || len(res.Nodes) != 1 || len(res.Skipped) != 3 {
+	if err != nil || res.Format != FormatSingBox || len(res.Nodes) != 2 || len(res.Skipped) != 2 {
 		t.Fatalf("%+v err=%v", res, err)
 	}
 	n := res.Nodes[0]
@@ -210,13 +231,18 @@ func TestSingBox(t *testing.T) {
 	if _, has := n.Fields["tag"]; has {
 		t.Fatal("fields 里不该有 tag")
 	}
-	// 直接给出站数组
-	res, err = Parse([]byte(`[{"type":"socks","tag":"s","server":"1.1.1.1","server_port":1080}]`))
-	if err != nil || len(res.Nodes) != 1 {
-		t.Fatalf("%+v err=%v", res, err)
+	// 511:顶层数组不算 sing-box 配置
+	if _, err := Parse([]byte(`[{"type":"socks","tag":"s","server":"1.1.1.1","server_port":1080}]`)); err != ErrUnrecognized {
+		t.Fatalf("err=%v", err)
 	}
+	// 缺少 outbounds 数组不算 sing-box 配置
 	if _, err := Parse([]byte(`{"foo":1}`)); err != ErrUnrecognized {
 		t.Fatalf("err=%v", err)
+	}
+	// 有 outbounds 数组但为空:格式识别成功,返回空结果由上层生成文案
+	empty, err := Parse([]byte(`{"outbounds":[]}`))
+	if err != nil || empty.Format != FormatSingBox || len(empty.Nodes) != 0 || len(empty.Skipped) != 0 {
+		t.Fatalf("empty=%+v err=%v", empty, err)
 	}
 }
 
@@ -258,8 +284,13 @@ func TestParseUserinfo(t *testing.T) {
 		t.Fatalf("%+v", u)
 	}
 	u = ParseUserinfo("total=9; expire=0")
-	if u == nil || u.Expire != nil {
+	if u == nil || u.Expire != nil || u.Total == nil || *u.Total != 9 {
 		t.Fatalf("expire=0 应为 nil: %+v", u)
+	}
+	if u = ParseUserinfo("upload=0; total=0; expire=0"); u == nil {
+		t.Fatal("upload=0 仍算有效字段")
+	} else if u.Total != nil || u.Expire != nil {
+		t.Fatalf("total=0 / expire=0 应视为没给: %+v", u)
 	}
 	for _, s := range []string{"", "garbage", "upload=abc", "upload=-1"} {
 		if ParseUserinfo(s) != nil {
@@ -320,5 +351,135 @@ func TestFetch(t *testing.T) {
 	cancel()
 	if _, err = Fetch(cctx, nil, srv.URL+"/ok", ""); err == nil {
 		t.Fatal("已取消的 ctx 应报错")
+	}
+}
+
+// 界面写的是「不校验 https 证书」:自签证书的订阅服务器也要能拉。
+// 实测依据:路由器上没有根证书包时,默认客户端报
+// tls: failed to verify certificate: x509: certificate signed by unknown authority,
+// 而面板只显示一句「无法连接订阅服务器」。
+func TestFetchSelfSignedHTTPS(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("trojan://p@1.1.1.1:1#a"))
+	}))
+	defer srv.Close()
+	f, err := Fetch(context.Background(), nil, srv.URL+"/s/x?token=SECRET", "")
+	if err != nil || !strings.HasPrefix(string(f.Body), "trojan://") {
+		t.Fatalf("%+v err=%v", f, err)
+	}
+}
+
+// 连不上时要说清原因,但不能带网址里的 token(链接是私密的)。
+// 判据走 errors.Is(syscall.Errno),不匹配错误字符串——Linux 说「connection refused」,
+// Windows 说「actively refused it」,匹配英文句子跨平台必然失效。
+func TestFetchConnectReason(t *testing.T) {
+	ctx := context.Background()
+	// 关着的端口 → 拒绝连接
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	_, err = Fetch(ctx, nil, "http://"+addr+"/s/x?token=SECRET", "")
+	if err == nil || !strings.Contains(err.Error(), "curl: (7) Failed to connect to") || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("refused: err=%v", err)
+	}
+}
+
+// NewClient 的核心属性和界面承诺一致:不校验证书。
+func TestNewClientSkipsVerify(t *testing.T) {
+	c := NewClient()
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("NewClient 必须不校验 https 证书")
+	}
+	if c.Timeout != DefaultFetchTimeout {
+		t.Fatalf("超时不对: %v", c.Timeout)
+	}
+}
+
+// 回归:切内核后不能复用旧内核 TUN 上的 keep-alive/HTTP2 连接。
+// 511 用系统 curl 每次新连接;main 的共享 client 必须每次也新建连接(三请求三条新连接)。
+func TestFetchNoConnectionReuse(t *testing.T) {
+	var mu sync.Mutex
+	newConns := 0
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("trojan://p@1.1.1.1:1#a"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			mu.Lock()
+			newConns++
+			mu.Unlock()
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+	client := NewClient()
+	for i := 0; i < 3; i++ {
+		if _, err := Fetch(context.Background(), client, srv.URL+"/x?token=SECRET", ""); err != nil {
+			t.Fatalf("fetch %d: %v", i, err)
+		}
+	}
+	mu.Lock()
+	got := newConns
+	mu.Unlock()
+	if got < 3 {
+		t.Fatalf("3 次拉取应新建至少 3 条连接(不复用),实际 %d", got)
+	}
+}
+
+// 回归:describeConnErr 在 Windows 上也要认得出「拒绝连接」。
+// 上一版靠匹配 "connection refused",而 Windows 的文本是
+// 「connectex: No connection could be made because the target machine actively refused it」,
+// 导致这条一直失败。现在剥到 *os.SyscallError 的 errno 再比。
+func TestDescribeConnErrRefused(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	_, err = http.Get("http://" + addr + "/x")
+	if err == nil {
+		t.Fatal("连关着的端口应该出错")
+	}
+	got := describeConnErr(err)
+	if !strings.Contains(got, "拒绝连接") {
+		t.Fatalf("应识别为拒绝连接,实际 %q(err=%v)", got, err)
+	}
+	if strings.Contains(got, addr) {
+		t.Errorf("不该带出地址: %s", got)
+	}
+}
+
+// 域名解析失败那一支不依赖真实 DNS:CI 上 .invalid 的解析结果与耗时不稳,
+// 直接构造 *net.DNSError 测分类函数更可靠。
+func TestDescribeConnErrDNS(t *testing.T) {
+	err := &url.Error{Op: "Get", URL: "https://example.invalid/s?token=SECRET", Err: &net.DNSError{Err: "no such host", Name: "example.invalid"}}
+	got := describeConnErr(err)
+	if !strings.Contains(got, "域名解析失败") {
+		t.Fatalf("应识别为域名解析失败,实际 %q", got)
+	}
+	if strings.Contains(got, "SECRET") {
+		t.Errorf("不该带出网址里的 token: %s", got)
+	}
+}
+
+func TestLinkTLSInsecureAndFallback(t *testing.T) {
+	n := mustOne(t, "vless://u@h.example.com:443?security=tls&insecure=1&type=ws&host=cdn.example.com&sni=#V")
+	tls := sub(n.Fields, "tls")
+	if tls["insecure"] != true || tls["server_name"] != "cdn.example.com" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	n = mustOne(t, "anytls://pw@a.example.com:443?insecure=true#A")
+	if sub(n.Fields, "tls")["insecure"] != true || sub(n.Fields, "tls")["server_name"] != "a.example.com" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	n = mustOne(t, "hysteria2://pw@h.example.com:443?mport=50000-59999&hop-interval=30&insecure=1#H")
+	if !reflect.DeepEqual(n.Fields["server_ports"], []any{"50000:59999"}) || n.Fields["hop_interval"] != "30s" || sub(n.Fields, "tls")["insecure"] != true {
+		t.Fatalf("%+v", n.Fields)
 	}
 }

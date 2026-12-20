@@ -39,9 +39,10 @@ func TestQueryParsing(t *testing.T) {
 	}{
 		{"subscriptions=1&chainProxies=1&clientRoutes=1&servers=1", backup.Options{Subscriptions: true, ChainProxies: true, ClientRoutes: true, Servers: true}},
 		{"subscriptions=0&chainProxies=0&clientRoutes=0&servers=0", backup.Options{}},
-		{"", backup.Options{ChainProxies: true}}, // 没传:链式代理按带上算,其它不带
+		{"", backup.Options{Subscriptions: true, ChainProxies: true, ClientRoutes: true, Servers: true}},
+		{"subscriptions=0", backup.Options{ClientRoutes: true, Servers: true}},
 		{"subscriptions=true&clientRoutes=TRUE&servers=false&chainProxies=false", backup.Options{Subscriptions: true, ClientRoutes: true}},
-		{"subscriptions=yes&chainProxies=maybe", backup.Options{ChainProxies: true}}, // 认不得的取值按默认
+		{"subscriptions=yes&chainProxies=maybe", backup.Options{Subscriptions: true, ChainProxies: true, ClientRoutes: true, Servers: true}},
 	}
 	for _, c := range cases {
 		f := &fake{b: &backup.Backup{Format: backup.Format}}
@@ -55,7 +56,7 @@ func TestQueryParsing(t *testing.T) {
 func TestExportResponseAndErrors(t *testing.T) {
 	f := &fake{b: &backup.Backup{Format: backup.Format, Version: 1, Profile: map[string]any{"region": "cn"}, Groups: []any{}, PanelSettings: map[string]string{}}}
 	rec := do(f, http.MethodGet, "/api/openbox/backup")
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"format":"open-box-backup"`) || rec.Header().Get("Cache-Control") == "" {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"format":"open-box-backup"`) || rec.Header().Get("Cache-Control") != "" {
 		t.Fatal(rec.Code, rec.Header(), rec.Body)
 	}
 	f.err = errors.New("读取档案失败: x")
@@ -73,6 +74,10 @@ type fakeImporter struct {
 }
 
 func (i *fakeImporter) Import(_ context.Context, f *backup.ImportFile, m subs.RestoreMode) (*backup.ImportResult, error) {
+	// 真实 Service.Import 在 checkFile 之后校验 mode;这里模拟同一行为。
+	if m != subs.RestoreReplace && m != subs.RestoreAppend {
+		return nil, &backup.InputError{Msg: "subscriptions 应为 replace / append"}
+	}
 	i.f, i.mode = f, m
 	return i.res, i.err
 }
@@ -91,10 +96,10 @@ func TestImportWithoutImporterIs501AndMethods(t *testing.T) {
 	if rec := do(&fake{}, http.MethodPost, "/api/openbox/backup/import?subscriptions=replace"); rec.Code != 501 {
 		t.Fatal(rec.Code, rec.Body)
 	}
-	if rec := do(&fake{}, http.MethodPost, "/api/openbox/backup"); rec.Code != 405 {
+	if rec := do(&fake{}, http.MethodPost, "/api/openbox/backup"); rec.Code != 404 {
 		t.Fatal(rec.Code)
 	}
-	if rec := do(&fake{}, http.MethodGet, "/api/openbox/backup/import"); rec.Code != 405 {
+	if rec := do(&fake{}, http.MethodGet, "/api/openbox/backup/import"); rec.Code != 404 {
 		t.Fatal(rec.Code)
 	}
 }
@@ -105,7 +110,7 @@ func TestImportPassesFileAndModeAndReturnsResult(t *testing.T) {
 	if rec.Code != 200 || imp.mode != subs.RestoreAppend {
 		t.Fatal(rec.Code, imp.mode, rec.Body)
 	}
-	if rec.Header().Get("Cache-Control") == "" {
+	if rec.Header().Get("Cache-Control") != "" {
 		t.Fatal("导入响应应是 no-store")
 	}
 	if imp.f.Format != backup.Format || imp.f.Profile["region"] != "cn" || imp.f.Groups == nil ||
@@ -155,12 +160,12 @@ func TestImportBadRequests(t *testing.T) {
 		code         int
 		sub          string
 	}{
-		"方式不认识":   {"/api/openbox/backup/import?subscriptions=merge", goodFile, 400, "replace 或 append"},
-		"不是 JSON": {"/api/openbox/backup/import", `{"format":`, 400, "不是有效的 JSON"},
-		"后面还有内容":  {"/api/openbox/backup/import", goodFile + `{}`, 400, "不是有效的 JSON"},
+		"方式不认识":   {"/api/openbox/backup/import?subscriptions=merge", goodFile, 400, "replace / append"},
+		"不是 JSON": {"/api/openbox/backup/import", `{"format":`, 400, "不是有效 JSON"},
+		"后面还有内容":  {"/api/openbox/backup/import", goodFile + `{}`, 400, "不是有效 JSON"},
 		"类型不对":    {"/api/openbox/backup/import", `{"format":"open-box-backup","version":1,"profile":[],"groups":[]}`, 400, "profile"},
-		"订阅类型不对":  {"/api/openbox/backup/import", `{"format":"open-box-backup","version":1,"profile":{},"groups":[],"subscriptions":[{"id":1}]}`, 400, "类型不对"},
-		"空体":      {"/api/openbox/backup/import", ``, 400, "不是有效的 JSON"},
+		"订阅类型不对":  {"/api/openbox/backup/import", `{"format":"open-box-backup","version":1,"profile":{},"groups":[],"subscriptions":[{"id":1}]}`, 400, "subscriptions / nodes 应为数组"},
+		"空体":      {"/api/openbox/backup/import", ``, 400, "不是有效 JSON"},
 		"太大":      {"/api/openbox/backup/import", `{"x":"` + strings.Repeat("a", maxImportBody) + `"}`, 413, "太大"},
 	} {
 		rec := post(imp, c.target, c.body)

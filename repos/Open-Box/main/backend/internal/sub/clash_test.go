@@ -93,7 +93,7 @@ func TestClashParse(t *testing.T) {
 		t.Fatalf("%+v", ob.Fields)
 	}
 	v2 := clashByName(t, res, "ss-v2")
-	if v2.Fields["plugin"] != "v2ray-plugin" || v2.Fields["plugin_opts"] != "mode=websocket;tls;host=a.com;path=/ws" {
+	if v2.Fields["plugin"] != "v2ray-plugin" || v2.Fields["plugin_opts"] != "mode=websocket;host=a.com;path=/ws;tls" {
 		t.Fatalf("%+v", v2.Fields)
 	}
 
@@ -147,17 +147,20 @@ func TestClashParse(t *testing.T) {
 		t.Fatalf("%+v", ht)
 	}
 
-	// 没能导入的要带原因;DIRECT 这类不算节点也不算失败
+	// 没能导入的要带原因;511 对 direct 这类非节点类型也记 unsupported-type
 	skipped := map[string]Skipped{}
 	for _, s := range res.Skipped {
 		skipped[s.Name] = s
 	}
-	if len(res.Nodes) != 13 || len(res.Skipped) != 4 {
+	if len(res.Nodes) != 14 || len(res.Skipped) != 4 {
 		t.Fatalf("nodes=%d skipped=%+v", len(res.Nodes), res.Skipped)
 	}
+	if xh := clashByName(t, res, "vless-xhttp"); sub(xh.Fields, "transport")["type"] != "xhttp" {
+		t.Fatalf("vless-xhttp transport=%+v", xh.Fields)
+	}
 	for name, want := range map[string]string{
-		"ss-shadowtls": ReasonUnsupportedPlugin, "vless-xhttp": ReasonUnsupportedTransport,
-		"tuic4": ReasonUnsupportedType, "bad": ReasonInvalid,
+		"ss-shadowtls": ReasonUnsupportedPlugin,
+		"tuic4":        ReasonUnsupportedType, "bad": ReasonInvalid,
 	} {
 		if skipped[name].Reason != want {
 			t.Errorf("%s: %+v", name, skipped[name])
@@ -195,7 +198,7 @@ func TestClashOtherTransports(t *testing.T) {
 // 订阅服务器常把整份 Clash 配置再 base64 一次。
 func TestClashInBase64(t *testing.T) {
 	res, err := Parse([]byte(b64(clashSample)))
-	if err != nil || res.Format != FormatClash || len(res.Nodes) != 13 {
+	if err != nil || res.Format != FormatClash || len(res.Nodes) != 14 {
 		t.Fatalf("%v %+v", err, res)
 	}
 }

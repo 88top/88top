@@ -50,13 +50,13 @@ type handlers struct {
 // export:?subscriptions=&chainProxies=&clientRoutes=&servers=,取值 1 / 0(也认 true / false)。
 // 没传的:链式代理按带上算(前端注释:老调用方不传按带上算),订阅、终端分流、共享网络按不带算。
 func (h *handlers) export(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	q := r.URL.Query()
+	subs := flag(q.Get("subscriptions"), true)
 	opts := backup.Options{
-		Subscriptions: flag(q.Get("subscriptions"), false),
-		ChainProxies:  flag(q.Get("chainProxies"), true),
-		ClientRoutes:  flag(q.Get("clientRoutes"), false),
-		Servers:       flag(q.Get("servers"), false),
+		Subscriptions: subs,
+		ChainProxies:  flag(q.Get("chainProxies"), subs),
+		ClientRoutes:  flag(q.Get("clientRoutes"), true),
+		Servers:       flag(q.Get("servers"), true),
 	}
 	b, err := h.e.Export(r.Context(), opts)
 	if err != nil {
@@ -70,7 +70,6 @@ func (h *handlers) export(w http.ResponseWriter, r *http.Request) {
 // 状态码:400 文件有问题(什么都没写)、409 已有导入在进行、413 太大、503 核心不可用、
 // 500 写入中途失败(信息里写明已经写到哪一步)。
 func (h *handlers) importBackup(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if h.i == nil {
 		httpx.Error(w, http.StatusNotImplemented, "导入备份没有接入")
 		return
@@ -78,10 +77,6 @@ func (h *handlers) importBackup(w http.ResponseWriter, r *http.Request) {
 	mode := subs.RestoreMode(strings.ToLower(strings.TrimSpace(r.URL.Query().Get("subscriptions"))))
 	if mode == "" {
 		mode = subs.RestoreReplace
-	}
-	if mode != subs.RestoreReplace && mode != subs.RestoreAppend {
-		httpx.Error(w, http.StatusBadRequest, "subscriptions 只能是 replace 或 append")
-		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxImportBody))
 	if err != nil {
@@ -96,12 +91,44 @@ func (h *handlers) importBackup(w http.ResponseWriter, r *http.Request) {
 	var f backup.ImportFile
 	if err := json.Unmarshal(body, &f); err != nil {
 		var te *json.UnmarshalTypeError
-		if errors.As(err, &te) {
-			httpx.Error(w, http.StatusBadRequest, "备份文件格式不对:「"+te.Field+"」的类型不对")
-		} else {
-			httpx.Error(w, http.StatusBadRequest, "备份文件不是有效的 JSON")
+		fallthroughGroups := false
+		if errors.As(err, &te) && te.Field == "groups" {
+			// 511:contentFilter 校验先于 groups 形状校验。groups 类型不对时不在这里直接报,
+			// 去掉 groups 交给 Import 先校验 contentFilter,随后 checkFileShapes 再报 groups 应为数组。
+			var m map[string]json.RawMessage
+			if json.Unmarshal(body, &m) == nil && m != nil {
+				delete(m, "groups")
+				if b, merr := json.Marshal(m); merr == nil {
+					f = backup.ImportFile{}
+					if json.Unmarshal(b, &f) == nil {
+						fallthroughGroups = true
+					}
+				}
+			}
 		}
-		return
+		if !fallthroughGroups {
+			if errors.As(err, &te) {
+				msg := "备份文件不是有效 JSON"
+				switch {
+				case te.Field == "groups":
+					msg = "groups 应为数组"
+				case strings.HasPrefix(te.Field, "subscriptions") || strings.HasPrefix(te.Field, "nodes"):
+					msg = "subscriptions / nodes 应为数组"
+				case te.Field == "panelSettings":
+					msg = "panelSettings 应为对象"
+				case te.Field == "backgroundImage":
+					msg = "backgroundImage 应为字符串"
+				case te.Field == "subscriptionShares":
+					msg = "subscriptionShares 应为数组"
+				case te.Field == "profile":
+					msg = "文件里没有档案（profile）"
+				}
+				httpx.Error(w, http.StatusBadRequest, msg)
+			} else {
+				httpx.Error(w, http.StatusBadRequest, "备份文件不是有效 JSON")
+			}
+			return
+		}
 	}
 	res, err := h.i.Import(r.Context(), &f, mode)
 	if err != nil {

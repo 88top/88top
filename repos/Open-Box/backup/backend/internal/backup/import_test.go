@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/profile"
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
+	"github.com/timeflysoon/Open-Box/backend/internal/subshare"
 )
 
 // script 记录每一次调用的顺序,并按名字注入错误。
@@ -110,6 +112,17 @@ func (u sSubs) Restore(_ context.Context, in subs.RestoreInput) (*subs.RestoreRe
 	return &subs.RestoreResult{Subscriptions: len(in.Records), Nodes: len(in.Nodes), Renamed: u.renamed}, nil
 }
 
+type sShares struct {
+	s  *script
+	in []subshare.Share
+}
+
+func (x *sShares) Dump(context.Context) ([]subshare.Share, error) { return x.in, nil }
+func (x *sShares) Replace(_ context.Context, in []subshare.Share) error {
+	x.in = in
+	return x.s.hit("shares.replace")
+}
+
 type sPanel struct{ s *script }
 
 func (p sPanel) Settings(context.Context) (map[string]string, error) { return nil, nil }
@@ -132,6 +145,7 @@ func newImporter(s *script) *Service {
 		Profiles: sProfiles{s: s, cur: map[string]any{"chainProxies": []any{map[string]any{"name": "现有链", "enabled": true}}}},
 		Groups:   sGroups{s: s},
 		Subs:     sSubs{s: s, enabled: map[string]bool{"n1": true}, pool: []sub.Node{{Tag: "pool1"}}},
+		Shares:   &sShares{s: s},
 		Panel:    sPanel{s: s},
 	}
 }
@@ -219,7 +233,6 @@ func TestImportRejectsBadFiles(t *testing.T) {
 		"格式不对":      mut(func(x *ImportFile) { x.Format = "other" }),
 		"没有版本":      mut(func(x *ImportFile) { x.Version = nil }),
 		"版本 0":      mut(func(x *ImportFile) { x.Version = f64(0) }),
-		"版本不是整数":    mut(func(x *ImportFile) { x.Version = f64(1.5) }),
 		"版本比后端新":    mut(func(x *ImportFile) { x.Version = f64(2) }),
 		"没有档案":      mut(func(x *ImportFile) { x.Profile = nil }),
 		"没有节点组":     mut(func(x *ImportFile) { x.Groups = nil }),
@@ -243,8 +256,12 @@ func TestImportRejectsBadFiles(t *testing.T) {
 	}
 	// 版本比后端新的提示里要写清楚版本号
 	_, err := newImporter(newScript()).Import(context.Background(), cases["版本比后端新"], "")
-	if err == nil || !strings.Contains(err.Error(), "升级") {
-		t.Fatalf("提示应让用户升级后端: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "不认识的备份版本:2") {
+		t.Fatalf("版本提示不对: %v", err)
+	}
+	// 511 对 1.5 按整数截断为 1，接受
+	if _, err := newImporter(newScript()).Import(context.Background(), mut(func(x *ImportFile) { x.Version = f64(1.5) }), ""); err != nil {
+		t.Fatalf("1.5 应按 1 接受: %v", err)
 	}
 }
 
@@ -306,6 +323,23 @@ func TestImportOmittedPartsKeepCurrentState(t *testing.T) {
 	}
 }
 
+func TestImportRestoresSubscriptionShares(t *testing.T) {
+	sc := newScript()
+	f := fullFile()
+	f.Shares = &[]subshare.Share{{ID: "sh1", Name: "分享", Token: "tok", SubscriptionIDs: []string{"a"}}}
+	res, err := newImporter(sc).Import(context.Background(), f, subs.RestoreReplace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"profile.check", "subs.check", "groups.check", "panel.clean", "panel.checkimage", "profile.replace", "subs.restore", "shares.replace", "groups.restore", "panel.settings", "panel.image"}
+	if !reflect.DeepEqual(sc.calls(), want) {
+		t.Fatalf("想要 %v 得到 %v", want, sc.calls())
+	}
+	if res.Imported.SubscriptionShares == nil || *res.Imported.SubscriptionShares != 1 {
+		t.Fatalf("%+v", res.Imported)
+	}
+}
+
 func TestImportWarnings(t *testing.T) {
 	sc := newScript()
 	imp := newImporter(sc)
@@ -345,3 +379,25 @@ func TestImportRefusesSecondConcurrentImport(t *testing.T) {
 }
 
 func asInputError(err error, target **InputError) bool { return errors.As(err, target) }
+
+// 上游(v0.1.494)导出的备份里,节点所属订阅的键是 subscriptionId;本后端自己导出的是 subscription。两种都要能读。
+func TestNodeUnmarshalAcceptsUpstreamSubscriptionId(t *testing.T) {
+	var up Node
+	err := json.Unmarshal([]byte(`{"fields":{"method":"aes-128-gcm"},"originalTag":"HK 01","regionCode":"HK","regionName":"香港",`+
+		`"server":"1.2.3.4","server_port":443,"source":"https://x/s/y","subscriptionId":"3683b650-aaa6-424d-92b9-088f34703b04","tag":"香港 01","type":"ss"}`), &up)
+	if err != nil || up.Subscription != "3683b650-aaa6-424d-92b9-088f34703b04" || up.Tag != "香港 01" || up.ServerPort != 443 || up.Fields["method"] != "aes-128-gcm" {
+		t.Fatalf("%+v err=%v", up, err)
+	}
+	var own Node
+	if err := json.Unmarshal([]byte(`{"subscription":"s1","tag":"a","type":"ss","server":"x","server_port":1,"fields":{}}`), &own); err != nil || own.Subscription != "s1" {
+		t.Fatalf("%+v err=%v", own, err)
+	}
+	var both Node
+	if err := json.Unmarshal([]byte(`{"subscription":"s1","subscriptionId":"s2","tag":"a"}`), &both); err != nil || both.Subscription != "s1" {
+		t.Fatalf("%+v err=%v", both, err)
+	}
+	var bad Node
+	if err := json.Unmarshal([]byte(`{"subscriptionId":5}`), &bad); err == nil {
+		t.Fatal("subscriptionId 不是字符串应报错")
+	}
+}

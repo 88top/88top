@@ -43,6 +43,8 @@ func newHarness(t *testing.T, s Settings) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	h := &harness{t: t, prof: &fakeProf{}, bodies: map[string]string{}, fetchE: map[string]error{}, running: true}
 	h.prof.set(s)
 	root := t.TempDir()
@@ -100,7 +102,8 @@ func TestApplyHappyPath(t *testing.T) {
 	if st.Pending || st.Applied == nil || !st.Applied.Enabled || st.Applied.Key != SettingsKey(twoLists()) || st.Busy {
 		t.Fatalf("应用后状态不对: %+v", st)
 	}
-	if st.Lists["a"].Count != 1 || st.Lists["b"].Count != 2 || st.Lists["a"].UpdatedAt != 1_700_000_000_000 || st.Lists["a"].Error != "" {
+	la := st.Lists["a"]
+	if la.URL != "https://x/a" || la.Hash != contentHash16([]byte("||a.test^\n")) || filepath.Base(la.Path) != "a-"+la.Hash+".txt" || la.Count != 1 || st.Lists["b"].Count != 2 || la.UpdatedAt != 1_700_000_000_000 || la.Error != "" {
 		t.Errorf("名单统计: %+v", st.Lists)
 	}
 	if !reflect.DeepEqual(h.order, []string{"write", "deploy", "prune"}) {
@@ -178,7 +181,11 @@ func TestApplyBadDownloadDoesNotReplaceCache(t *testing.T) {
 	if err != nil || st.Lists["a"].Count != 1 || st.Lists["a"].Error == "" {
 		t.Fatalf("解析失败应沿用旧缓存: %+v %v", st.Lists["a"], err)
 	}
-	b, _ := os.ReadFile(h.sv.cachePath("a"))
+	saved, err := h.sv.load()
+	if err != nil || saved.Lists["a"].Path == "" {
+		t.Fatalf("读状态失败: %v %+v", err, saved)
+	}
+	b, _ := os.ReadFile(saved.Lists["a"].Path)
 	if string(b) != "||a.test^\n" {
 		t.Errorf("缓存被坏内容覆盖了: %q", b)
 	}
@@ -372,18 +379,21 @@ func TestStatusConnectedFollowsQueryLog(t *testing.T) {
 func TestStatusQueryLogReason(t *testing.T) {
 	h := newHarness(t, Settings{Enabled: true})
 	ctx := context.Background()
-	if st, err := h.sv.Status(ctx); err != nil || st.QueryLog != nil {
-		t.Fatalf("没接时不该有 queryLog: %+v %v", st.QueryLog, err)
+	// 511 的 /dns-filter 始终带 queryLog:{active,reason};没接时是 false/""。
+	if st, err := h.sv.Status(ctx); err != nil || st.QueryLog == nil || st.QueryLog.Active || st.QueryLog.Reason != "" {
+		t.Fatalf("没接时应是 {active:false,reason:\"\"}: %+v %v", st.QueryLog, err)
 	}
 	reason := ""
+	active := false
 	h.sv.QueryLogReason = func() string { return reason }
-	if st, _ := h.sv.Status(ctx); st.QueryLog != nil {
-		t.Fatalf("没有原因不该有 queryLog: %+v", st.QueryLog)
+	h.sv.QueryLogActive = func() bool { return active }
+	if st, _ := h.sv.Status(ctx); st.QueryLog == nil || st.QueryLog.Active || st.QueryLog.Reason != "" {
+		t.Fatalf("没有原因时 queryLog 仍应在: %+v", st.QueryLog)
 	}
 	for _, r := range []string{"user", "failed"} {
-		reason = r
+		reason, active = r, false
 		st, _ := h.sv.Status(ctx)
-		if st.QueryLog == nil || st.QueryLog.Reason != r || st.QueryLog.Syslog {
+		if st.QueryLog == nil || st.QueryLog.Reason != r || st.QueryLog.Syslog || st.QueryLog.Active {
 			t.Fatalf("reason=%s: %+v", r, st.QueryLog)
 		}
 		b, _ := json.Marshal(st)
@@ -392,15 +402,14 @@ func TestStatusQueryLogReason(t *testing.T) {
 			t.Fatal(err)
 		}
 		ql, _ := m["queryLog"].(map[string]any)
-		if len(ql) != 1 || ql["reason"] != r {
-			t.Fatalf("JSON 里的 queryLog 应只有 reason: %v", m["queryLog"])
+		if len(ql) != 2 || ql["reason"] != r || ql["active"] != false {
+			t.Fatalf("JSON 里的 queryLog 应为 {active,reason}: %v", m["queryLog"])
 		}
 	}
-	// 没有原因时整个字段不出现(前端把它当 undefined)
-	reason = ""
-	b, _ := json.Marshal(mustStatus(t, h))
-	if strings.Contains(string(b), "queryLog") {
-		t.Fatalf("不该带 queryLog: %s", b)
+	// active=true、reason="" 时同样带两项
+	reason, active = "", true
+	if st, _ := h.sv.Status(ctx); st.QueryLog == nil || !st.QueryLog.Active || st.QueryLog.Reason != "" {
+		t.Fatalf("active 时 queryLog 不对: %+v", st.QueryLog)
 	}
 }
 

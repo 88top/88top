@@ -33,8 +33,8 @@ const (
 	shareDomain = "open-box/share-code/v1"
 	// MaxShareLinkLen 是单条节点分享链接的字符数上限(前端类型注释:超过 4096 字符的回包里没有)。
 	MaxShareLinkLen = 4096
-	// MaxShareLinks 是一次请求最多交几台服务器的链接(与档案里服务器条数的上限一致)。
-	MaxShareLinks = 64
+	// 不设「一次最多几台服务器」:实测 v0.1.509 与 v0.1.462 交 65 条、1000 条都回 200 {},
+	// 只有请求体超过 64 KiB 才回 400 links required(见 api/clientapp 的 maxShareCodesBody)。
 	maxShareIDLen = 64
 	// ShareFormat 是公开取回接口响应里 format 字段的值。
 	ShareFormat  = "open-box-share"
@@ -162,9 +162,6 @@ type sharePrep struct {
 // 档案里没有的服务器、id 不合格的、链接为空或超过 4096 字符(或不是合法文本)的,回包里没有,也不建状态。
 // 第一次为某台服务器出码时生成它的配对码和代数;之后配对码不变,直到换码。返回每台服务器的 {pairCode, gen, sealed}。
 func (s *Service) ShareCodes(ctx context.Context, links map[string]string) (map[string]ShareSeal, error) {
-	if len(links) > MaxShareLinks {
-		return nil, &InputError{Msg: fmt.Sprintf("一次最多 %d 台服务器", MaxShareLinks)}
-	}
 	routerID, err := s.RouterID(ctx)
 	if err != nil {
 		return nil, err
@@ -276,7 +273,13 @@ func (s *Service) Share(ctx context.Context, sid, gen, ip string) (ShareResult, 
 	if _, err := s.Store.Load(stateFile, &st); err != nil {
 		return ShareResult{}, fmt.Errorf("读取客户端配置状态失败: %w", err)
 	}
-	if c := st.Config; c == nil || !c.Enabled {
+	if st.Config == nil {
+		return ShareResult{}, ErrDisabled
+	}
+	// 同步开关单独一行(没设过 = 开着)
+	if on, err := s.ClientConfigEnabled(); err != nil {
+		return ShareResult{}, err
+	} else if !on {
 		return ShareResult{}, ErrDisabled
 	}
 	if d := s.syncLimit.blocked(ip, s.now()); d > 0 {

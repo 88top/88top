@@ -19,8 +19,8 @@ import (
 
 func TestParseSites(t *testing.T) {
 	ok := []Site{{ID: "baidu", URL: "https://www.baidu.com/favicon.ico"}, {ID: "a-1", URL: " http://x.test/ "}}
-	if got, err := ParseSites(ok); err != nil || got[1].URL != " http://x.test/ " {
-		t.Fatalf("%v %v", got, err) // 原样保留,前端靠它对结果
+	if got, err := ParseSites(ok); err != nil || got[1].URL != "http://x.test/" {
+		t.Fatalf("%v %v", got, err) // 511 口径:去首尾空白后保留,前端靠它对结果
 	}
 	var nine []Site
 	for i := 0; i < 9; i++ {
@@ -34,12 +34,7 @@ func TestParseSites(t *testing.T) {
 		"id 太长":   {{ID: strings.Repeat("a", 33), URL: "https://a.test/"}},
 		"id 带下划线": {{ID: "a_b", URL: "https://a.test/"}},
 		"id 重复":   {{ID: "a", URL: "https://a.test/"}, {ID: "a", URL: "https://b.test/"}},
-		"地址空":     {{ID: "a", URL: " "}},
-		"地址 ftp":  {{ID: "a", URL: "ftp://a.test/"}},
-		"地址无主机":   {{ID: "a", URL: "https:///x"}},
-		"地址带账号":   {{ID: "a", URL: "https://u:p@a.test/"}},
 		"地址太长":    {{ID: "a", URL: "https://a.test/" + strings.Repeat("x", 2100)}},
-		"地址不是网址":  {{ID: "a", URL: "not a url"}},
 	}
 	for name, in := range bad {
 		_, err := ParseSites(in)
@@ -140,6 +135,8 @@ func newService(t *testing.T, fp *fakeProxy, snap func(context.Context) (singbox
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	return &Service{
 		Hist:      &latencyhistory.Service{Store: st, File: "site-latency-history"},
 		Snapshot:  snap,
@@ -318,5 +315,35 @@ func TestDescribe(t *testing.T) {
 	long := s.describe(errors.New(strings.Repeat("长", 300)))
 	if n := len([]rune(long)); n > 110 {
 		t.Fatalf("太长:%d", n)
+	}
+}
+
+func TestSiteChainNameLocalizesBuiltinTags(t *testing.T) {
+	if got := siteChainName("DIRECT"); got != "直连" {
+		t.Fatalf("DIRECT -> %q", got)
+	}
+	if got := siteChainName("REJECT"); got != "拒绝" {
+		t.Fatalf("REJECT -> %q", got)
+	}
+	if got := siteChainName("所有-手动"); got != "所有-手动" {
+		t.Fatalf("普通组名不应变化: %q", got)
+	}
+}
+
+func TestInvalidSiteURLReports511Message(t *testing.T) {
+	fp := newFakeProxy(nil)
+	defer fp.Close()
+	svc := newService(t, fp, nil)
+	run, err := svc.Run(context.Background(), []Site{{ID: "a", URL: "not-a-url"}, {ID: "b", URL: ""}, {ID: "c", URL: "ftp://x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range run.Sites {
+		if r.Error == nil || *r.Error != "网址无效" || r.MS != nil {
+			t.Fatalf("%+v", r)
+		}
+	}
+	if len(fp.conns) != 0 {
+		t.Fatalf("非法网址不该发请求: %v", fp.conns)
 	}
 }

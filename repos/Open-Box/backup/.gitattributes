@@ -1,6 +1,44 @@
-* text=auto
+# 不用 text=auto:它在 Windows 上会把检出的文件转成 CRLF,
+# 导致脚本传到路由器后报 illegal option -。全部按 LF 管理。
+* text=auto eol=lf
 *.sh text eol=lf
 *.mjs text eol=lf
 *.json text eol=lf
 *.so binary
 *.gz binary
+*.go text eol=lf
+
+# OpenWrt 的服务脚本与命令行工具没有 .sh 后缀,但同样是 shell 脚本:
+# 一旦被 Windows 的换行处理成 CRLF,路由器上执行时会报
+#   set: line 24: illegal option -
+# 因为 sh 把 "set -eu\r" 的 \r 当成了参数的一部分。
+openwrt/bin/** text eol=lf
+openwrt/initd/* text eol=lf
+debian/bin/* text eol=lf
+debian/shim/* text eol=lf
+docker/bin/* text eol=lf
+backend/packaging/*.sh text eol=lf
+scripts/*.sh text eol=lf
+
+# 补丁集里带着 go.mod replace 指向的本地分叉,里面有 Windows 的 wintun.dll:/n# 按文本处理会在索引里被转成 LF,字节一变,编出来的模块就和上游不同了。
+*.dll binary
+
+# 脚本 / 配置显式按 LF 管理(不依赖 * text=auto 的平台默认值)
+*.py text eol=lf
+*.patch text eol=lf
+*.diff text eol=lf
+*.series text eol=lf
+scripts/kernels/** text eol=lf
+openwrt/** text eol=lf
+debian/** text eol=lf
+scripts/** text eol=lf
+docker/** text eol=lf
+backend/packaging/** text eol=lf
+# 第三方压缩包不能被当文本转换
+docker/third-party/** binary -eol
+*.xz binary -eol
+
+# 兼容库是 ELF 二进制。上面的 openwrt/** text eol=lf 会覆盖前面的 *.so binary(最后一条匹配生效),
+# 这里再钉一次,避免 Git 把 .so 当文本做换行转换(真机上会直接加载失败)。
+*.so binary -eol
+*.so.* binary -eol

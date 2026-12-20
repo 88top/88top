@@ -2,14 +2,13 @@ package sub
 
 import (
 	"encoding/json"
-	"fmt"
-	"strings"
+	"strconv"
 )
 
 // 核心 emit 认识的节点类型(wireguard 是 endpoint,字段不同,这里按订阅里常见写法照收)。
 var singBoxNodeTypes = map[string]bool{
 	"shadowsocks": true, "vmess": true, "vless": true, "trojan": true, "hysteria2": true,
-	"tuic": true, "anytls": true, "socks": true, "http": true,
+	"tuic": true, "anytls": true, "socks": true, "http": true, "wireguard": true,
 }
 
 // SupportedBySingBox 报告节点类型是否由 sing-box 出站生成器认识。
@@ -23,6 +22,29 @@ var singBoxNonNode = map[string]bool{
 	"direct": true, "block": true, "dns": true, "selector": true, "urltest": true,
 }
 
+func singBoxTag(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(x)
+	}
+	return ""
+}
+
+func singBoxPort(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int(x), true
+	case string:
+		p, err := parsePort(x)
+		return p, err == nil
+	}
+	return 0, false
+}
+
 // parseSingBox 读 sing-box 配置里的 outbounds(也接受直接给一个出站数组)。
 func parseSingBox(data []byte) (*Result, error) {
 	var outs []any
@@ -30,7 +52,6 @@ func parseSingBox(data []byte) (*Result, error) {
 	if err := json.Unmarshal(data, &top); err != nil {
 		return nil, ErrUnrecognized
 	}
-	var hints []string
 	v, ok := top.(map[string]any)
 	if !ok {
 		return nil, ErrUnrecognized
@@ -40,15 +61,16 @@ func parseSingBox(data []byte) (*Result, error) {
 		return nil, ErrUnrecognized
 	}
 	outs = arr
-	hints = singboxDNSHints(v)
-	res := &Result{Format: FormatSingBox, Nodes: []Node{}, Skipped: []Skipped{}, DNSHints: hints}
+	// 511:sing-box 订阅不回传节点 DNS 提示(detectedNodeDns 仅来自 Clash 配置)。
+	res := &Result{Format: FormatSingBox, Nodes: []Node{}, Skipped: []Skipped{}}
 	for _, o := range outs {
 		m, ok := o.(map[string]any)
 		if !ok {
+			res.Skipped = append(res.Skipped, Skipped{})
 			continue
 		}
 		typ, _ := m["type"].(string)
-		tag, _ := m["tag"].(string)
+		tag := singBoxTag(m["tag"])
 		if singBoxNonNode[typ] {
 			continue
 		}
@@ -57,17 +79,10 @@ func parseSingBox(data []byte) (*Result, error) {
 			continue
 		}
 		server, _ := m["server"].(string)
-		pf, _ := m["server_port"].(float64)
-		port := int(pf)
-		if strings.TrimSpace(server) == "" || port < 1 || port > 65535 {
+		port, portOK := singBoxPort(m["server_port"])
+		if server == "" || !portOK || port < 1 || port > 65535 {
 			res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: typ, Reason: ReasonInvalid})
 			continue
-		}
-		if t, ok := m["transport"].(map[string]any); ok {
-			if _, err := transportFrom(fmt.Sprint(t["type"]), "", "", ""); err != nil {
-				res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: typ, Reason: ReasonUnsupportedTransport, Detail: fmt.Sprint(t["type"])})
-				continue
-			}
 		}
 		fields := map[string]any{}
 		for k, v := range m {
@@ -75,6 +90,16 @@ func parseSingBox(data []byte) (*Result, error) {
 			case "tag", "type", "server", "server_port":
 			default:
 				fields[k] = v
+			}
+		}
+		// 511:sing-box 的 xhttp transport 只保留 type(不保留 host/path 等选项),且仅 VLESS 可用。
+		if tr, ok := fields["transport"].(map[string]any); ok {
+			if tt, _ := tr["type"].(string); tt == "xhttp" {
+				if typ != "vless" {
+					res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: typ, Reason: ReasonInvalid})
+					continue
+				}
+				fields["transport"] = map[string]any{"type": "xhttp"}
 			}
 		}
 		n := newNode(typ, tag, server, port, fields)
@@ -106,7 +131,7 @@ func parseSingBoxEndpoints(doc map[string]any, res *Result) {
 		if !ok || m["type"] != "wireguard" {
 			continue
 		}
-		tag, _ := m["tag"].(string)
+		tag := singBoxTag(m["tag"])
 		peer := map[string]any{}
 		if peers, ok := m["peers"].([]any); ok && len(peers) > 0 {
 			if pm, ok := peers[0].(map[string]any); ok {
@@ -114,9 +139,8 @@ func parseSingBoxEndpoints(doc map[string]any, res *Result) {
 			}
 		}
 		server, _ := peer["address"].(string)
-		pf, _ := peer["port"].(float64)
-		port := int(pf)
-		if strings.TrimSpace(server) == "" || port < 1 || port > 65535 {
+		port, portOK := singBoxPort(peer["port"])
+		if server == "" || !portOK || port < 1 || port > 65535 {
 			res.Skipped = append(res.Skipped, Skipped{Name: tag, Type: "wireguard", Reason: ReasonInvalid})
 			continue
 		}

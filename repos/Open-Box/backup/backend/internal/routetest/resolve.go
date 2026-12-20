@@ -23,7 +23,7 @@ import (
 // cached / fakeIpFrom 要先知道是哪台 DNS 服务器答的,所以不在这里算,由 annotateResolve(dns.go)按 DNS 判定补上。
 
 // 内核的 fake-ip 地址池,必须与 core 的 routing.FakeIPV4 / FakeIPV6 保持一致。
-var fakeIPPools = []netip.Prefix{netip.MustParsePrefix("198.19.0.0/16"), netip.MustParsePrefix("fc00::/18")}
+var fakeIPPools = []netip.Prefix{netip.MustParsePrefix("198.19.0.0/16"), netip.MustParsePrefix("2001:2::/49")}
 
 // 别处的 fake-ip 池:代理节点那一侧的 DNS(常见是 mihomo / sing-box 的 fake-ip,默认 198.18.0.0/15)直接回的占位地址。
 // 内核自己的池 198.19.0.0/16 在这个段的上半,所以这里只列 198.18.0.0/16,两边不重叠。
@@ -38,12 +38,15 @@ const (
 
 // Resolve 对应前端 OpenboxRouteTest.resolve。
 type Resolve struct {
-	OK          bool     `json:"ok"`
-	Status      *int     `json:"status,omitempty"` // A 查询的 DNS 响应码(0 = 成功,3 = 域名不存在);没拿到响应时没有
-	Answers     []string `json:"answers"`          // A 记录
+	OK bool `json:"ok"`
+	// Status / Status6 是 A / AAAA 查询的 DNS 响应码(0 = 成功,3 = 域名不存在),只给内部判断用,不出现在响应里:
+	// 上游 v0.1.511 的 resolve 没有这两个键(2026-12-11 真机逐字段核过,成功的查询也只给 ok / answers / ms / ttl),
+	// 面板也不读它们。
+	Status      *int     `json:"-"`
+	Answers     []string `json:"answers"` // A 记录
 	Answers6    []string `json:"answers6,omitempty"`
 	OK6         *bool    `json:"ok6,omitempty"` // 只有查了 AAAA(档案开了 IPv6)才有下面这几项
-	Status6     *int     `json:"status6,omitempty"`
+	Status6     *int     `json:"-"`
 	Error6      string   `json:"error6,omitempty"`
 	MS          int      `json:"ms"`
 	Error       string   `json:"error,omitempty"`
@@ -64,12 +67,21 @@ type dnsAnswer struct {
 
 // ResolveName 经内核的 DNS 入站解析一个域名,给域名穿透用(penetration.Resolver):档案开了 IPv6 才再查 AAAA。
 // 返回答案里有没有占位地址(fake-ip)、所有 A / AAAA 地址;没有任何地址时 errText 是原因(A 的原因优先)。
+//
+// 没有任何地址时的文案与上游 v0.1.511 一致(2026-12-11 真机核过):内核答复了、只是没有记录
+// (NXDOMAIN / 没有这类记录)时写「内核 DNS <入站地址> 没有解析出地址（empty）」;查询本身失败(超时、连不上)
+// 时保留本来的原因说明(上游这一类的文案没有取到样本,不猜)。
 func (s *Service) ResolveName(ctx context.Context, name string) (fakeIP bool, addrs []string, errText string) {
 	r := s.resolve(ctx, name, s.IPv6 != nil && s.IPv6(ctx))
 	addrs = append(append([]string{}, r.Answers...), r.Answers6...)
 	if len(addrs) == 0 {
-		if errText = r.Error; errText == "" {
+		switch {
+		case r.Error != "":
+			errText = r.Error
+		case r.Error6 != "":
 			errText = r.Error6
+		default:
+			errText = "内核 DNS " + s.dnsAddr() + " 没有解析出地址（empty）"
 		}
 	}
 	return r.FakeIP, addrs, errText
@@ -96,12 +108,13 @@ func (s *Service) resolve(ctx context.Context, name string, ipv6 bool) *Resolve 
 			r.TTL = &t
 		}
 		switch {
-		case a.rcode != 0:
-			r.Error = rcodeText(a.rcode)
-		case len(a.addrs) == 0:
-			r.Error = "没有 A 记录"
-		default:
+		case a.rcode == 0 || a.rcode == 3:
+			// 查到了、只是没有记录(NODATA)或域名不存在(NXDOMAIN):上游 v0.1.511 给的是
+			// `{ok:true, answers:[], ms}`(v0.1.462 的 kernelDnsQuery 对 ENODATA / ENOTFOUND 回空数组),
+			// 不算错误。真机:nonexistent-xyz123abc.com 上游 `{"answers": [], "ms": 106, "ok": true}`。
 			r.OK = true
+		default:
+			r.Error = rcodeText(a.rcode)
 		}
 	}
 	if ipv6 {
@@ -118,12 +131,10 @@ func (s *Service) resolve(ctx context.Context, name string, ipv6 bool) *Resolve 
 				r.markFake(ad, own)
 			}
 			switch {
-			case a6.rcode != 0:
-				r.Error6 = rcodeText(a6.rcode)
-			case len(a6.addrs) == 0:
-				r.Error6 = "没有 AAAA 记录"
+			case a6.rcode == 0 || a6.rcode == 3:
+				ok6 = true // 同 A:没有记录 / 域名不存在不算错误
 			default:
-				ok6 = true
+				r.Error6 = rcodeText(a6.rcode)
 			}
 		}
 		r.OK6 = &ok6
@@ -162,7 +173,7 @@ func ownFakePool(kernel, rangeV4 string) []netip.Prefix {
 		}
 	}
 	// v6 只有 sing-box 有固定默认段;v4 段被改成别的时候 v6 仍然按这个认(没别的依据)
-	return append(p, netip.MustParsePrefix("fc00::/18"))
+	return append(p, netip.MustParsePrefix("2001:2::/49"))
 }
 
 func inPools(pools []netip.Prefix, a netip.Addr) bool {

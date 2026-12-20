@@ -7,7 +7,8 @@
 //   - 裸写法:`+.example.com` / `.example.com` / `*.example.com` = 域名后缀,`example.com` = 完整域名,
 //     `1.2.3.0/24`、`1.2.3.4`、IPv6 = IP 段(单个地址补 /32 或 /128)。
 //
-// 二进制名单(mihomo .mrs、sing-box .srs)不支持:解压 / 解码需要额外依赖,先明确报错。
+// 二进制名单(mihomo .mrs、sing-box .srs):Parse 本身只认文本;Service 装了 Decoder(见 binary.go,
+// 交给已安装的 sing-box / mihomo 解码成上面这些文本行)就能处理,没装的仍明确报 ErrBinary。
 package rulelist
 
 import (
@@ -18,6 +19,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -159,6 +161,21 @@ func Parse(body []byte) (*Result, error) {
 		}
 		add(t, v)
 	}
+	// 511 的 rulesets/preview 按条目类型固定排序，同类型内保持首次出现顺序。
+	order := map[string]int{
+		TypeDomain: 0, TypeDomainSuffix: 1, TypeDomainKeyword: 2, TypeDomainRegex: 3, TypeIPCIDR: 4,
+	}
+	sort.SliceStable(res.Entries, func(i, j int) bool {
+		oi, iok := order[res.Entries[i].Type]
+		oj, jok := order[res.Entries[j].Type]
+		if !iok {
+			oi = 99
+		}
+		if !jok {
+			oj = 99
+		}
+		return oi < oj
+	})
 	if len(res.Entries) == 0 {
 		return nil, ErrEmpty
 	}
@@ -190,7 +207,7 @@ func parseItem(s string) (typ, val string, ok bool) {
 		case "DOMAIN":
 			return domainEntry(TypeDomain, rest)
 		case "DOMAIN-SUFFIX":
-			return domainEntry(TypeDomainSuffix, rest)
+			return suffixEntry(rest)
 		case "DOMAIN-KEYWORD":
 			if rest == "" {
 				return "", "", false
@@ -206,19 +223,20 @@ func parseItem(s string) (typ, val string, ok bool) {
 		}
 		return "", "", false
 	}
-	// 裸写法
+	// 裸写法。511 的 /rulesets/preview 实测:裸域名按 domain_suffix;
+	// "*.x.com" 原样保留为 domain_suffix 的值,不剥掉 "*."。
 	switch {
 	case strings.HasPrefix(s, "+."):
-		return domainEntry(TypeDomainSuffix, s[2:])
+		return suffixEntry(s[2:])
 	case strings.HasPrefix(s, "*."):
-		return domainEntry(TypeDomainSuffix, s[2:])
+		return suffixEntry(s)
 	case strings.HasPrefix(s, "."):
-		return domainEntry(TypeDomainSuffix, s[1:])
+		return suffixEntry(s[1:])
 	}
 	if t, v, ok := cidrEntry(s); ok {
 		return t, v, true
 	}
-	return domainEntry(TypeDomain, s)
+	return suffixEntry(s)
 }
 
 func domainEntry(t, v string) (string, string, bool) {
@@ -227,6 +245,28 @@ func domainEntry(t, v string) (string, string, bool) {
 		return "", "", false
 	}
 	return t, v, true
+}
+
+// suffixEntry 处理域名后缀。允许一个 "*" 标签(511 会把 "*.x.com" 原样写进 domain_suffix),
+// 其余标签仍按 validHost 校验;至少两段,和 462 的裸域名正则一致。
+func suffixEntry(v string) (string, string, bool) {
+	v = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(v), "."))
+	if v == "" || len(v) > 253 {
+		return "", "", false
+	}
+	labels := strings.Split(v, ".")
+	if len(labels) < 2 {
+		return "", "", false
+	}
+	for _, l := range labels {
+		if l == "*" {
+			continue
+		}
+		if !validHost(l) {
+			return "", "", false
+		}
+	}
+	return TypeDomainSuffix, v, true
 }
 
 // validHost 只做宽松检查(允许 IDN 和下划线):非空、无空白和分隔符、不超长。

@@ -10,6 +10,10 @@ import (
 // preResolveRules(「预解析」规则)正式生成不启用(config.mjs 不传 resolvers,注释里写明留待后续方案验证),所以没有移植,
 // options.resolvers 对应的入参也没有。
 
+// ghfastDirectDomains 是上游 v0.1.509 写死的订阅加速域名:路由直连 + 用直连侧解析(mihomo 的
+// DOMAIN,…,DIRECT 三条与之同源;三条的顺序照 511 的产物)。462 没有这三条。
+var ghfastDirectDomains = []string{"ghfast.top", "gh-proxy.com", "gh.llkk.cc"}
+
 // DirectHosts 是订阅和节点站点直连的名单(域名 + 节点域名解析出来的 IP 段)。
 type DirectHosts struct {
 	Domains []string
@@ -18,9 +22,15 @@ type DirectHosts struct {
 
 // RouteOptions 是 buildRoute 的 options。
 type RouteOptions struct {
-	DNSMode   string // 空 = hijack
-	DirectTag string // 内置直连当前的名字;空 = "direct"
-	BlockTag  string // 空 = "block"
+	DNSMode string // 空 = hijack
+	// GeoCacheDir 是随包 geoip-* / geosite-* 的缓存目录(511 的 <DataDir>/geo-cache)。
+	// 空 = 与 rulesetDir 同目录(旧布局/测试)。
+	GeoCacheDir string
+	// GhfastDirect:订阅加速域名(上游 v0.1.509 写死的三条)直连。生产装配(config.build)置 true;
+	// 直接调 BuildRoute 的测试默认 false,免得 1000 条历史 golden 全变。
+	GhfastDirect bool
+	DirectTag    string // 内置直连当前的名字;空 = "direct"
+	BlockTag     string // 空 = "block"
 	// 订阅和节点站点直连:部署的配置用两份本地规则集(DirectHostSets),直接给地址的(DirectHosts,测试)照旧写进规则
 	DirectHosts    *DirectHosts
 	DirectHostSets *DirectHostSets
@@ -391,6 +401,9 @@ func BuildRoute(routing any, rulesetDir string, o RouteOptions) (map[string]any,
 	if len(o.TunCidrs) > 0 {
 		rules = append(rules, map[string]any{"ip_cidr": o.TunCidrs, "action": "reject"})
 	}
+	// 别处发来的占位地址(另一个内核的假 IP 池)整个拒绝:上游 v0.1.511 写在 tun 防回环那条之后、
+	// 前置自定义分流与 ip_is_private 之前(见 dns.go 的 ForeignFakeIPV4 / ForeignFakeIPV6)。
+	rules = append(rules, map[string]any{"ip_cidr": []string{ForeignFakeIPV4, ForeignFakeIPV6}, "action": "reject"})
 
 	// 前置自定义分流:排在所有分流规则最前面;出口必须是配置里真有的 outbound。一行一个出口,按行的先后进配置。
 	// IP 只管 IP、域名只管域名(customRuleParts)
@@ -428,6 +441,11 @@ func BuildRoute(routing any, rulesetDir string, o RouteOptions) (map[string]any,
 			rule["ip_cidr"] = dh.Cidrs
 		}
 		rules = append(rules, rule)
+	}
+
+	// 订阅加速域名(上游 v0.1.509 写死):排在订阅/节点直连之后、所有站点集之前,顺序与 511 一致
+	if o.GhfastDirect {
+		rules = append(rules, map[string]any{"domain": append([]string{}, ghfastDirectDomains...), "outbound": directTag})
 	}
 
 	// 终端分流:来源 IP / 网段或 MAC,排在站点集之前
@@ -479,10 +497,14 @@ func BuildRoute(routing any, rulesetDir string, o RouteOptions) (map[string]any,
 
 	ruleSet := make([]any, 0, len(tags.list))
 	for _, t := range tags.list {
-		ruleSet = append(ruleSet, map[string]any{"type": "local", "tag": t, "format": "binary", "path": rulesetDir + "/" + t + ".srs"})
+		dir := rulesetDir
+		if o.GeoCacheDir != "" && (strings.HasPrefix(t, "geoip-") || strings.HasPrefix(t, "geosite-")) {
+			dir = o.GeoCacheDir
+		}
+		ruleSet = append(ruleSet, map[string]any{"type": "local", "tag": t, "format": "binary", "path": dir + "/" + t + ".srs"})
 	}
 	route := map[string]any{
-		"auto_detect_interface":   true,
+		"auto_detect_interface":   false,
 		"default_domain_resolver": "dns-direct",
 		"rule_set":                ruleSet,
 		"rules":                   rules,

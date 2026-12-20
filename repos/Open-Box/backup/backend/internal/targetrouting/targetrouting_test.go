@@ -115,11 +115,11 @@ func TestFindDomainOrderAndSources(t *testing.T) {
 	if !reflect.DeepEqual(res.Policies, wantPol) {
 		t.Errorf("policies = %+v", res.Policies)
 	}
+	// 511:只返回手写规则命中；规则集条目计入 incomplete，不进入 matches，且不带 outbound。
 	want := []Match{
-		{SourcePolicy, "流媒体", "a", "domain", "www.netflix.com", "美国", true},
-		{SourcePolicy, "流媒体", "a", "domain_suffix", "netflix.com", "美国", true},
-		{SourcePolicy, "流媒体", "a", "domain_keyword", "flix", "美国", true},
-		{SourceRuleset, "国内", "b", "domain_suffix", "netflix.com", "direct", false},
+		{Source: SourcePolicy, Name: "流媒体", PolicyID: "a", Type: "domain", Value: "www.netflix.com", Removable: true},
+		{Source: SourcePolicy, Name: "流媒体", PolicyID: "a", Type: "domain_suffix", Value: "netflix.com", Removable: true},
+		{Source: SourcePolicy, Name: "流媒体", PolicyID: "a", Type: "domain_keyword", Value: "flix", Removable: true},
 	}
 	if !reflect.DeepEqual(res.Matches, want) {
 		t.Errorf("命中不符:\n得到 %+v\n想要 %+v", res.Matches, want)
@@ -127,8 +127,8 @@ func TestFindDomainOrderAndSources(t *testing.T) {
 	if res.Addition == nil || *res.Addition != (Addition{"domain", "www.netflix.com"}) {
 		t.Errorf("addition = %+v", res.Addition)
 	}
-	if res.Incomplete || res.First != nil {
-		t.Errorf("incomplete/first 不该有: %+v", res)
+	if !res.Incomplete || res.First != nil {
+		t.Errorf("规则集存在时应标 incomplete: %+v", res)
 	}
 }
 
@@ -144,21 +144,15 @@ func TestFindSuffixRegexAndBoundaries(t *testing.T) {
 	if len(res.Matches) != 1 || res.Matches[0].Type != "domain_keyword" { // 只有关键字 flix 命中
 		t.Errorf("命中 = %+v", res.Matches)
 	}
-	// 正则
+	// 规则集条目（包括正则）按 511 不进入 matches，只标 incomplete。
 	res, _ = s.Find(context.Background(), "cdn12.netflix.com", "domain", false)
-	var gotRegex bool
-	for _, m := range res.Matches {
-		if m.Type == "domain_regex" && m.Source == SourceRuleset && !m.Removable {
-			gotRegex = true
-		}
+	if len(res.Matches) != 2 || !res.Incomplete {
+		t.Errorf("规则集正则应过滤并标 incomplete: matches=%+v incomplete=%v", res.Matches, res.Incomplete)
 	}
-	if !gotRegex {
-		t.Errorf("正则没命中: %+v", res.Matches)
-	}
-	// 输入的是后缀时,按主机名匹配
+	// 输入的是后缀时按主机名匹配；规则集条目仍不返回。
 	res, _ = s.Find(context.Background(), "nflxvideo.net", "domain_suffix", false)
-	if len(res.Matches) != 1 || res.Matches[0].Value != "nflxvideo.net" {
-		t.Errorf("后缀目标命中 = %+v", res.Matches)
+	if len(res.Matches) != 0 || !res.Incomplete {
+		t.Errorf("规则集后缀应过滤并标 incomplete: %+v", res.Matches)
 	}
 }
 
@@ -356,9 +350,10 @@ func TestRemove(t *testing.T) {
 	if notes["ruleset:geosite-cn"] != "别动" {
 		t.Errorf("别的备注不该动: %v", notes)
 	}
-	// 幂等:再删一次没变化
-	if c, err := s.Remove(ctx, RemoveRequest{Source: SourcePolicy, PolicyID: "a", Type: "domain_suffix", Value: "netflix.com"}); err != nil || c.Changed {
-		t.Errorf("再删应无变化: %+v %v", c, err)
+	// 再删一次:511 返回冲突(错误)
+	var ce *ConflictError
+	if _, err := s.Remove(ctx, RemoveRequest{Source: SourcePolicy, PolicyID: "a", Type: "domain_suffix", Value: "netflix.com"}); !errors.As(err, &ce) {
+		t.Errorf("再删应报 ConflictError,得到 %v", err)
 	}
 	// camelCase 的类型名也认
 	m["ipCidr"] = []any{"1.1.1.0/24"}
@@ -368,7 +363,6 @@ func TestRemove(t *testing.T) {
 	// 错误
 	bad := []RemoveRequest{
 		{Source: SourceRuleset, PolicyID: "a", Type: "domain_suffix", Value: "x.com"},
-		{Source: SourcePolicy, PolicyID: "nope", Type: "domain", Value: "x.com"},
 		{Source: SourcePolicy, PolicyID: "a", Type: "domain_regex", Value: "x"},
 		{Source: SourcePolicy, PolicyID: "", Type: "domain", Value: "x.com"},
 		{Source: SourcePolicy, PolicyID: "a", Type: "domain", Value: " "},
@@ -379,6 +373,10 @@ func TestRemove(t *testing.T) {
 			t.Errorf("%+v 应报 InputError,得到 %v", r, err)
 		}
 	}
+	var conflict *ConflictError
+	if _, err := s.Remove(ctx, RemoveRequest{Source: SourcePolicy, PolicyID: "nope", Type: "domain", Value: "x.com"}); !errors.As(err, &conflict) {
+		t.Errorf("不存在的站点集应报 ConflictError,得到 %v", err)
+	}
 }
 
 // 用真实的档案服务和存储跑一遍增删:确认 UpdatePolicies 与 Check 配合,档案里别的东西不动。
@@ -387,6 +385,8 @@ func TestAddRemoveOnRealProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	prof := profile.New(st, nil, nil)
 	ctx := context.Background()
 	if _, err := prof.Patch(ctx, map[string]any{

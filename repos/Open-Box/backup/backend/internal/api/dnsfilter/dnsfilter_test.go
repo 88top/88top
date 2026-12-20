@@ -55,8 +55,12 @@ func TestGetDefaultsWhenProfileHasNoFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	set := st["settings"].(map[string]any)
-	if set["enabled"] != false || len(set["lists"].([]any)) != 0 || len(set["allowDomains"].([]any)) != 0 {
+	lists := set["lists"].([]any)
+	if set["enabled"] != false || len(lists) != 1 || len(set["allowDomains"].([]any)) != 0 {
 		t.Fatalf("%v", set)
+	}
+	if l := lists[0].(map[string]any); l["id"] != "anti-ad" || l["enabled"] != true {
+		t.Fatalf("默认名单应是 anti-AD: %v", l)
 	}
 	if st["applied"] != nil || st["pending"] != false || st["connected"] != false || st["busy"] != false {
 		t.Fatalf("%v", st)
@@ -64,7 +68,7 @@ func TestGetDefaultsWhenProfileHasNoFilter(t *testing.T) {
 	if _, ok := st["lists"].(map[string]any); !ok {
 		t.Fatalf("lists 要是对象:%v", st["lists"])
 	}
-	if rec.Header().Get("Cache-Control") == "" {
+	if rec.Header().Get("Cache-Control") != "" {
 		t.Error("应该带 no-store")
 	}
 }
@@ -87,8 +91,8 @@ func TestPutSavesOnlyDnsFilter(t *testing.T) {
 	if filter["enabled"] != true {
 		t.Fatalf("%v", filter)
 	}
-	if allow := filter["allowDomains"].([]any); len(allow) != 1 || allow[0] != "b.com" {
-		t.Fatalf("白名单没规整去重:%v", allow)
+	if allow := filter["allowDomains"].([]any); len(allow) != 2 || allow[0] != "B.com" || allow[1] != "b.com" {
+		t.Fatalf("511 白名单应原样保留:%v", allow)
 	}
 	if name := filter["lists"].([]any)[0].(map[string]any)["name"]; name != "N" {
 		t.Fatalf("名称没去空白:%v", name)
@@ -133,7 +137,7 @@ func TestPutTooLarge(t *testing.T) {
 }
 
 func TestPutProfileErrors(t *testing.T) {
-	ok := `{"enabled":false}`
+	ok := `{"enabled":false,"lists":[],"allowDomains":[]}`
 	rec := serve(t, &fakeProfiles{p: map[string]any{}, patchErr: &profile.ValidationError{Msg: "档案不合法"}}, http.MethodPut, ok)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "档案不合法") {
 		t.Fatal(rec.Code, rec.Body)
@@ -149,7 +153,7 @@ func TestPutProfileErrors(t *testing.T) {
 }
 
 func TestMethodNotAllowed(t *testing.T) {
-	if rec := serve(t, &fakeProfiles{p: map[string]any{}}, http.MethodDelete, ""); rec.Code != http.StatusMethodNotAllowed {
+	if rec := serve(t, &fakeProfiles{p: map[string]any{}}, http.MethodDelete, ""); rec.Code != http.StatusNotFound {
 		t.Fatal(rec.Code)
 	}
 }

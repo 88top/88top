@@ -194,8 +194,9 @@ func TestFlipDynamicCompilePlaceholderWithRealSingBox(t *testing.T) {
 		t.Skip("没有 sing-box,跳过")
 	}
 	dir := t.TempDir()
-	path := filepath.Join(dir, "flip", "obflip-need-all.srs")
-	cfg := cfgWith(local("obflip-need-all", "binary", path))
+	// 没有旁路结论(没接上 / 旧版 core)时,旁路集合写占位:内核要有文件可引用,但不放行任何地址
+	path := filepath.Join(dir, "flip", "obflip-byp-geoip-cn.srs")
+	cfg := cfgWith(local("obflip-byp-geoip-cn", "binary", path))
 	rep, err := Files{SingBox: bin}.WriteLocalSets(context.Background(), cfg, nil)
 	if err != nil || !rep.OK() || len(rep.Written) != 1 {
 		t.Fatalf("rep=%+v err=%v", rep, err)
@@ -204,16 +205,21 @@ func TestFlipDynamicCompilePlaceholderWithRealSingBox(t *testing.T) {
 	if err != nil || len(data) < 8 || string(data[:3]) != "SRS" {
 		t.Fatalf("应是 .srs(以 SRS 开头): %q err=%v", data, err)
 	}
-	// 已存在 → 保留(热切换写进去的内容不能被覆盖)
-	if err := os.WriteFile(path, []byte("SRS-custom"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// 内容已经是占位 → 不动文件(部署不该每次都让内核重载集合)
 	rep, _ = Files{SingBox: bin}.WriteLocalSets(context.Background(), cfg, nil)
 	if len(rep.Kept) != 1 || len(rep.Written) != 0 {
 		t.Fatalf("rep=%+v", rep)
 	}
-	if b, _ := os.ReadFile(path); string(b) != "SRS-custom" {
-		t.Fatalf("被覆盖了: %q", b)
+	// 文件被别的东西改过(上一次部署放满过)→ 按结论收回成占位
+	if err := os.WriteFile(path, []byte("SRS-custom"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, _ = Files{SingBox: bin}.WriteLocalSets(context.Background(), cfg, nil)
+	if len(rep.Written) != 1 || len(rep.Kept) != 0 {
+		t.Fatalf("rep=%+v", rep)
+	}
+	if got := decompile(t, bin, path); !strings.Contains(got, "192.0.2.255") {
+		t.Fatalf("应写回占位: %s", got)
 	}
 	// 临时文件不留
 	left, _ := filepath.Glob(filepath.Join(dir, "flip", ".compile-*"))
@@ -222,7 +228,75 @@ func TestFlipDynamicCompilePlaceholderWithRealSingBox(t *testing.T) {
 	}
 }
 
+// obflip-need-all 必须是「全部」,不能是空占位:空占位会让真实 IP 的目标在入口(prerouting)就被放走,
+// 根本进不了内核 —— 真机故障就是 sing-box 内核下 Google / OpenAI / Telegram 的真实路由全变成系统直连。
+func TestFlipNeedAllIsEverything(t *testing.T) {
+	bin, err := exec.LookPath("sing-box")
+	if err != nil {
+		t.Skip("没有 sing-box,跳过")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "flip", "obflip-need-all.srs")
+	cfg := cfgWith(local("obflip-need-all", "binary", path))
+	// 模拟老版本写下的空占位:部署时必须被换成「全部」,而不是因为「已存在」被保留。
+	// t.TempDir 只建了根目录,flip 子目录要自己建(生产上由 WriteLocalSets 负责)。
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("SRS-stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Files{SingBox: bin}.WriteLocalSets(context.Background(), cfg, nil)
+	if err != nil || !rep.OK() || len(rep.Written) != 1 {
+		t.Fatalf("rep=%+v err=%v", rep, err)
+	}
+	back := filepath.Join(dir, "need-all.json")
+	if out, err := exec.Command(bin, "rule-set", "decompile", "--output", back, path).CombinedOutput(); err != nil {
+		t.Fatalf("decompile: %v %s", err, out)
+	}
+	raw, err := os.ReadFile(back)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "0.0.0.0/0") || !strings.Contains(string(raw), "::/0") {
+		t.Fatalf("need-all 应该是全部网段: %s", raw)
+	}
+	// 内容没变:第二次部署保留,不白改文件
+	rep, _ = Files{SingBox: bin}.WriteLocalSets(context.Background(), cfg, nil)
+	if len(rep.Kept) != 1 || len(rep.Written) != 0 {
+		t.Fatalf("第二次: %+v", rep)
+	}
+}
+
 // 真实 core 生成的配置 + 真实 sing-box:落盘后,配置里引用的本地规则集只剩「生成不了的」那几类。
+// TestNeedAllMakesWhitelistUnreachable:need-all 恒为「全部」,所以 prematch 那条
+// `ip daddr != @inet4_route_address_set return` 永远不成立,sing-box 内核下的入口白名单已经不可达。
+// need-cidr / need-<tag> 因此只剩配置形状,没有内容也不影响流量。这里把结论钉住,免得有人
+// 以为它们还有用、只补一半(要么整套 entryPlan 搬过来并真机验证,要么就保持「全部」)。
+func TestNeedAllMakesWhitelistUnreachable(t *testing.T) {
+	var src ruleSetSource
+	if err := json.Unmarshal([]byte(needAllSource), &src); err != nil {
+		t.Fatalf("need-all 的源码不是合法规则集: %v", err)
+	}
+	if len(src.Rules) != 1 {
+		t.Fatalf("need-all 应该只有一条规则: %+v", src.Rules)
+	}
+	cidrs, _ := src.Rules[0]["ip_cidr"].([]any)
+	want := map[string]bool{"0.0.0.0/0": true, "::/0": true}
+	if len(cidrs) != len(want) {
+		t.Fatalf("need-all 应该是 v4 / v6 的全部网段: %v", cidrs)
+	}
+	for _, c := range cidrs {
+		if !want[c.(string)] {
+			t.Fatalf("need-all 里出现了不该有的网段: %v", cidrs)
+		}
+	}
+	// 只剩一个占位地址就说明又退回「空集合」了 —— 那正是真实 IP 进不了内核的老 bug。
+	if strings.Contains(needAllSource, placeholderCIDR4) {
+		t.Fatal("need-all 不能是占位地址")
+	}
+}
+
 func TestWriteLocalSetsFromRealBuild(t *testing.T) {
 	bin, err := exec.LookPath("sing-box")
 	if err != nil {
@@ -237,7 +311,10 @@ func TestWriteLocalSetsFromRealBuild(t *testing.T) {
 	// 把配置里的 /data 前缀换到临时目录
 	root := t.TempDir()
 	raw, _ := built.JSON()
-	moved := strings.ReplaceAll(string(raw), `"/data/`, `"`+root+`/`)
+	// 把配置里的 /data 前缀换到临时目录。Windows 的 root 带反斜杠,直接塞进 JSON 字符串
+	// 会变成非法转义(如 \U),所以统一成正斜杠(sing-box 在 Windows 上也认)。
+	rootSlash := filepath.ToSlash(root)
+	moved := strings.ReplaceAll(string(raw), `"/data/`, `"`+rootSlash+`/`)
 	var cfg map[string]any
 	if err := json.Unmarshal([]byte(moved), &cfg); err != nil {
 		t.Fatal(err)
@@ -333,11 +410,16 @@ func TestWriteLocalSetsGeoMissingAndInvalid(t *testing.T) {
 		local("list-0123abcd", "binary", filepath.Join(rules, "list-0123abcd.srs")),
 	)
 	rep, err := Files{GeoDir: geo}.WriteLocalSets(context.Background(), cfg, nil)
+	// 规则库里没有的分类(geosite-nope)与上游一致:算「没准备好」,不占位、不降级,切换会被拦下。
 	if err != nil || len(rep.Written) != 0 || len(rep.Missing) != 4 {
 		t.Fatalf("rep=%+v err=%v", rep, err)
 	}
-	want := []string{"规则库里没有分类", "不是有效的 .srs", "格式应为 binary", "用户规则集链接"}
-	for i, w := range want {
+	if rep.Missing[0].Tag != "geosite-nope" || !strings.Contains(rep.Missing[0].Reason, "规则库里没有分类") {
+		t.Errorf("missing[0]=%+v 应是 geosite-nope 缺分类", rep.Missing[0])
+	}
+	want := []string{"不是有效的 .srs", "格式应为 binary", "用户规则集链接"}
+	for j, w := range want {
+		i := j + 1
 		if !strings.Contains(rep.Missing[i].Reason, w) || rep.Missing[i].Kind != KindRuleset {
 			t.Errorf("missing[%d]=%+v 应含 %q", i, rep.Missing[i], w)
 		}
@@ -414,3 +496,20 @@ func TestWriteLocalSetsGeoRealSingBoxRoundTrip(t *testing.T) {
 }
 
 func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
+
+// 规则库里没有某个分类时与上游一致:copyGeo 报「规则库里没有分类」,不写空规则集占位。
+func TestMissingGeoClassIsReported(t *testing.T) {
+	dir := t.TempDir()
+	geo := filepath.Join(dir, "geodata") // 故意建成空目录:里面没有任何 .srs
+	if err := os.MkdirAll(geo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dir, "rules", "geosite-cn.srs")
+	_, err := Files{GeoDir: geo}.copyGeo("geosite-cn", dst)
+	if err == nil || !strings.Contains(err.Error(), "规则库里没有分类 geosite-cn") {
+		t.Fatalf("缺分类应如实报错: %v", err)
+	}
+	if _, serr := os.Stat(dst); !os.IsNotExist(serr) {
+		t.Fatalf("缺分类时不该落任何占位文件: %v", serr)
+	}
+}

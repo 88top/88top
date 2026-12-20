@@ -190,8 +190,8 @@ func TestQueueTimeoutIsNotBusy(t *testing.T) {
 func TestQueueMethods(t *testing.T) {
 	kernel, _ := fakeKernel(t, 200, `{}`)
 	for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
-		if code, _, _ := queueGet(t, Deps{Kernel: kernel}, m); code != http.StatusMethodNotAllowed {
-			t.Fatalf("%s 应 405,得到 %d", m, code)
+		if code, _, _ := queueGet(t, Deps{Kernel: kernel}, m); code != http.StatusNotFound {
+			t.Fatalf("%s 应 404,得到 %d", m, code)
 		}
 	}
 	if code, _, _ := queueGet(t, Deps{Kernel: kernel}, http.MethodHead); code != http.StatusOK {
@@ -204,7 +204,7 @@ func TestQueueNoStore(t *testing.T) {
 	Register(mux, Deps{})
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/openbox/nodes/latency/queue", nil))
-	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+	if cc := rec.Header().Get("Cache-Control"); cc != "" {
 		t.Fatalf("Cache-Control = %q", cc)
 	}
 }

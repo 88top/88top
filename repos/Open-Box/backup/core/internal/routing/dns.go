@@ -24,9 +24,19 @@ import (
 //   - HTTPS / SVCB 查询直接回 NOERROR 空应答;DNS 重写、订阅 / 节点站点直连的规则集、FakeIP、IPv6 分层照新基线。
 
 const (
-	FakeIPV4  = "198.19.0.0/16"
-	FakeIPV6  = "fc00::/18"
-	fakeIPTag = "dns-fakeip"
+	FakeIPV4 = "198.19.0.0/16"
+	FakeIPV6 = "2001:2::/49"
+	// fakeIPCacheV6 是缓存文件名里的 v6 段:511 的 FakeIP 范围已换成 2001:2::/49,
+	// 但 cache_file 仍沿用 462/旧版本的 fc00::/18,不能跟着改,否则升级后找不到旧缓存。
+	fakeIPCacheV6 = "fc00::/18"
+	fakeIPTag     = "dns-fakeip"
+
+	// ForeignFakeIPV4 / ForeignFakeIPV6 是「另一个内核」的假 IP 池(mihomo 的 198.18.0.0/16 与 2001:2:0:8000::/49)。
+	// sing-box 模式下上游 v0.1.511 在 route.rules 里紧跟 tun 防回环那条 reject 之后把这两个段整个拒绝
+	// (2026-12-11 真机:.5 的 config.json 第 5 条 `{"action":"reject","ip_cidr":["198.18.0.0/16","2001:2:0:8000::/49"]}`;
+	// v0.1.462 的 sing-box 配置里没有这一条,511 才有 → 按协议对齐 511)。
+	ForeignFakeIPV4 = "198.18.0.0/16"
+	ForeignFakeIPV6 = "2001:2:0:8000::/49"
 
 	// ProxyResolverTag 是代理侧的解析器:走代理的域名(站点集、兜底、前置自定义分流、终端分流)都交给它。
 	// 连上游走哪条线路由部署时的「目标分流」按上游地址判(Node 端写 detour),这里先写兜底的 selector。
@@ -41,7 +51,7 @@ var localSuffixes = []string{".lan", ".local", ".home", ".internal", ".home.arpa
 // FakeIPCachePath:按地址池隔离缓存文件(旧内核清理单栈 FakeIP 缓存时缺失的 IPv6 bucket 会使事务回滚;
 // 升级换池后也不会继续返回旧占位地址)。池子取档案里此刻生效的那份(见 FakeIPRange)。
 func FakeIPCachePath(base string, profile any) string {
-	pool := FakeIPRange(profile) + "-" + FakeIPV6
+	pool := FakeIPRange(profile) + "-" + fakeIPCacheV6
 	return base + ".fakeip-" + regexp.MustCompile(`[^a-zA-Z0-9]`).ReplaceAllString(pool, "_")
 }
 
@@ -101,6 +111,8 @@ type DNSOptions struct {
 	// 这些行不写 DNS 规则(否则会引用路由里没声明的规则集,sing-box 1.14 起判整份配置非法)。
 	// 行本身不删,下标仍与档案一致,Resolvers.Custom 也照样占位。nil = 不跳(直接调 BuildDNS 的测试不受影响)。
 	SkipRuleSetRows []bool
+	// GhfastDirect:订阅加速域名用直连侧解析(同路由那条)。生产装配置 true,测试默认 false。
+	GhfastDirect bool
 }
 
 // Resolvers 是「谁用哪台解析器」:站点集名 → 解析器 tag、前置自定义分流每一行 → tag(拒绝行 / 纯 IP 行为 null)、
@@ -191,6 +203,57 @@ func customDnsMatch(r CustomRule, l ruleLists) map[string]any {
 		return nil
 	}
 	return map[string]any{field: []string{r.Value}}
+}
+
+// dnsSafeMatch 把匹配条件里「只含 ip_cidr 的 rule_set」剔掉,返回新的 map(不需要改时原样返回)。
+//
+// sing-box 1.14 起,DNS 规则里引用只含 ip_cidr 的 rule_set(geoip-*、规则集链接的 <tag>-ip)
+// 会被判成 Legacy Address Filter Fields,启动直接 FATAL:
+//
+//	initialize dns router: validate dns rule[2]: sub rule[0]:
+//	Legacy Address Filter Fields in DNS rules is deprecated in sing-box 1.14.0
+//
+// 真机表现:切内核到 sing-box 时预检「目标内核配置」未通过,切不过去。
+// 全被剔掉时把 rule_set 键删掉,不留空数组。
+func dnsSafeMatch(match map[string]any) map[string]any {
+	raw, has := match["rule_set"]
+	if !has {
+		return match
+	}
+	// rule_set 可能是 []string(内部生成)或 []any(从 JSON 解出来)
+	var all []string
+	switch v := raw.(type) {
+	case []string:
+		all = v
+	case []any:
+		for _, x := range v {
+			if s, ok := x.(string); ok {
+				all = append(all, s)
+			}
+		}
+	default:
+		return match
+	}
+	kept := make([]string, 0, len(all))
+	for _, t := range all {
+		if isIPRuleSetTag(t) {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if len(kept) == len(all) {
+		return match
+	}
+	out := make(map[string]any, len(match))
+	for k, v := range match {
+		out[k] = v
+	}
+	if len(kept) == 0 {
+		delete(out, "rule_set")
+	} else {
+		out["rule_set"] = kept
+	}
+	return out
 }
 
 // policyDnsRule:策略的域名类条件 → 一条 DNS 规则(ip_cidr 不进来)。
@@ -495,8 +558,16 @@ func BuildDNS(profile any, o DNSOptions) (DNSResult, error) {
 	plain := func(match map[string]any) func(map[string]any) any {
 		return func(tail map[string]any) any { return merge(match, tail) }
 	}
+	// dnsSafe 把匹配条件里「只含 ip_cidr 的 rule_set」剔掉。
+	//
+	// sing-box 1.14 起,DNS 规则里出现这种 rule_set 会被判成 Legacy Address Filter Fields,
+	// 启动直接 FATAL(initialize dns router: validate dns rule[N]: sub rule[0] ...)。
+	// dnsRulesetTags 已经在源头过滤了 geoip-* / <tag>-ip / 只含 IP 的形状,这里是最后一道:
+	// splitRuleSetConditions 会把 rule_set 拆进子规则,其它调用点(自定义分流、直连主机、
+	// 终端分流)也可能带进来,统一在写进 dns.rules 之前再筛一遍。
+	dnsSafe := dnsSafeMatch
 	pushProxyRule := func(match map[string]any, tag string) {
-		for _, part := range splitRuleSetConditions(match) {
+		for _, part := range splitRuleSetConditions(dnsSafe(match)) {
 			if proxyV4Only {
 				rules = append(rules, emptyAAAA(part))
 			}
@@ -590,6 +661,13 @@ func BuildDNS(profile any, o DNSOptions) (DNSResult, error) {
 	} else if len(o.DirectDomains) > 0 {
 		own("directHosts", 0, "", func() {
 			pushRaceOrPlain(plain(map[string]any{"domain": o.DirectDomains}), "dns-direct", directExtras)
+		})
+	}
+
+	// 订阅加速域名(上游 v0.1.509 写死):交给直连侧解析,排在节点/订阅直连之后,位置与 511 的 dns 规则一致
+	if o.GhfastDirect {
+		own("ghfast", 0, "", func() {
+			pushRaceOrPlain(plain(map[string]any{"domain": append([]string{}, ghfastDirectDomains...)}), "dns-direct", directExtras)
 		})
 	}
 
@@ -699,5 +777,114 @@ func BuildDNS(profile any, o DNSOptions) (DNSResult, error) {
 		"strategy":        strategy,
 		"reverse_mapping": true,
 	}
+	// 出口处统一再筛一遍:把每条 DNS 规则里「只含 ip_cidr 的规则集」剔掉。
+	//
+	// 为什么放在最后而不是依赖各个 pushXxx 自己筛:生成 DNS 规则的地方有七八处
+	// (policyDnsRule、pushFlipPair、自定义分流、直连主机、终端分流、ClientRoutes…),
+	// 只要有一处漏了,sing-box 1.14 就会整份配置 FATAL:
+	//   validate dns rule[N]: sub rule[0]:
+	//   Legacy Address Filter Fields in DNS rules is deprecated
+	// 之前就是在 pushProxyRule 里加了 dnsSafe、pushFlipPair 里没加,于是换个入口
+	// 又报同一个错。在这里收口,以后新增规则生成点也不用再记得这件事。
+	dns["rules"] = sanitizeDNSRules(rules)
 	return DNSResult{DNS: dns, Resolvers: resolvers, RuleOwners: ruleOwners}, nil
+}
+
+// sanitizeDNSRules 把 DNS 规则里只含 ip_cidr 的 rule_set 引用剔掉。
+//
+// 处理的是两类形状:
+//   - 顶层 rule_set(单条规则直接引用)
+//   - 嵌套的 sub-rule(andRule / orRule 生成的 {"type":"logical","rules":[...]} 之类)
+//
+// 一个 rule_set 被剔空时删掉该键,不留空数组(sing-box 会认为那是不合法的引用)。
+// 一条规则如果剔完之后既没有 rule_set 也没有其它匹配条件,它就成了"匹配一切",
+// 那种规则必须整条丢掉 —— 留着会把后面的 dns-direct 兜底规则挡住。
+func sanitizeDNSRules(rules []any) []any {
+	out := make([]any, 0, len(rules))
+	for _, r := range rules {
+		m, ok := r.(map[string]any)
+		if !ok {
+			out = append(out, r)
+			continue
+		}
+		nm, keep := sanitizeDNSRule(m)
+		if keep {
+			out = append(out, nm)
+		}
+	}
+	return out
+}
+
+// sanitizeDNSRule 处理单条规则;keep 为 false 表示这条规则应当整条丢掉。
+func sanitizeDNSRule(m map[string]any) (map[string]any, bool) {
+	// 先递归处理嵌套的 sub-rule。
+	//
+	// 子规则被剔空时按逻辑类型处理:and 少一个条件会变"宽",mandatory 上不安全,
+	// 所以 and 里只要少了子规则就整条丢弃;or 少一个条件只是少一条分支,可以保留。
+	if subs, ok := m["rules"].([]any); ok {
+		before := len(subs)
+		kept := sanitizeDNSRules(subs)
+		m["rules"] = kept
+		if len(kept) != before {
+			mode, _ := m["mode"].(string)
+			if mode != "or" {
+				return nil, false
+			}
+			if len(kept) == 0 {
+				return nil, false
+			}
+		}
+	}
+
+	raw, has := m["rule_set"]
+	if !has {
+		return m, true
+	}
+	var all []string
+	switch v := raw.(type) {
+	case []string:
+		all = v
+	case []any:
+		for _, x := range v {
+			if s, ok := x.(string); ok {
+				all = append(all, s)
+			}
+		}
+	default:
+		return m, true
+	}
+	kept := make([]string, 0, len(all))
+	for _, t := range all {
+		if isIPRuleSetTag(t) {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if len(kept) == len(all) {
+		return m, true
+	}
+	if len(kept) == 0 {
+		delete(m, "rule_set")
+		// 剔空之后如果没有任何匹配条件了,这条规则会变成"匹配一切",必须丢掉
+		if !hasDNSMatchCondition(m) {
+			return nil, false
+		}
+		return m, true
+	}
+	m["rule_set"] = kept
+	return m, true
+}
+
+// hasDNSMatchCondition 判断规则里除了 server/action 之类的结果字段外,还有没有匹配条件。
+func hasDNSMatchCondition(m map[string]any) bool {
+	for k := range m {
+		switch k {
+		case "server", "action", "rcode", "tag", "race", "match_response",
+			"response_rcode", "rewrite_ttl", "type", "rules":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }

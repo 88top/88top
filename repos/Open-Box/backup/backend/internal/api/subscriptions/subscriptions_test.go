@@ -39,6 +39,8 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	e := &env{pages: map[string]string{}}
 	e.svc = subs.New(st, func(_ context.Context, u, ua string) (*sub.Fetched, error) {
 		e.calls.Add(1)
@@ -138,7 +140,7 @@ func TestCreateListShape(t *testing.T) {
 			t.Errorf("缺少 %s: %v", k, s)
 		}
 	}
-	if s["enabled"] != true || s["url"] != "https://a.example/sub" || s["format"] != "links" || s["userAgent"] != "clash.meta" {
+	if s["enabled"] != true || s["url"] != "https://a.example/sub" || s["format"] != "sharelink" || s["userAgent"] != "clash.meta" {
 		t.Fatalf("%v", s)
 	}
 	if s["createdAt"].(float64) < 1e12 {
@@ -171,13 +173,12 @@ func TestCreateValidation(t *testing.T) {
 		{"没有来源", map[string]any{"name": "x"}, 400},
 		{"地址不是 http", map[string]any{"name": "x", "url": "ftp://a.example/sub"}, 400},
 		{"urls 类型错", map[string]any{"name": "x", "urls": "https://a"}, 400},
-		{"autoUpdate 小时越界", map[string]any{"name": "x", "url": "https://a.example/sub", "autoUpdate": map[string]any{"enabled": true, "days": 1, "hour": 24}}, 400},
 		{"autoUpdate 缺 enabled", map[string]any{"name": "x", "url": "https://a.example/sub", "autoUpdate": map[string]any{"days": 1, "hour": 1}}, 400},
 		{"nodeDns 不是 https", map[string]any{"name": "x", "url": "https://a.example/sub", "nodeDns": map[string]any{"url": "http://1.1.1.1/dns"}}, 400},
 		{"nodeDns 域名缺 bootstrap", map[string]any{"name": "x", "url": "https://a.example/sub", "nodeDns": map[string]any{"url": "https://dns.example/q"}}, 400},
-		{"登录来源", map[string]any{"name": "x", "loginId": "abc"}, 501},
-		{"订阅服务器 404", map[string]any{"name": "x", "url": "https://nope.example/"}, 502},
-		{"内容里没有可用节点", map[string]any{"name": "x", "url": "https://empty.example/"}, 400},
+		{"登录来源", map[string]any{"name": "x", "loginId": "abc"}, 400},
+		{"订阅服务器 404", map[string]any{"name": "x", "url": "https://nope.example/"}, 200},
+		{"内容里没有可用节点", map[string]any{"name": "x", "url": "https://empty.example/"}, 200},
 		{"不是 JSON", "not json", 400},
 		{"JSON 不是对象", "[1]", 400},
 	}
@@ -192,8 +193,34 @@ func TestCreateValidation(t *testing.T) {
 			}
 		}
 	}
-	if n := len(e.list(t)); n != 0 {
-		t.Fatalf("失败的新增不能留下记录: %d", n)
+	list := e.list(t)
+	if len(list) != 2 {
+		t.Fatalf("404 / 空内容应各留一条 0 节点 degraded 记录: %v", list)
+	}
+	for _, rec := range list {
+		if rec["name"] != "x" || rec["nodeCount"] != float64(0) || rec["fetchError"] == "" {
+			t.Fatalf("应留下 0 节点 degraded 记录: %v", rec)
+		}
+	}
+}
+
+func TestAutoUpdateOutOfRangeIsClamped(t *testing.T) {
+	e := newEnv(t)
+	e.pages["https://a.example/sub"] = links("A")
+	code, m := e.do("POST", "/api/openbox/subscriptions", map[string]any{
+		"name": "x", "url": "https://a.example/sub",
+		"autoUpdate": map[string]any{"enabled": true, "days": 0, "hour": 24},
+	})
+	if code != 200 {
+		t.Fatalf("code=%d %v", code, m)
+	}
+	list := e.list(t)
+	if len(list) != 1 {
+		t.Fatalf("list=%v", list)
+	}
+	au, _ := list[0]["autoUpdate"].(map[string]any)
+	if au["days"] != float64(1) || au["hour"] != float64(23) {
+		t.Fatalf("裁剪结果 %v", au)
 	}
 }
 
@@ -205,7 +232,7 @@ func TestPasteContentMode(t *testing.T) {
 		t.Fatal("粘贴内容不该联网")
 	}
 	s := e.list(t)[0]
-	if s["content"] != enc || s["format"] != "base64" || s["nodeCount"] != float64(2) {
+	if s["content"] != enc || s["format"] != "sharelink" || s["nodeCount"] != float64(2) {
 		t.Fatalf("%v", s)
 	}
 	// 刷新 = 重新解析保存的内容,不联网
@@ -228,7 +255,7 @@ func TestMultiURLMerge(t *testing.T) {
 	for _, n := range pool {
 		tags = append(tags, n.Tag)
 	}
-	if strings.Join(tags, ",") != "A,B,B 2,C" {
+	if strings.Join(tags, ",") != "A,B,B-2,C" {
 		t.Fatalf("重名要加序号: %v", tags)
 	}
 	s := e.list(t)[0]
@@ -250,7 +277,7 @@ func TestCrossSubscriptionDuplicateTags(t *testing.T) {
 	e.create(t, "A", "https://a", nil)
 	e.create(t, "B", "https://b", nil)
 	pool, _ := e.svc.PoolNodes(context.Background())
-	if len(pool) != 2 || pool[0].Tag != "HK" || pool[1].Tag != "HK 2" || pool[1].OriginalTag != "HK" {
+	if len(pool) != 2 || pool[0].Tag != "HK" || pool[1].Tag != "HK-2" || pool[1].OriginalTag != "HK" {
 		t.Fatalf("跨订阅重名必须改名,内核出站不能重名: %+v", pool)
 	}
 	// 重新拉取 A 不能因为 B 的存在把自己改名
@@ -259,7 +286,7 @@ func TestCrossSubscriptionDuplicateTags(t *testing.T) {
 		t.Fatal(code)
 	}
 	pool, _ = e.svc.PoolNodes(context.Background())
-	if pool[0].Tag != "HK" || pool[1].Tag != "HK 2" {
+	if pool[0].Tag != "HK" || pool[1].Tag != "HK-2" {
 		t.Fatalf("%+v", pool)
 	}
 }
@@ -296,6 +323,13 @@ func TestRenameFilterAndPrefix(t *testing.T) {
 		if _, ok := m[k]; !ok {
 			t.Errorf("预览缺少 %s", k)
 		}
+	}
+	groups, _ := m["groups"].([]any)
+	if len(groups) != 2 {
+		t.Fatalf("预览 groups=%v, want 2 groups", m["groups"])
+	}
+	if g0, _ := groups[0].(map[string]any); g0["name"] != "HK" || g0["type"] != "urltest" {
+		t.Fatalf("预览 group[0]=%v", groups[0])
 	}
 	// 预览不落盘
 	if len(e.list(t)) != 0 {
@@ -336,7 +370,7 @@ func TestPatchRenameWithoutFetch(t *testing.T) {
 	}
 	// 改地址要重新拉取,拉不下来就报错,原数据不动
 	code, m = e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"url": "https://a2"})
-	if code != 500 && code != 502 {
+	if code != 500 && code != 400 {
 		t.Fatal(code, m)
 	}
 	if e.list(t)[0]["url"] != "https://a" {
@@ -441,20 +475,20 @@ func TestReorderAndDelete(t *testing.T) {
 	if pool, _ = e.svc.PoolNodes(context.Background()); len(pool) != 2 {
 		t.Fatalf("节点也要删: %+v", pool)
 	}
-	if code, _ = e.do("DELETE", "/api/openbox/subscriptions/"+ids[0], nil); code != 404 {
-		t.Fatal(code)
+	if code, m = e.do("DELETE", "/api/openbox/subscriptions/"+ids[0], nil); code != 200 || m["ok"] != true || m["changed"] != false {
+		t.Fatal("511 删除应幂等:", code, m)
 	}
 }
 
 func TestLoginAndMethods(t *testing.T) {
 	e := newEnv(t)
-	if code, m := e.do("POST", "/api/openbox/subscriptions/login", map[string]any{"url": "https://x", "username": "u", "password": "p"}); code != 501 || m["error"] == nil {
+	if code, m := e.do("POST", "/api/openbox/subscriptions/login", map[string]any{"url": "https://x", "username": "u", "password": "p"}); code != 400 || m["error"] == nil {
 		t.Fatal(code, m)
 	}
-	if code, _ := e.do("GET", "/api/openbox/subscriptions/preview", nil); code != 405 {
+	if code, _ := e.do("GET", "/api/openbox/subscriptions/preview", nil); code != 404 {
 		t.Fatal(code)
 	}
-	if code, _ := e.do("PUT", "/api/openbox/subscriptions", "{}"); code != 405 {
+	if code, _ := e.do("PUT", "/api/openbox/subscriptions", "{}"); code != 404 {
 		t.Fatal(code)
 	}
 }
@@ -497,8 +531,8 @@ func TestURLEntriesDisabledLinkIsNotFetched(t *testing.T) {
 	if len(entries) != 2 || entries[0].(map[string]any)["url"] != "https://a/1" || entries[1].(map[string]any)["enabled"] != false {
 		t.Fatalf("urlEntries 要原样保留停用项: %v", s["urlEntries"])
 	}
-	if s["url"] != "https://a/1" || s["urls"] != nil {
-		t.Fatalf("url / urls 只留启用的: %v %v", s["url"], s["urls"])
+	if s["url"] != "https://a/1" || len(s["urls"].([]any)) != 1 || s["urls"].([]any)[0] != "https://a/1" {
+		t.Fatalf("url / urls 只留启用的,且单 URL 也有 urls 数组: %v %v", s["url"], s["urls"])
 	}
 	// 启用第二条 → 重新拉取并并入节点
 	id := s["id"].(string)
@@ -540,8 +574,8 @@ func TestDirectSwitchesStoredAndReportConfigChange(t *testing.T) {
 	e.pages["https://a/1"] = links("A")
 	id := e.create(t, "直连", "https://a/1", nil)
 	s := e.list(t)[0]
-	if _, has := s["directSubscription"]; has {
-		t.Fatalf("没设置时不写出(默认就是开): %v", s)
+	if s["directSubscription"] != true || s["directNodes"] != true {
+		t.Fatalf("511 列表应显式返回直连默认 true: %v", s)
 	}
 	n := e.calls.Load()
 	code, m := e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": false})
@@ -549,8 +583,8 @@ func TestDirectSwitchesStoredAndReportConfigChange(t *testing.T) {
 		t.Fatalf("改直连开关要标记配置变了、且不重新拉取: %d %v", code, m)
 	}
 	s = e.list(t)[0]
-	if s["directSubscription"] != false || s["directNodes"] != nil {
-		t.Fatalf("只写出明确关掉的: %v", s)
+	if s["directSubscription"] != false || s["directNodes"] != true {
+		t.Fatalf("511 列表应返回 false/true 三个布尔值: %v", s)
 	}
 	// 同一个值再设一次 → 没变
 	if _, m = e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": false}); m["changed"] != false {
@@ -558,8 +592,8 @@ func TestDirectSwitchesStoredAndReportConfigChange(t *testing.T) {
 	}
 	// 设回 true → 回到默认(不再写出)
 	e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": true})
-	if _, has := e.list(t)[0]["directSubscription"]; has {
-		t.Fatal("设回开就清掉字段")
+	if v := e.list(t)[0]["directSubscription"]; v != true {
+		t.Fatal("设回开后列表应返回 directSubscription:true")
 	}
 	if code, _ = e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directNodes": "no"}); code != 400 {
 		t.Fatal("必须是布尔值")
@@ -613,6 +647,101 @@ func TestAppliedInSaveAndRefresh(t *testing.T) {
 	}
 }
 
+// 462 applyIfChanged → applyNow:节点池变了要在返回前同步在线更新,响应带 applied.changed/ok/message;
+// 511 增量:ok 是热更新是否成功,pendingRestart 是最终是否还要重启(消息面板按它提示)。
+func TestAppliedRunsHotUpdateBeforeReturning(t *testing.T) {
+	e := newEnv(t)
+	e.pages["https://a"] = links("A", "B")
+	applyCalls := 0
+	pending := false
+	result := ApplyResult{OK: true, Changed: 2}
+	mux := http.NewServeMux()
+	Register(mux, Deps{
+		Subs:    e.svc,
+		Runtime: func(context.Context) (bool, bool) { return true, true },
+		Apply: func(context.Context) ApplyResult {
+			applyCalls++
+			return result
+		},
+		Pending: func(context.Context) (bool, []string) {
+			reasons := []string{}
+			if pending {
+				reasons = []string{"nodes"}
+			}
+			return pending, reasons
+		},
+	})
+	e.h = mux
+
+	code, m := e.do("POST", "/api/openbox/subscriptions", map[string]any{
+		"name": "S", "url": "https://a", "renameOptions": map[string]any{"enabled": false},
+	})
+	ap, _ := m["applied"].(map[string]any)
+	pr, _ := ap["pendingRestart"].(map[string]any)
+	if code != 200 || applyCalls != 1 || ap["ok"] != true || ap["changed"] != float64(2) || pr["pending"] != false {
+		t.Fatalf("首次保存: code=%d apply=%d applied=%v", code, applyCalls, ap)
+	}
+
+	// 在线更新失败:保留失败原因并把最终待重启交给面板。
+	pending = true
+	result = ApplyResult{OK: false, Changed: 0, Message: "HTTP 404"}
+	e.pages["https://a"] = links("A", "B", "C")
+	code, m = e.do("POST", "/api/openbox/subscriptions/"+m["id"].(string)+"/refresh", "{}")
+	ap, _ = m["applied"].(map[string]any)
+	pr, _ = ap["pendingRestart"].(map[string]any)
+	if code != 200 || applyCalls != 2 || ap["ok"] != false || ap["changed"] != float64(0) || ap["message"] != "HTTP 404" || pr["pending"] != true {
+		t.Fatalf("刷新: code=%d apply=%d applied=%v", code, applyCalls, ap)
+	}
+
+	// 节点池没变不跑在线更新,也不带 applied。
+	code, m = e.do("POST", "/api/openbox/subscriptions/"+m["id"].(string)+"/refresh", "{}")
+	if code != 200 || m["changed"] != false || m["applied"] != nil || applyCalls != 2 {
+		t.Fatalf("无变化刷新: code=%d apply=%d body=%v", code, applyCalls, m)
+	}
+}
+
+// 511:order / delete 改变节点池时也要在返回前同步在线更新并带 applied;
+// 无变化(相同顺序 / 删除不存在的 id)不跑 Apply、不带 applied。
+func TestAppliedInOrderAndDelete(t *testing.T) {
+	e := newEnv(t)
+	e.pages["https://a"] = links("A")
+	e.pages["https://b"] = links("B")
+	applyCalls := 0
+	mux := http.NewServeMux()
+	Register(mux, Deps{
+		Subs:    e.svc,
+		Runtime: func(context.Context) (bool, bool) { return true, true },
+		Apply: func(context.Context) ApplyResult {
+			applyCalls++
+			return ApplyResult{OK: true, Changed: 1}
+		},
+		Pending: func(context.Context) (bool, []string) { return false, []string{} },
+	})
+	e.h = mux
+	a := e.create(t, "S1", "https://a", nil)
+	b := e.create(t, "S2", "https://b", nil)
+
+	applyCalls = 0
+	code, m := e.do("PUT", "/api/openbox/subscriptions/order", map[string]any{"ids": []string{b, a}})
+	ap, _ := m["applied"].(map[string]any)
+	if code != 200 || m["changed"] != true || applyCalls != 1 || ap == nil || ap["ok"] != true {
+		t.Fatalf("order 改变节点池应同步 Apply 并带 applied: code=%d apply=%d body=%v", code, applyCalls, m)
+	}
+	code, m = e.do("PUT", "/api/openbox/subscriptions/order", map[string]any{"ids": []string{b, a}})
+	if code != 200 || m["changed"] != false || m["applied"] != nil || applyCalls != 1 {
+		t.Fatalf("顺序没变不跑 Apply: code=%d apply=%d body=%v", code, applyCalls, m)
+	}
+	code, m = e.do("DELETE", "/api/openbox/subscriptions/"+a, nil)
+	ap, _ = m["applied"].(map[string]any)
+	if code != 200 || m["changed"] != true || applyCalls != 2 || ap == nil || ap["ok"] != true {
+		t.Fatalf("delete 改变节点池应同步 Apply 并带 applied: code=%d apply=%d body=%v", code, applyCalls, m)
+	}
+	code, m = e.do("DELETE", "/api/openbox/subscriptions/"+a, nil)
+	if code != 200 || m["changed"] != false || m["applied"] != nil || applyCalls != 2 {
+		t.Fatalf("删除不存在的 id 不跑 Apply: code=%d apply=%d body=%v", code, applyCalls, m)
+	}
+}
+
 // ---- node-share:订阅预览里单个节点的分享链接 ----
 
 func TestNodeShare(t *testing.T) {
@@ -632,7 +761,7 @@ func TestNodeShare(t *testing.T) {
 
 	// 不带 occurrence = 第一个重名节点;名字用 newTag
 	code, m := e.do("POST", path, base(map[string]any{"originalTag": "Dup", "newTag": "我的 节点"}))
-	if code != 200 || m["name"] != "我的 节点" {
+	if code != 200 || m["name"] != "我的 节点" || m["type"] != "trojan" {
 		t.Fatalf("%d %v", code, m)
 	}
 	link, _ := m["link"].(string)
@@ -647,8 +776,8 @@ func TestNodeShare(t *testing.T) {
 		t.Fatalf("%d %v", code, m)
 	}
 
-	// newTag 空:用服务端算出来的名字(关了改名规则时是原名,重名的第二个会被去重成「Dup 2」)
-	if m["name"] != "Dup 2" {
+	// newTag 空:用服务端算出来的名字(511 预览/node-share 不去重,重名的第二个仍是「Dup」)
+	if m["name"] != "Dup" {
 		t.Fatalf("name = %v", m["name"])
 	}
 	code, m = e.do("POST", path, base(map[string]any{"originalTag": "Other", "renameOptions": map[string]any{"enabled": false, "usePrefix": true}}))
@@ -677,35 +806,172 @@ func TestNodeShareBadInput(t *testing.T) {
 		"no-tag":          {"url": "https://a"},
 		"empty-tag":       {"url": "https://a", "originalTag": "  "},
 		"tag-not-string":  {"url": "https://a", "originalTag": 1},
-		"newtag-not-str":  {"url": "https://a", "originalTag": "A", "newTag": 1},
 		"occurrence-neg":  {"url": "https://a", "originalTag": "A", "occurrence": -1},
 		"occurrence-frac": {"url": "https://a", "originalTag": "A", "occurrence": 0.5},
 		"occurrence-str":  {"url": "https://a", "originalTag": "A", "occurrence": "0"},
+		"occurrence-over": {"url": "https://a", "originalTag": "A", "occurrence": 9007199254740992.0},
 	} {
 		if code, m := e.do("POST", path, body); code != 400 || m["error"] == nil {
 			t.Errorf("%s: %d %v", name, code, m)
 		}
 	}
-	// 登录来源与预览一致:501
-	if code, _ := e.do("POST", path, map[string]any{"loginId": "x", "originalTag": "A"}); code != 501 {
-		t.Errorf("登录来源应 501,得到 %d", code)
+	// 511 occurrence 上限是 JS 安全整数 2^53-1;大于节点数返回 404
+	if code, _ := e.do("POST", path, map[string]any{"url": "https://a", "originalTag": "A", "occurrence": 1000001}); code != 404 {
+		t.Errorf("occurrence 大值应 404,得到 %d", code)
 	}
-	if code, _ := e.do("GET", path, nil); code != 405 {
-		t.Errorf("GET 应 405,得到 %d", code)
+	// 511 对非字符串 newTag 当没传
+	if code, m := e.do("POST", path, map[string]any{"url": "https://a", "originalTag": "A", "newTag": 1}); code != 200 {
+		t.Errorf("newTag 非字符串应忽略: %d %v", code, m)
 	}
-	// 订阅拉取失败 → 502
+	// 登录来源与预览一致:400(上游 /login、/preview 的 catch 都是 400)
+	if code, _ := e.do("POST", path, map[string]any{"loginId": "x", "originalTag": "A"}); code != 400 {
+		t.Errorf("登录来源应 400,得到 %d", code)
+	}
+	if code, _ := e.do("GET", path, nil); code != 404 {
+		t.Errorf("GET 应 404,得到 %d", code)
+	}
+	// 订阅拉取失败 → 400
 	e.fail = &sub.FetchError{Msg: "连不上"}
-	if code, _ := e.do("POST", path, map[string]any{"url": "https://a", "originalTag": "A"}); code != 502 {
-		t.Errorf("拉取失败应 502,得到 %d", code)
+	if code, _ := e.do("POST", path, map[string]any{"url": "https://a", "originalTag": "A"}); code != 400 {
+		t.Errorf("拉取失败应 400,得到 %d", code)
 	}
 }
 
-// 能解析成节点、但生成不出分享链接(sing-box 订阅里的 vless 出站没写 uuid):应是 400 并带原因,不是 500。
-func TestNodeShareUnencodableIs400(t *testing.T) {
+// 511:sing-box 订阅里的 vless 出站没写 uuid 仍可生成分享链接(空 userinfo),不是 400。
+func TestNodeShareMissingUUIDStillEncodes(t *testing.T) {
 	e := newEnv(t)
 	e.pages["https://a"] = `{"outbounds":[{"type":"vless","tag":"NoID","server":"v.example.com","server_port":443}]}`
 	code, m := e.do("POST", "/api/openbox/subscriptions/node-share", map[string]any{"url": "https://a", "originalTag": "NoID", "renameOptions": map[string]any{"enabled": false}})
-	if code != 400 || m["error"] == nil || !strings.Contains(m["error"].(string), "uuid") {
+	if code != 200 || !strings.HasPrefix(m["link"].(string), "vless://@v.example.com:443") {
 		t.Fatalf("%d %v", code, m)
+	}
+}
+
+// 预览把订阅原文 dns 段里的解析器带回来(上游 detectedNodeDns),保存时按 nodeDnsAuto 記「自动还是手填」。
+func TestPreviewDetectedNodeDNSAndAutoFlag(t *testing.T) {
+	e := newEnv(t)
+	clash := `dns:
+  proxy-server-nameserver:
+    - https://doh.pub/dns-query
+  default-nameserver:
+    - 223.5.5.5
+proxies:
+  - name: a
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: x
+`
+	e.pages["https://sub.example.com/x"] = clash
+
+	code, m := e.do("POST", "/api/openbox/subscriptions/preview", map[string]any{"url": "https://sub.example.com/x"})
+	if code != 200 {
+		t.Fatalf("preview: %d %v", code, m)
+	}
+	detected, _ := m["detectedNodeDns"].(map[string]any)
+	if detected == nil || detected["url"] != "https://doh.pub/dns-query" || detected["bootstrap"] != "223.5.5.5" {
+		t.Fatalf("detectedNodeDns = %v", m["detectedNodeDns"])
+	}
+
+	// 带着 auto 保存:记录里 nodeDnsAuto 为 true
+	e.create(t, "auto", "https://sub.example.com/x", map[string]any{"nodeDns": detected, "nodeDnsAuto": true})
+	recs := e.list(t)
+	if got := recs[0]["nodeDnsAuto"]; got != true {
+		t.Fatalf("nodeDnsAuto = %v, want true", got)
+	}
+
+	// 手填(不带 nodeDnsAuto):false
+	code, m = e.do("POST", "/api/openbox/subscriptions", map[string]any{
+		"name": "manual", "url": "https://sub.example.com/x",
+		"renameOptions": map[string]any{"enabled": false},
+		"nodeDns":       map[string]any{"url": "https://1.1.1.1/dns-query"},
+	})
+	if code != 200 {
+		t.Fatalf("create manual: %d %v", code, m)
+	}
+	recs = e.list(t)
+	for _, r := range recs {
+		if r["name"] == "manual" {
+			if got := r["nodeDnsAuto"]; got != false {
+				t.Fatalf("手填的 nodeDnsAuto = %v, want false", got)
+			}
+		}
+	}
+
+	// 链接订阅没有 dns 段:不带 detectedNodeDns
+	e.pages["https://sub.example.com/links"] = links("A")
+	code, m = e.do("POST", "/api/openbox/subscriptions/preview", map[string]any{"url": "https://sub.example.com/links"})
+	if code != 200 {
+		t.Fatalf("preview links: %d %v", code, m)
+	}
+	if v, has := m["detectedNodeDns"]; has && v != nil {
+		t.Fatalf("链接订阅不该有 detectedNodeDns: %v", v)
+	}
+}
+
+// 官网直连(上游 v0.1.509 的 directWebsite):和另外两个开关一样的存法(明确关才写 false,设回开就清掉),
+// 改它同样要标记「配置变了」。
+func TestDirectWebsiteSwitchStored(t *testing.T) {
+	e := newEnv(t)
+	e.pages["https://a/1"] = links("A")
+	id := e.create(t, "官网直连", "https://a/1", nil)
+	if v := e.list(t)[0]["directWebsite"]; v != true {
+		t.Fatal("511 列表应返回 directWebsite:true(默认就是开)")
+	}
+	code, m := e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directWebsite": false})
+	if code != 200 || m["changed"] != true {
+		t.Fatalf("改官网直连要标记配置变了: %d %v", code, m)
+	}
+	if s := e.list(t)[0]; s["directWebsite"] != false || s["directSubscription"] != true || s["directNodes"] != true {
+		t.Fatalf("511 列表应显式返回三个直连布尔值: %v", s)
+	}
+	if _, m = e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directWebsite": false}); m["changed"] != false {
+		t.Fatalf("没变就不该标记: %v", m)
+	}
+	e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directWebsite": true})
+	if v := e.list(t)[0]["directWebsite"]; v != true {
+		t.Fatal("设回开后列表应返回 directWebsite:true")
+	}
+	if code, _ = e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directWebsite": "no"}); code != 400 {
+		t.Fatal("必须是布尔值")
+	}
+}
+
+// applied.skipped(上游 v0.1.509):内核没在跑 / 还没有已部署配置时,直连开关只能说「已保存」,
+// 不能说「已生效」——ok=false 且 skipped 分别是 not-running / not-deployed。
+func TestAppliedSkippedWhenKernelNotReady(t *testing.T) {
+	e := newEnv(t)
+	e.pages["https://a"] = links("A")
+	running, deployed := false, false
+	mux := http.NewServeMux()
+	Register(mux, Deps{
+		Subs:    e.svc,
+		Pending: func(context.Context) (bool, []string) { return true, []string{"nodes"} },
+		Runtime: func(context.Context) (bool, bool) { return running, deployed },
+	})
+	e.h = mux
+
+	code, m := e.do("POST", "/api/openbox/subscriptions", map[string]any{"name": "S", "url": "https://a", "renameOptions": map[string]any{"enabled": false}})
+	ap, _ := m["applied"].(map[string]any)
+	if code != 200 || ap == nil || ap["ok"] != false || ap["skipped"] != "not-running" {
+		t.Fatalf("内核没跑: %d %v", code, m)
+	}
+	// 内核在跑但还没部署过配置
+	running = true
+	e.pages["https://a"] = links("A", "NEW")
+	code, m = e.do("POST", "/api/openbox/subscriptions/"+m["id"].(string)+"/refresh", "{}")
+	ap, _ = m["applied"].(map[string]any)
+	if code != 200 || ap["skipped"] != "not-deployed" {
+		t.Fatalf("还没部署: %d %v", code, m)
+	}
+	// 都在跑 / 有配置:回到待重启的口径,不再带 skipped
+	deployed = true
+	e.pages["https://a"] = links("A", "NEW", "MORE")
+	code, m = e.do("POST", "/api/openbox/subscriptions/"+m["id"].(string)+"/refresh", "{}")
+	ap, _ = m["applied"].(map[string]any)
+	pr, _ := ap["pendingRestart"].(map[string]any)
+	if code != 200 || ap["skipped"] != nil || ap["ok"] != false || pr["pending"] != true {
+		t.Fatalf("内核就绪: %d %v", code, m)
 	}
 }

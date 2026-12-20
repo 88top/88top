@@ -64,6 +64,8 @@ func handler(t *testing.T, withCore bool) (http.Handler, *subs.Service) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	sv := subs.New(st, nil)
 	var caller singbox.Caller
 	var gc nodegroups.Core
@@ -120,7 +122,7 @@ func TestPreviewCoreUnavailable(t *testing.T) {
 
 func TestPreviewMethod(t *testing.T) {
 	h, _ := handler(t, false)
-	if code, _ := get(h, "POST"); code != http.StatusMethodNotAllowed {
+	if code, _ := get(h, "POST"); code != http.StatusNotFound {
 		t.Fatalf("code=%d", code)
 	}
 }

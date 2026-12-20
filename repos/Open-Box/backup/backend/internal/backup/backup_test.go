@@ -11,6 +11,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/nodegroups"
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
+	"github.com/timeflysoon/Open-Box/backend/internal/subshare"
 )
 
 type fakeProfiles struct {
@@ -52,6 +53,18 @@ func (f fakeSubs) Restore(context.Context, subs.RestoreInput) (*subs.RestoreResu
 	return nil, nil
 }
 
+type fakeShares struct {
+	list     []subshare.Share
+	replaced []subshare.Share
+	err      error
+}
+
+func (f *fakeShares) Dump(context.Context) ([]subshare.Share, error) { return f.list, f.err }
+func (f *fakeShares) Replace(_ context.Context, in []subshare.Share) error {
+	f.replaced = in
+	return f.err
+}
+
 type fakePanel struct {
 	set    map[string]string
 	img    string
@@ -84,6 +97,7 @@ func newSvc() *Service {
 				"b": {{Tag: "n3", Type: "ss", Server: "c.test", ServerPort: 1}},
 			},
 		},
+		Shares:  &fakeShares{list: []subshare.Share{{ID: "sh1", Name: "分享", Token: "tok", Enabled: true}}},
 		Panel:   fakePanel{set: map[string]string{"config/theme": "dark"}, img: "data:image/png;base64,AAAA"},
 		Version: "0.9.9",
 		Now:     func() time.Time { return time.Date(2026, 10, 31, 8, 30, 0, 0, time.FixedZone("x", 8*3600)) },
@@ -134,15 +148,19 @@ func TestExportAllParts(t *testing.T) {
 	}
 	// 节点按订阅顺序摊平:b 的在前;订阅 id 和节点字段在同一层
 	n0 := nodes[0].(map[string]any)
-	if n0["subscription"] != "b" || n0["tag"] != "n3" || n0["type"] != "ss" || n0["server"] != "c.test" || n0["server_port"] != float64(1) {
+	if n0["subscriptionId"] != "b" || n0["tag"] != "n3" || n0["type"] != "ss" || n0["server"] != "c.test" || n0["server_port"] != float64(1) {
 		t.Fatalf("%v", n0)
 	}
 	n1 := nodes[1].(map[string]any)
-	if n1["subscription"] != "a" || n1["fields"].(map[string]any)["password"] != "p" {
+	if n1["subscriptionId"] != "a" || n1["fields"].(map[string]any)["password"] != "p" {
 		t.Fatalf("%v", n1)
 	}
 	if m["panelSettings"].(map[string]any)["config/theme"] != "dark" || m["backgroundImage"] != "data:image/png;base64,AAAA" {
 		t.Fatalf("%v", m)
+	}
+	shares, ok := m["subscriptionShares"].([]any)
+	if !ok || len(shares) != 1 || shares[0].(map[string]any)["id"] != "sh1" {
+		t.Fatalf("订阅分享没导出:%v", m["subscriptionShares"])
 	}
 }
 

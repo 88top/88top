@@ -21,14 +21,18 @@ package terminaltest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/conntrack"
+	"github.com/timeflysoon/Open-Box/backend/internal/dnsdiag"
 	"github.com/timeflysoon/Open-Box/backend/internal/dnsforward"
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
 	"github.com/timeflysoon/Open-Box/backend/internal/kerneldns"
@@ -72,6 +76,9 @@ type Deps struct {
 	Kernel func(ctx context.Context) (singbox.KernelSnapshot, error)
 	// Route 问系统路由(*routeget.Getter),判旁路用;为空时不判旁路(entry 里 no-route)。
 	Route RouteGetter
+	// DeviceAddrs 给出一块网卡上的全部地址(判 masquerade 用:回包发往的地址是不是这块设备上路由器自己的地址)。
+	// 为空时用系统网卡(*net.Interface 的地址),测试里换假的。
+	DeviceAddrs func(dev string) []string
 	// KernelLog 订阅内核日志流(singbox.OpenKernelLogs)。为空 = 不做 kernelDns。订阅必须在发探测之前开、探测完关,
 	// 内核的日志流只给订阅期间产生的行。
 	KernelLog func(ctx context.Context) (LogTap, error)
@@ -82,11 +89,21 @@ type Deps struct {
 	// 内核是 mihomo 时日志里的 DNS 追踪记录格式与 sing-box 不同,截不出内核 DNS 决策,
 	// 此时 kernelDns 回 reason=unsupported-log 并尽量附上按已部署 mihomo 配置推算的走向。
 	KernelKind func(ctx context.Context) string
+	// Builtin 返回内置直连 / 拒绝在配置里的名字。mihomo 的链路里这两个出站固定叫 DIRECT / REJECT,
+	// 界面上要写成配置里的名字(上游 terminal-test 同一口径);为空或读不到时原样显示。
+	Builtin func(ctx context.Context) (direct, block string)
 	// MihomoKernelDNS 在内核是 mihomo 时给出推算结果(MihomoConfigured / ProbeFakeIP)。
 	// 为空时 unsupported-log 只报原因、不带推算走向。
 	MihomoKernelDNS func(ctx context.Context, domain string, probeIP string) (*kerneldns.Config, error)
-	// DNSForward 返回此刻 dnsmasq 对查询的转发情况(*dnsforward.Service 的 Describe),拿不准返回 nil;为空 = 不填 dnsForward。
-	DNSForward func(ctx context.Context) *dnsforward.Result
+	// FlushDNS 在发探测之前清一遍 DNS 缓存(内核的 + dnsmasq / systemd-resolved 的)。
+	// 与上游 api/terminal-test.mjs 一致:看「真实路由」不该拿上一条线路问出来的缓存答案,
+	// 而且 dnsmasq 命中缓存时内核根本收不到这次查询——拿到的还是旧占位地址,内核里可能已经没有它的映射,
+	// 连接进内核后查表失败、不回 RST 直接丢,用户看到的是「超时,没有连接信息」。
+	// nil 或失败都只是不清,照常探测(失败原因写在日志里)。
+	FlushDNS func(ctx context.Context) error
+	// DNSForward 返回此刻 dnsmasq 对这次查询的转发情况(*dnsforward.Service 的 Describe),拿不准返回 nil;为空 = 不填 dnsForward。
+	// domain 是终端问的域名(上游只在目标不是 IP 时才说这一段)。
+	DNSForward func(ctx context.Context, domain string) *dnsforward.Result
 	// FirstLayer 返回「进内核之前」那一层的情况(NewFirstLayer 接出来的),拿不准返回 nil;为空 = 不填 firstLayer。
 	FirstLayer func(ctx context.Context) *FirstLayer
 	// IdleAfter 是最后一次测试之后过多久自动拆掉虚拟终端,默认 5 分钟。
@@ -101,6 +118,28 @@ const (
 	idleTeardownTime = 60 * time.Second
 )
 
+func decodeBody(w http.ResponseWriter, r *http.Request, v any, max int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, max)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpx.Message(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return false
+		}
+		httpx.Message(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return true
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		httpx.Message(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
+}
+
 // Register 把接口挂到 mux 上。
 func Register(mux *http.ServeMux, d Deps) {
 	h := &handlers{d: d, sem: make(chan struct{}, 1)}
@@ -112,6 +151,11 @@ func Register(mux *http.ServeMux, d Deps) {
 	}
 	mux.HandleFunc("/api/openbox/terminal-test/capability", httpx.Methods(map[string]http.HandlerFunc{http.MethodGet: h.capability}))
 	mux.HandleFunc("/api/openbox/terminal-test", httpx.Methods(map[string]http.HandlerFunc{http.MethodPost: h.run}))
+}
+
+type sourceOverride struct {
+	Gateway string   `json:"gateway"`
+	DNS     []string `json:"dns"`
 }
 
 type handlers struct {
@@ -134,24 +178,24 @@ func (h *handlers) cap(ctx context.Context) system.TerminalCapability {
 }
 
 func (h *handlers) capability(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	httpx.JSON(w, http.StatusOK, h.cap(r.Context()))
+	c := h.cap(r.Context())
+	// 511 顶层键序为 lan, missing, ok（map 字典序）；lan 自身保持结构体字段序。
+	httpx.JSON(w, http.StatusOK, map[string]any{"ok": c.OK, "missing": c.Missing, "lan": c.LAN})
 }
 
 // run 对应前端 testTerminal。请求体与 route-test 一样({ target, port?, method? }),校验也共用 routetest.Parse。
 func (h *handlers) run(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	var in routetest.Input
-	if !httpx.DecodeJSON(w, r, &in, maxBody) {
+	var raw dnsdiag.TerminalTestInput
+	if !decodeBody(w, r, &raw, maxBody) {
 		return
 	}
-	in, err := routetest.Parse(in)
+	in, err := routetest.Parse(raw.Input())
 	if err != nil {
 		var ie *routetest.InputError
 		if errors.As(err, &ie) {
-			httpx.Error(w, http.StatusBadRequest, ie.Msg)
+			httpx.Message(w, http.StatusBadRequest, ie.Msg)
 		} else {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
+			httpx.Message(w, http.StatusBadRequest, err.Error())
 		}
 		return
 	}
@@ -211,7 +255,7 @@ func (h *handlers) run(w http.ResponseWriter, r *http.Request) {
 	// 旁路由场景:DHCP 给的网关不是本机(主路由在发地址),终端的流量根本不经过本机。这时把虚拟终端的网关和 DNS
 	// 改指到本机 LAN 口的地址,模拟「终端手动指向旁路由」,测的才是经本机的那条路。DHCP 没给网关(没有默认路由)
 	// 不算旁路由、不改;本机 LAN 地址认不出来也不改。
-	override := false
+	var override *sourceOverride
 	if lan := net.ParseIP(c.LAN.Address); lan != nil && lan.To4() != nil && gateway != "" && !sameIP(gateway, c.LAN.Address) {
 		if err := h.d.Terminal.PointGatewayAt(r.Context(), v, c.LAN.Address); err != nil {
 			if r.Context().Err() != nil {
@@ -221,23 +265,28 @@ func (h *handlers) run(w http.ResponseWriter, r *http.Request) {
 			done()
 			return
 		}
-		override, gateway, dns = true, c.LAN.Address, []string{c.LAN.Address}
+		// override 记的是「DHCP 原来给的」(网关 + DNS),界面用它说「DHCP 给的网关 X 不是本机,已改指到本机 Y」;
+		// 改指之后的网关 / DNS 在 source.gateway / source.dns(上游 terminal-test.mjs 同此口径)。
+		override = &sourceOverride{Gateway: gateway, DNS: append([]string{}, dns...)}
+		gateway, dns = c.LAN.Address, []string{c.LAN.Address}
 	}
 	src := map[string]any{
-		"kind": "virtual", "name": v.Namespace, "ip": lease.IP, "mac": v.MAC, "via": "dhcp",
+		"kind": "virtual", "name": probeTerminalName, "ip": lease.IP, "mac": v.MAC, "via": "dhcp",
 		"dns": dns, "gateway": gateway, "lanDevice": v.LANDevice, "reused": v.Reused, "dhcpMs": lease.Ms,
 	}
-	if override {
-		src["override"] = map[string]any{"gateway": gateway}
+	if override != nil {
+		src["override"] = override
 	}
 	out["source"] = src
+	var fl *FirstLayer
 	if h.d.FirstLayer != nil {
-		if fl := h.d.FirstLayer(r.Context()); fl != nil {
-			out["firstLayer"] = fl
+		if got := h.d.FirstLayer(r.Context()); got != nil {
+			fl = got
+			out["firstLayer"] = got
 		}
 	}
 	if h.d.Prober != nil {
-		h.probe(r.Context(), out, probeEnv{ns: v.Namespace, dns: dns, lanAddr: c.LAN.Address, lanDevice: c.LAN.Device, srcIP: lease.IP}, in)
+		h.probe(r.Context(), out, probeEnv{ns: v.Namespace, dns: dns, lanAddr: c.LAN.Address, lanDevice: c.LAN.Device, srcIP: lease.IP, firstLayer: fl}, in)
 		if r.Context().Err() != nil {
 			return
 		}
@@ -253,6 +302,8 @@ type probeEnv struct {
 	lanAddr   string
 	lanDevice string
 	srcIP     string
+	// firstLayer 是这一层的配置状态(入口模式、tun 设备),给入口证据用;可能为 nil。
+	firstLayer *FirstLayer
 }
 
 // probe 在虚拟终端里发探测,把 dns / exit / kernel / entry(和探测进程的 stderr)放进 out。
@@ -262,6 +313,16 @@ func (h *handlers) probe(ctx context.Context, out map[string]any, env probeEnv, 
 	var res nsprobe.Result
 	var stderr string
 	var err error
+	// 域名目标:先清内核和 dnsmasq 的 DNS 缓存(上游同样在这一步做,顺序也一样:先清缓存,再接日志)。
+	// 不清的话 dnsmasq 会用自己的缓存答,内核收不到这次查询:一是拿到的占位地址可能已经不在内核的映射表里,
+	// 二是日志里截不到内核的处理过程,「真实路由」这一栏就没有证据可看。
+	if h.d.FlushDNS != nil && net.ParseIP(in.Target) == nil {
+		fctx, cancel := context.WithTimeout(ctx, flushDNSTimeout)
+		if err := h.d.FlushDNS(fctx); err != nil && ctx.Err() == nil {
+			h.d.Log.Debug("探测前清 DNS 缓存失败,照常探测", "err", err)
+		}
+		cancel()
+	}
 	// kernelDns:域名目标才有 DNS 查询。订阅在发探测之前开,探测完留一小会儿等日志送到再关
 	var tap LogTap
 	var tapErr error
@@ -295,10 +356,7 @@ func (h *handlers) probe(ctx context.Context, out map[string]any, env probeEnv, 
 	if port == 0 {
 		port = 443
 	}
-	url := routetest.ProbeURL(in.Target, in.Port)
-	if in.Method == routetest.MethodTCP {
-		url = net.JoinHostPort(in.Target, strconv.Itoa(port))
-	}
+	url := routetest.ProbeURL(in.Target, in.Port, in.Method)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -319,7 +377,7 @@ func (h *handlers) probe(ctx context.Context, out map[string]any, env probeEnv, 
 			d["error"] = res.DNS.Error
 		}
 		out["dns"] = d
-		h.fillDNSForward(ctx, out, res.DNS.Server, env.lanAddr)
+		h.fillDNSForward(ctx, out, res.DNS.Server, env.lanAddr, in.Target)
 		h.fillDNSEvidence(ctx, out, res.DNS, env.srcIP)
 		if wantKernelDNS {
 			h.fillKernelDNS(ctx, out, logs, tapErr, in.Target)
@@ -341,14 +399,22 @@ func (h *handlers) probe(ctx context.Context, out map[string]any, env probeEnv, 
 	if res.ConnectTo != "" {
 		ex["connectTo"] = res.ConnectTo
 	}
+	if len(res.Headers) > 0 {
+		ex["headers"] = res.Headers
+	}
 	if res.Challenge != "" {
 		ex["challenge"] = res.Challenge
 	}
 	if res.Error != "" {
 		ex["error"] = res.Error
 	}
-	if hold {
+	// 入口取证该不该跑,和上游 api/terminal-test.mjs 的 startGather 一致:连上了就跑;没连上但失败发生在
+	// 连接阶段也跑(SYN_SENT 那条照样能说明包被送去了哪);DNS 阶段就失败时不跑,直接按「没连上」回。
+	// 判旁路不需要内核连接表,所以没接 Kernel 时照样做,只有「内核里有没有这条连接」这一项退化成 seen:false。
+	if (h.d.Conntrack != nil || h.d.Route != nil) && gatherable(res) {
 		h.fillKernelAndEntry(ctx, out, ex, env, in, res, k)
+	} else {
+		entryFallback(out, res)
 	}
 	out["exit"] = ex
 	if stderr != "" {
@@ -358,6 +424,9 @@ func (h *handlers) probe(ctx context.Context, out map[string]any, env probeEnv, 
 
 // kernelLogSettle 是探测结束后再等多久才关日志订阅。内核打日志在先、应答在后,这里只是等日志送到。
 const kernelLogSettle = 200 * time.Millisecond
+
+// flushDNSTimeout 是探测前清 DNS 缓存的上限(上游 3 秒):清不了也照常探测,不能把整次测试拖住。
+const flushDNSTimeout = 3 * time.Second
 
 // LogTap 是一次开着的内核日志订阅(*singbox.LogTap 实现)。
 type LogTap interface {
@@ -369,25 +438,6 @@ type LogTap interface {
 func (h *handlers) fillKernelDNS(ctx context.Context, out map[string]any, logs []singbox.LogEntry, tapErr error, domain string) {
 	if tapErr != nil {
 		out["kernelDns"] = map[string]any{"seen": false, "reason": "no-log", "error": tapErr.Error()}
-		return
-	}
-	// 内核是 mihomo:日志里没有 sing-box 那种 DNS 追踪记录,截不出决策。
-	// 上游 v0.1.496 起把这种情况单独标成 unsupported-log,让界面能说清「不是没查,是这个内核不输出」,
-	// 而不是混在 not-seen 里让人以为 dnsmasq 缓存答了。
-	if h.d.KernelKind != nil && h.d.KernelKind(ctx) == "mihomo" {
-		m := map[string]any{"seen": false, "reason": "unsupported-log"}
-		if h.d.MihomoKernelDNS != nil {
-			if c, err := h.d.MihomoKernelDNS(ctx, domain, probeIPFrom(out)); err == nil && c != nil {
-				// 按已部署 mihomo 配置推算出来的走向(命中哪条 DNS 规则、交给谁),以及探测是否拿到 FakeIP 占位地址
-				if c.MihomoConfigured != nil {
-					m["configured"] = c.MihomoConfigured
-				}
-				if c.ProbeFakeIP != nil {
-					m["probeFakeIp"] = *c.ProbeFakeIP
-				}
-			}
-		}
-		out["kernelDns"] = m
 		return
 	}
 	var cfg *kerneldns.Config
@@ -438,7 +488,7 @@ func splitDNSServer(s string) (string, int) {
 
 // fillDNSForward 在终端问的是本机 LAN 地址时(DHCP 把路由器自己发给了终端),按 Deps.DNSForward 补 dnsForward。
 // DHCP 给的是别的 DNS(旁路由、公共 DNS)时 dnsmasq 根本没参与,不说。
-func (h *handlers) fillDNSForward(ctx context.Context, out map[string]any, server, lanAddr string) {
+func (h *handlers) fillDNSForward(ctx context.Context, out map[string]any, server, lanAddr, target string) {
 	if h.d.DNSForward == nil {
 		return
 	}
@@ -446,13 +496,24 @@ func (h *handlers) fillDNSForward(ctx context.Context, out map[string]any, serve
 	if a == nil || b == nil || !a.Equal(b) {
 		return
 	}
-	f := h.d.DNSForward(ctx)
+	// 目标是 IP 时没有域名可问,dnsmasq 按哪条转发更无从谈起(上游同样只在 !isIp(target) 时填这一段)
+	if net.ParseIP(target) != nil {
+		return
+	}
+	f := h.d.DNSForward(ctx, target)
 	if f == nil {
 		return
 	}
 	m := map[string]any{"forward": f.Forward, "plan": f.Plan}
-	if f.To != "" {
-		m["to"] = f.To
+	// 与上游 dnsmasqForwardFor 一致:只有按清单命中内核转发(kernel + domains)才给 suffix / to;
+	// all 只有 forward/plan,upstream / unknown 也不给。
+	if f.Forward == "kernel" && f.Plan == "domains" {
+		if f.To != "" {
+			m["to"] = f.To
+		}
+		if f.Suffix != "" {
+			m["suffix"] = f.Suffix
+		}
 	}
 	out["dnsForward"] = m
 }
@@ -512,3 +573,7 @@ func probeIPFrom(out map[string]any) string {
 	}
 	return list[0]
 }
+
+// probeTerminalName 是面板上显示的虚拟终端名:与 DHCP 里报的 hostname 同一个值(上游 PROBE_HOSTNAME /
+// PROBE_NETNS 都叫这个名字)。网络命名空间在本机仍叫 openbox-probe(内核里的实现细节),不在这里改。
+const probeTerminalName = system.VTermProbeName

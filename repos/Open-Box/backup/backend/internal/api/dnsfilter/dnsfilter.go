@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -87,25 +88,46 @@ type handlers struct {
 // update 为真重新下载启用的名单(带 listId 只重下那一份);之后编成规则集并部署。
 // 已有一次应用在进行、或内核没在运行(名单已更新但没应用)409;名单一份都不可用、请求有问题 400;部署失败 500(消息里写着回滚情况)。
 func (h *handlers) apply(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if h.filter == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "名单应用不可用")
 		return
 	}
+	// 511:先解成 map[string]any;顶层数组/标量的类型错误文案为 map[string]interface {};
+	// 字段类型不符按零值处理(null/update 非布尔按 false,listId 非字符串按空)。
 	var req struct {
-		Update bool   `json:"update"`
-		ListID string `json:"listId"`
+		Update bool
+		ListID string
 	}
 	if raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10)); err != nil {
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体太大或读取失败")
 		return
 	} else if len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &req); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "请求内容不是有效的 JSON")
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			httpx.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		req.Update, _ = m["update"].(bool)
+		req.ListID, _ = m["listId"].(string)
 	}
-	st, err := h.filter.Apply(r.Context(), req.Update, strings.TrimSpace(req.ListID))
+	req.ListID = strings.TrimSpace(req.ListID)
+	if req.ListID != "" {
+		// 511:只能更新已启用的过滤名单(与 462 api/dns-filter.mjs 同口径)。
+		if p, err := h.p.Get(r.Context()); err == nil {
+			ok := false
+			for _, l := range dnsfilter.FromProfile(p).Lists {
+				if l.ID == req.ListID && l.Enabled {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				httpx.Error(w, http.StatusBadRequest, "只能更新已启用的过滤名单")
+				return
+			}
+		}
+	}
+	st, err := h.filter.Apply(r.Context(), req.Update, req.ListID)
 	if err != nil {
 		var in *dnsfilter.InputError
 		var ae *dnsfilter.ApplyError
@@ -121,13 +143,17 @@ func (h *handlers) apply(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	httpx.JSON(w, http.StatusOK, st)
+	httpx.JSONTopSorted(w, http.StatusOK, st)
 }
 
 // previewList 对应前端 fetchDnsFilterPreview:GET ?url=&search=&action=&page=&pageSize=。
 // 只预览、不保存、不应用;地址和名单内容有问题 400,拉取失败 502。
 func (h *handlers) previewList(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
+	action := r.URL.Query().Get("action")
+	if action != "" && action != "all" && action != "allow" && action != "block" {
+		httpx.Error(w, http.StatusBadRequest, "无效的规则筛选类型")
+		return
+	}
 	if h.preview == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "名单预览不可用")
 		return
@@ -135,7 +161,12 @@ func (h *handlers) previewList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	u := strings.TrimSpace(q.Get("url"))
 	if u == "" {
-		httpx.Error(w, http.StatusBadRequest, "缺少 url 参数")
+		httpx.Error(w, http.StatusBadRequest, "请填写名单网址")
+		return
+	}
+	pu, perr := url.Parse(u)
+	if perr != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Hostname() == "" || pu.User != nil {
+		httpx.Error(w, http.StatusBadRequest, "名单地址必须是 HTTP / HTTPS 网址,且不能包含用户名或密码")
 		return
 	}
 	res, err := h.preview(r.Context(), dnsfilter.PreviewQuery{
@@ -149,11 +180,11 @@ func (h *handlers) previewList(w http.ResponseWriter, r *http.Request) {
 		case errors.As(err, &in):
 			httpx.Error(w, http.StatusBadRequest, in.Msg)
 		case errors.As(err, &fe):
-			httpx.Error(w, http.StatusBadGateway, fe.Msg)
+			httpx.Error(w, http.StatusBadRequest, fe.Msg)
 		case errors.Is(err, dnsfilter.ErrNoRules), errors.Is(err, dnsfilter.ErrBinary), errors.Is(err, dnsfilter.ErrTooMany):
 			httpx.Error(w, http.StatusBadRequest, err.Error())
 		default:
-			httpx.Error(w, http.StatusBadRequest, "名单解析失败: "+err.Error())
+			httpx.Error(w, http.StatusBadRequest, err.Error())
 		}
 		return
 	}
@@ -170,14 +201,13 @@ func intParam(s string) int {
 }
 
 func (h *handlers) get(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if h.filter != nil {
 		st, err := h.filter.Status(r.Context())
 		if err != nil {
 			httpx.Error(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		httpx.JSON(w, http.StatusOK, st)
+		httpx.JSONTopSorted(w, http.StatusOK, st)
 		return
 	}
 	p, err := h.p.Get(r.Context())
@@ -185,13 +215,12 @@ func (h *handlers) get(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	httpx.JSON(w, http.StatusOK, dnsfilter.BuildStatus(dnsfilter.FromProfile(p)))
+	httpx.JSONTopSorted(w, http.StatusOK, dnsfilter.BuildStatus(dnsfilter.FromProfile(p)))
 }
 
 // put 校验后只改档案里的 dns.filter,别的档案内容不动;返回保存后的状态
 // (前端不读返回值,给出来方便调试)。校验不过 400,档案不变。
 func (h *handlers) put(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体太大或读取失败")
@@ -211,7 +240,8 @@ func (h *handlers) put(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "保存设置失败: "+err.Error())
 		return
 	}
-	httpx.JSON(w, http.StatusOK, dnsfilter.BuildStatus(dnsfilter.FromProfile(p)))
+	// 511 实测:PUT 成功只回 {"settings": ...}(不是完整 status)。
+	httpx.JSON(w, http.StatusOK, map[string]any{"settings": dnsfilter.FromProfile(p)})
 }
 
 // enabled 读「过滤是否启用」:有 Filter 时取它的状态,否则读档案。
@@ -229,14 +259,16 @@ func (h *handlers) enabled(ctx context.Context) (bool, error) {
 
 // records 对应前端 fetchDnsFilterRecords:GET ?search=&result=&page=&pageSize=。
 // 返回 dnsmasq 查询日志里最近的查询(新的在前),result 为 "" 是全部、"dnsmasq" 是 dnsmasq 自己答的(缓存和本地记录)、
-// 其余按 blocked / allowed / error / unknown / cached / local 精确匹配;每页最多 100 条。没有日志来源时回空页,不报错。
+// 其余按 blocked / allowed / error / unknown / cached / local 精确匹配;每页最多 1000 条,默认 20。没有日志来源时回空页,不报错。
 func (h *handlers) records(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	q := r.URL.Query()
 	size := intParam(q.Get("pageSize"))
 	if h.log == nil {
 		if size <= 0 {
 			size = 20
+		}
+		if size > 1000 {
+			size = 1000
 		}
 		httpx.JSON(w, http.StatusOK, dnsqlog.Page{Rows: []dnsqlog.Record{}, Page: 1, PageSize: size})
 		return
@@ -249,7 +281,6 @@ func (h *handlers) records(w http.ResponseWriter, r *http.Request) {
 // summary 对应前端 fetchDnsFilterSummary:最近 24 小时的查询数、拦截数、平均耗时、每小时曲线和热门域名。
 // enabled 是过滤开关;connected 是查询日志是否接上了(没接上时数字全是 0)。
 func (h *handlers) summary(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	enabled, err := h.enabled(r.Context())
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, err.Error())
@@ -266,9 +297,10 @@ func (h *handlers) summary(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s = dnsqlog.New().Summarize(now())
 	}
-	httpx.JSON(w, http.StatusOK, struct {
-		Enabled   bool `json:"enabled"`
-		Connected bool `json:"connected"`
-		dnsqlog.Summary
-	}{enabled, connected, s})
+	// 511 顶层按字典序输出，但 hourly / topDomains 内层保持结构体字段顺序。
+	httpx.JSON(w, http.StatusOK, map[string]any{
+		"enabled": enabled, "connected": connected,
+		"queries": s.Queries, "blocked": s.Blocked, "averageMs": s.AverageMs,
+		"elapsed": s.Elapsed, "timed": s.Timed, "hourly": s.Hourly, "topDomains": s.TopDomains,
+	})
 }

@@ -4,10 +4,14 @@
 package penetration
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/dnsdiag"
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
 	"github.com/timeflysoon/Open-Box/backend/internal/penetration"
 )
@@ -30,12 +34,32 @@ func Register(mux *http.ServeMux, d Deps) {
 
 type handlers struct{ s Service }
 
-func (h *handlers) query(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	var in struct {
-		Target string `json:"target"`
+// decodeBody 按 511 的口径解请求体:空体当空对象;坏 JSON 回 {"message":"<Go 解码错误>"}。
+func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpx.Message(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return false
+		}
+		httpx.Message(w, http.StatusBadRequest, err.Error())
+		return false
 	}
-	if !httpx.DecodeJSON(w, r, &in, maxBody) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return true
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		// 511 实测:坏 JSON 回 Go json.Unmarshal 原文(unexpected end of JSON input 等)。
+		httpx.Message(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
+}
+
+func (h *handlers) query(w http.ResponseWriter, r *http.Request) {
+	var in dnsdiag.PredictRouteInput
+	if !decodeBody(w, r, &in) {
 		return
 	}
 	res, err := h.s.Query(r.Context(), in.Target)
@@ -43,13 +67,14 @@ func (h *handlers) query(w http.ResponseWriter, r *http.Request) {
 		var ie *penetration.InputError
 		switch {
 		case errors.As(err, &ie):
-			httpx.Error(w, http.StatusBadRequest, ie.Msg)
+			httpx.Message(w, http.StatusBadRequest, ie.Msg)
 		case r.Context().Err() != nil:
-			httpx.Error(w, http.StatusServiceUnavailable, "查询已取消")
+			httpx.Message(w, http.StatusServiceUnavailable, "查询已取消")
 		default:
-			httpx.Error(w, http.StatusInternalServerError, "分流推算失败: "+err.Error())
+			httpx.Message(w, http.StatusInternalServerError, "分流推算失败: "+err.Error())
 		}
 		return
 	}
-	httpx.JSON(w, http.StatusOK, res)
+	// 511:顶层与嵌套对象按字典序输出(assumed,chain,dns,finalOutbound,firstLayer,matched,owner,resolved)。
+	httpx.JSONSorted(w, http.StatusOK, res)
 }

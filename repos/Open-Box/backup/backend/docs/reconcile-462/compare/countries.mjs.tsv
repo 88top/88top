@@ -1,0 +1,11 @@
+file	line	kind	symbol	status	main_location	v511_behavior	evidence	strength	exception
+countries.mjs	6	export	COUNTRY_CATALOG	一致（本轮补齐）	backend/internal/subs/countries.go；rename.go	52 国目录、歧义词过滤、CN 最后，服务端兜底已补齐	测试通过	行为测试	
+countries.mjs	7	constant	HK entry	一致（9 国内）	rename.go:40	HK 词表一致	代码对照	代码对照	
+countries.mjs	12	constant	US entry	一致（9 国内）	rename.go:39	US 词表一致	代码对照	代码对照	
+countries.mjs	22	constant	MY/TH/ID entries	一致（本轮补齐）	backend/internal/subs/countries.go；rename.go	52 国目录、歧义词过滤、CN 最后，服务端兜底已补齐	测试通过	行为测试	
+countries.mjs	28	constant	CN entry	一致（9 国内）	rename.go:47-48	CN 排最后	代码对照	代码对照	
+countries.mjs	58	constant	NZ entry (last)	一致（本轮补齐）	backend/internal/subs/countries.go；rename.go	52 国目录、歧义词过滤、CN 最后，服务端兜底已补齐	测试通过	行为测试	
+countries.mjs	65	constant	AMBIGUOUS	一致（本轮补齐）	backend/internal/subs/countries.go；rename.go	52 国目录、歧义词过滤、CN 最后，服务端兜底已补齐	测试通过	行为测试	
+countries.mjs	69	export	FALLBACK_REGION_DICT	一致（本轮补齐）	backend/internal/subs/countries.go；rename.go	52 国目录、歧义词过滤、CN 最后，服务端兜底已补齐	测试通过	行为测试	
+countries.mjs	70	function	map catalog	一致（本轮补齐）	backend/internal/subs/countries.go；rename.go	52 国目录、歧义词过滤、CN 最后，服务端兜底已补齐	测试通过	行为测试	
+countries.mjs	71	branch	filter keywords.length > 0	一致（本轮补齐）	backend/internal/subs/countries.go；rename.go	52 国目录、歧义词过滤、CN 最后，服务端兜底已补齐	测试通过	行为测试	

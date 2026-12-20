@@ -201,12 +201,12 @@ func TestStatusProbesThroughputAndBacklog(t *testing.T) {
 	}
 }
 
-// 吞吐按最近窗口内的完成次数折算;没有样本时返回 nil 而不是 0。
+// 吞吐按最近窗口内的完成次数折算;没有样本时吞吐返回 nil,积压按 511 返回 0。
 func TestManagerProbeSampling(t *testing.T) {
 	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
 	m := NewManager(Options{Kernel: &noopKernel{}, Now: func() time.Time { return now }})
-	if m.ProbeThroughput() != nil || m.ProbeBacklog() != nil {
-		t.Fatal("没有样本时不该有值")
+	if m.ProbeThroughput() != nil || m.ProbeBacklog() == nil || *m.ProbeBacklog() != 0 {
+		t.Fatal("没有样本时吞吐为空、积压为 0")
 	}
 	for i := 0; i < 10; i++ {
 		m.recordProbeDone()
@@ -220,10 +220,10 @@ func TestManagerProbeSampling(t *testing.T) {
 	if b := m.ProbeBacklog(); b == nil || *b != 2500 {
 		t.Fatalf("积压应为 2500ms: %v", b)
 	}
-	// 积压样本超过 1 分钟自动作废
+	// 积压样本超过 1 分钟自动作废,回到 0
 	now = now.Add(2 * time.Minute)
-	if m.ProbeBacklog() != nil {
-		t.Fatal("过期积压应返回 nil")
+	if b := m.ProbeBacklog(); b == nil || *b != 0 {
+		t.Fatal("过期积压应回到 0")
 	}
 }
 
@@ -231,7 +231,12 @@ func TestManagerProbeSampling(t *testing.T) {
 type noopKernel struct{}
 
 func (noopKernel) Selected(context.Context) (map[string]string, error) { return nil, nil }
-func (noopKernel) Delay(context.Context, string, string, time.Duration) (time.Duration, error) {
-	return 0, nil
+func (noopKernel) Proxies(context.Context) (map[string]ProxyState, error) {
+	return map[string]ProxyState{}, nil
 }
-func (noopKernel) Select(context.Context, string, string) error { return nil }
+func (noopKernel) Delay(context.Context, string, DelayOptions) DelayResult {
+	ok := true
+	return DelayResult{OK: &ok}
+}
+func (noopKernel) Reselect(context.Context, string, string, time.Duration, string) bool { return true }
+func (noopKernel) Select(context.Context, string, string) error                         { return nil }

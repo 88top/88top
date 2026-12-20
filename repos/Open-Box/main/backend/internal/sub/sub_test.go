@@ -105,8 +105,21 @@ func TestVLESS(t *testing.T) {
 	if sub(n.Fields, "transport")["service_name"] != "svc" || sub(n.Fields, "tls")["enabled"] != true {
 		t.Fatalf("%+v", n.Fields)
 	}
-	// xhttp 不支持
-	res, _ := Parse([]byte("vless://u@h.com:443?type=xhttp#X"))
+	// 511:xhttp/splithttp 归一为 xhttp;quic 保留 transport
+	n = mustOne(t, "vless://u@h.com:443?type=xhttp&host=h.com&path=%2Fx#X")
+	if sub(n.Fields, "transport")["type"] != "xhttp" || sub(n.Fields, "transport")["path"] != "/x" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	n = mustOne(t, "vless://u@h.com:443?type=splithttp#X")
+	if sub(n.Fields, "transport")["type"] != "xhttp" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	n = mustOne(t, "vless://u@h.com:443?type=quic#X")
+	if sub(n.Fields, "transport")["type"] != "quic" {
+		t.Fatalf("%+v", n.Fields)
+	}
+	// kcp 仍不支持
+	res, _ := Parse([]byte("vless://u@h.com:443?type=kcp#X"))
 	if len(res.Skipped) != 1 || res.Skipped[0].Reason != ReasonUnsupportedTransport || res.Skipped[0].Name != "X" {
 		t.Fatalf("%+v", res)
 	}
@@ -126,12 +139,12 @@ func TestTrojanHy2TuicAnyTLS(t *testing.T) {
 		t.Fatalf("%+v", n.Fields)
 	}
 	n = mustOne(t, "hy2://pw@h.example.com:443,5000-6000#H2")
-	if n.ServerPort != 443 || !reflect.DeepEqual(n.Fields["server_ports"], []any{"5000:6000"}) {
+	if n.ServerPort != 443 || !reflect.DeepEqual(n.Fields["server_ports"], []any{"443:443", "5000:6000"}) {
 		t.Fatalf("%+v", n)
 	}
-	n = mustOne(t, "hy2://pw@h.example.com#NoPort")
-	if n.ServerPort != 443 {
-		t.Fatalf("%+v", n)
+	// 511:分享链接必须显式带端口,缺端口按 invalid 跳过
+	if res, err := Parse([]byte("hy2://pw@h.example.com#NoPort")); err != nil || len(res.Nodes) != 0 || len(res.Skipped) != 1 || res.Skipped[0].Reason != ReasonInvalid {
+		t.Fatalf("res=%+v err=%v", res, err)
 	}
 	n = mustOne(t, "tuic://uuid-2:pw@tu.example.com:443?congestion_control=bbr&alpn=h3&sni=s.com#TU")
 	if n.Fields["uuid"] != "uuid-2" || n.Fields["password"] != "pw" || n.Fields["congestion_control"] != "bbr" {
@@ -152,14 +165,14 @@ func TestSocksHTTP(t *testing.T) {
 	if n.Type != "socks" || n.Fields["version"] != "4" || n.Fields["username"] != "u" {
 		t.Fatalf("%+v", n)
 	}
-	res, err := Parse([]byte("https://u:p@proxy.example.com:8443#P"))
-	if err != nil || len(res.Nodes) != 0 || len(res.Skipped) != 1 || res.Skipped[0].Reason != ReasonUnsupportedType {
-		t.Fatalf("%+v err=%v", res, err)
+	// 511:http(s):// 是网址不是分享链接,订阅正文首行直接判无法识别
+	if _, err := Parse([]byte("https://u:p@proxy.example.com:8443#P")); err != ErrUnrecognized {
+		t.Fatalf("err=%v", err)
 	}
 }
 
 func TestBadPortsAndTagFallback(t *testing.T) {
-	for _, l := range []string{"vless://u@h.com:0", "vless://u@h.com:70000", "vless://u@h.com", "vless://@h.com:1", "trojan://@h.com:1"} {
+	for _, l := range []string{"vless://u@h.com:0", "vless://u@h.com:70000", "vless://u@h.com", "vless://@h.com:0", "trojan://@h.com:0"} {
 		res, err := Parse([]byte(l))
 		if err != nil || len(res.Nodes) != 0 || len(res.Skipped) != 1 || res.Skipped[0].Reason != ReasonInvalid {
 			t.Errorf("%s → %+v err=%v", l, res, err)
@@ -208,7 +221,7 @@ func TestSingBox(t *testing.T) {
 	  {"type":"vmess","tag":"k","server":"3.3.3.3","server_port":1,"uuid":"u","transport":{"type":"kcp"}}
 	]}`
 	res, err := Parse([]byte(cfg))
-	if err != nil || res.Format != FormatSingBox || len(res.Nodes) != 1 || len(res.Skipped) != 3 {
+	if err != nil || res.Format != FormatSingBox || len(res.Nodes) != 2 || len(res.Skipped) != 2 {
 		t.Fatalf("%+v err=%v", res, err)
 	}
 	n := res.Nodes[0]

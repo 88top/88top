@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	defaultLimit = 50
-	maxLimit     = 500
+	defaultLimit = 100
+	maxLimit     = 100
 )
 
 // Deps 是本分组的依赖。
@@ -27,13 +27,18 @@ func Register(mux *http.ServeMux, d Deps) {
 	mux.HandleFunc("/api/openbox/policies/entries", httpx.Methods(map[string]http.HandlerFunc{http.MethodGet: h.entries}))
 }
 
-func intParam(r *http.Request, k string, def, min, max int) int {
+func offsetParam(r *http.Request, k string) int {
 	n, err := strconv.Atoi(r.URL.Query().Get(k))
-	if err != nil {
-		return def
+	if err != nil || n < 0 {
+		return 0
 	}
-	if n < min {
-		return min
+	return n
+}
+
+func limitParam(r *http.Request, k string, def, max int) int {
+	n, err := strconv.Atoi(r.URL.Query().Get(k))
+	if err != nil || n <= 0 {
+		return def
 	}
 	if n > max {
 		return max
@@ -42,21 +47,15 @@ func intParam(r *http.Request, k string, def, min, max int) int {
 }
 
 func (h *handlers) entries(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	qs := r.URL.Query()
-	dir := qs.Get("dir")
-	if dir != "" && dir != "asc" && dir != "desc" {
-		httpx.Error(w, http.StatusBadRequest, "dir 只能是 asc 或 desc")
-		return
-	}
 	res, err := h.e.Query(r.Context(), policyentries.Query{
 		Name:   qs.Get("name"),
 		Tab:    qs.Get("tab"),
 		Q:      qs.Get("q"),
 		Sort:   qs.Get("sort"),
-		Desc:   dir == "desc",
-		Offset: intParam(r, "offset", 0, 0, 1<<30),
-		Limit:  intParam(r, "limit", defaultLimit, 1, maxLimit),
+		Desc:   qs.Get("dir") == "desc",
+		Offset: offsetParam(r, "offset"),
+		Limit:  limitParam(r, "limit", defaultLimit, maxLimit),
 	})
 	if err != nil {
 		var in *policyentries.InputError
@@ -64,19 +63,24 @@ func (h *handlers) entries(w http.ResponseWriter, r *http.Request) {
 		var ce *core.CoreError
 		switch {
 		case errors.As(err, &in):
-			httpx.Error(w, http.StatusBadRequest, in.Msg)
+			httpx.Message(w, http.StatusBadRequest, in.Msg)
 		case errors.As(err, &nf):
-			httpx.Error(w, http.StatusNotFound, nf.Error())
+			httpx.Message(w, http.StatusNotFound, nf.Error())
 		case errors.Is(err, policyentries.ErrCoreUnavailable):
-			httpx.Error(w, http.StatusServiceUnavailable, err.Error())
+			httpx.Message(w, http.StatusServiceUnavailable, err.Error())
 		case errors.As(err, &ce):
-			httpx.Error(w, http.StatusBadRequest, "站点集无法处理:"+ce.Message)
+			httpx.Message(w, http.StatusBadRequest, "站点集无法处理:"+ce.Message)
 		case errors.Is(err, r.Context().Err()) && r.Context().Err() != nil:
-			httpx.Error(w, http.StatusGatewayTimeout, "请求已取消或超时")
+			httpx.Message(w, http.StatusGatewayTimeout, "请求已取消或超时")
 		default:
-			httpx.Error(w, http.StatusInternalServerError, "读取站点集条目失败: "+err.Error())
+			httpx.Message(w, http.StatusInternalServerError, "读取站点集条目失败: "+err.Error())
 		}
 		return
 	}
-	httpx.JSON(w, http.StatusOK, res)
+	// 511 顶层按字典序输出；counts / entries 行保持结构体字段序（all,domain,ip / type,family,content,source）。
+	httpx.JSON(w, http.StatusOK, map[string]any{
+		"name": res.Name, "fallback": res.Fallback, "counts": res.Counts,
+		"total": res.Total, "matched": res.Matched, "offset": res.Offset, "limit": res.Limit,
+		"hasMore": res.HasMore, "entries": res.Entries, "missing": res.Missing,
+	})
 }

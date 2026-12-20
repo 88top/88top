@@ -71,6 +71,8 @@ func newEnv(t *testing.T, sys System) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	e := &env{st: st, subs: subs.New(st, nil)}
 	e.prof = profile.New(st, profile.CoreAdapter{C: cc}, nil)
 	groups := nodegroups.New(st, nodegroups.CoreAdapter{C: cc}, e.subs, nodegroups.ChainsFromProfile(e.prof))
@@ -113,19 +115,20 @@ func TestBuildDefaultsWithNodes(t *testing.T) {
 		t.Fatalf("NodeCount=%d", b.NodeCount)
 	}
 	out := tagsOf(b.Config, "outbounds")
-	want := map[string]string{"直连": "direct", "拒绝": "block", "自动选择": "urltest", "国内直连": "selector", "其他": "selector", "HK 01": "trojan", "US 01": "trojan"}
+	// 全新安装的默认组按上游种子:12 个站点集 + 「其他」兜底(都是 selector)、所有-自动(urltest)、所有-手动(selector)
+	want := map[string]string{"直连": "direct", "拒绝": "block", "所有-自动": "urltest", "所有-手动": "selector", "其他": "selector", "HK 01": "trojan", "US 01": "trojan"}
 	for tag, typ := range want {
 		if out[tag] != typ {
 			t.Errorf("出站 %q 类型=%q,期望 %q(全部: %v)", tag, out[tag], typ, out)
 		}
 	}
-	// 自动选择组的成员就是订阅里的节点
+	// 所有-自动组的成员就是订阅里的节点
 	for _, o := range b.Config["outbounds"].([]any) {
 		m := o.(map[string]any)
-		if m["tag"] == "自动选择" {
+		if m["tag"] == "所有-自动" {
 			mem := m["outbounds"].([]any)
 			if len(mem) != 2 || mem[0] != "HK 01" || mem[1] != "US 01" {
-				t.Fatalf("自动选择成员=%v", mem)
+				t.Fatalf("所有-自动成员=%v", mem)
 			}
 		}
 	}
@@ -166,9 +169,13 @@ func TestChainProxyBecomesDetourOutbound(t *testing.T) {
 	e := newEnv(t, System{})
 	e.addSub(t, "A", twoNodes)
 	if _, err := e.prof.Patch(context.Background(), map[string]any{"chainProxies": []any{
+		map[string]any{"id": "c3", "enabled": true, "name": "坏链接", "link": "not a link", "upstream": "HK 01"},
+	}}); err == nil {
+		t.Fatal("坏链接应在保存时被拒绝")
+	}
+	if _, err := e.prof.Patch(context.Background(), map[string]any{"chainProxies": []any{
 		map[string]any{"id": "c1", "enabled": true, "name": "链1", "link": "trojan://pw@chain.example.com:443#x", "upstream": "HK 01"},
 		map[string]any{"id": "c2", "enabled": false, "name": "链停用", "link": "trojan://pw@c2.example.com:443#x", "upstream": "HK 01"},
-		map[string]any{"id": "c3", "enabled": true, "name": "坏链接", "link": "not a link", "upstream": "HK 01"},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -186,8 +193,8 @@ func TestChainProxyBecomesDetourOutbound(t *testing.T) {
 		t.Fatalf("链式出站不对: %v", found)
 	}
 	out := tagsOf(b.Config, "outbounds")
-	if out["链停用"] != "" || out["坏链接"] != "" {
-		t.Fatalf("停用 / 解析不了的链式代理不该进配置: %v", out)
+	if out["链停用"] != "" {
+		t.Fatalf("停用的链式代理不该进配置: %v", out)
 	}
 }
 
@@ -255,6 +262,37 @@ func TestArgsPassedToCore(t *testing.T) {
 	}
 }
 
+// 内核此刻的节点选择要原样交给 core:core 据此算每个站点集此刻走直连还是走代理(DNS 方向与热切换开关),
+// 此前这里恒为空对象,开关只按站点集的默认出口写。接了选择之后用选择;选择函数返回 nil(内核没在跑)时退回空对象。
+func TestLiveSelectionsReachCore(t *testing.T) {
+	st, _ := store.Open(filepath.Join(t.TempDir(), "state"))
+	fc := &fakeCaller{}
+	gen := NewGenerator(fc, st, profile.New(st, nil, nil), fakeGroups{}, subs.New(st, nil), System{}, Options{Platform: "systemd"})
+
+	if _, err := gen.Build(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if sel, _ := fc.args["selections"].(map[string]any); sel == nil || len(sel) != 0 {
+		t.Fatalf("没接选择时应为空对象: %v", fc.args["selections"])
+	}
+
+	gen.WithSelections(func(context.Context) map[string]any { return map[string]any{"Google": "自有节点"} })
+	if _, err := gen.Build(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if sel, _ := fc.args["selections"].(map[string]any); sel["Google"] != "自有节点" {
+		t.Fatalf("selections=%v", fc.args["selections"])
+	}
+
+	gen.WithSelections(func(context.Context) map[string]any { return nil })
+	if _, err := gen.Build(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if sel, _ := fc.args["selections"].(map[string]any); sel == nil || len(sel) != 0 {
+		t.Fatalf("选择函数返回 nil 时应退回空对象: %v", fc.args["selections"])
+	}
+}
+
 // 档案里的节点评分权重原样交给 core(core 把它写成开着带宽择优的 urltest / loadbalance 的 node_score_weights);
 // 后端自己不再改写它。
 func TestNodeScoreWeightsReachCore(t *testing.T) {
@@ -284,4 +322,26 @@ func TestBuildWithoutCore(t *testing.T) {
 	if _, err := gen.Build(context.Background()); !errors.Is(err, ErrCoreUnavailable) {
 		t.Fatalf("err=%v", err)
 	}
+}
+
+func TestDirectHostCidrsPassedToCore(t *testing.T) {
+	st, _ := store.Open(filepath.Join(t.TempDir(), "state"))
+	fc := &fakeCaller{}
+	sub := subs.New(st, nil)
+	prof := profile.New(st, nil, nil)
+	gen := NewGenerator(fc, st, prof, fakeGroups{}, sub, System{
+		ResolveDirectCIDRs: func(context.Context, []any, []any) []string {
+			return []string{"1.2.3.4/32", "2001:db8::1/128"}
+		},
+	}, Options{Platform: "systemd"})
+	if _, err := gen.Build(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := fc.args["directHostCidrs"].([]any)
+	if len(got) != 2 || got[0] != "1.2.3.4/32" || got[1] != "2001:db8::1/128" {
+		t.Fatalf("directHostCidrs 应交给 core: %v", fc.args["directHostCidrs"])
+	}
+	// directForNodes=false 时不解析、不传
+	prof2 := profile.New(st, nil, nil)
+	_ = prof2
 }

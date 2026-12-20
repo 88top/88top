@@ -71,9 +71,9 @@ func TestEntriesPagingFilterAndShape(t *testing.T) {
 	if m["total"] != float64(120) || m["matched"] != float64(10) || len(m["entries"].([]any)) != 10 {
 		t.Fatalf("%v", m)
 	}
-	// limit 夹到 [1, 500],offset 夹到命中数以内
+	// limit 夹到 [1, 500]，offset 原样回显、仅切片按边界截断
 	_, m = get(h, "GET", "/api/openbox/rulesets/entries?tag=geosite-cn&limit=99999&offset=9999")
-	if m["limit"] != float64(maxLimit) || m["offset"] != float64(120) || len(m["entries"].([]any)) != 0 {
+	if m["limit"] != float64(maxLimit) || m["offset"] != float64(9999) || len(m["entries"].([]any)) != 0 {
 		t.Fatalf("%v", m)
 	}
 	// 前端用 limit=1 取总数
@@ -123,10 +123,10 @@ func TestEntriesErrors(t *testing.T) {
 		code  int
 		want  string // 错误文案里应有的片段
 	}{
-		{"", 400, "tag"},
-		{"?tag=", 400, "tag"},
-		{"?tag=%20%20", 400, "tag"},
-		{"?tag=geosite-bad", 400, "分类名不合法"},
+		{"", 400, "不合法的规则集名"},
+		{"?tag=", 400, "不合法的规则集名"},
+		{"?tag=%20%20", 400, "不合法的规则集名"},
+		{"?tag=geosite-bad", 400, "不合法的规则集名"},
 		{"?tag=geosite-missing", 404, "geosite-missing"},
 		{"?tag=geosite-nolib", 503, "规则库目录"},
 		{"?tag=geosite-nosb", 503, "sing-box"},
@@ -136,7 +136,7 @@ func TestEntriesErrors(t *testing.T) {
 	}
 	for _, c := range cases {
 		code, m := get(h, "GET", "/api/openbox/rulesets/entries"+c.query)
-		msg, _ := m["error"].(string)
+		msg, _ := m["message"].(string)
 		if code != c.code || !strings.Contains(msg, c.want) {
 			t.Errorf("%q: %d %v,想要 %d 且含 %q", c.query, code, m, c.code, c.want)
 		}
@@ -149,7 +149,7 @@ func TestEntriesErrors(t *testing.T) {
 			t.Fatalf("空 tag 不该走到规则库: %q", g.asked)
 		}
 	}
-	if code, _ := get(h, "POST", "/api/openbox/rulesets/entries?tag=geosite-cn"); code != http.StatusMethodNotAllowed {
+	if code, _ := get(h, "POST", "/api/openbox/rulesets/entries?tag=geosite-cn"); code != http.StatusNotFound {
 		t.Fatalf("entries 只收 GET: %d", code)
 	}
 }

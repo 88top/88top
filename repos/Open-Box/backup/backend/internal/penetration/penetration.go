@@ -8,7 +8,7 @@
 // 域名目标:终端自己解析后按真实地址连进内核、内核再嗅探出域名,所以连接同时带域名和目的 IP;推算按「第一个真实 IPv4(没有就第一个 IPv6)」
 // 当目的 IP,去比不带「连接没有域名」前提的 IP 规则(私网直连、节点服务器直连、内核占位段等)。解析到的是占位地址(fake-ip)、
 // 解析失败时没有目的 IP,IP 条件仍记成前提。
-// 还没做:preMatch、firstLayer(这些要内核侧的部署元数据),不在范围内;见 STATUS.md。
+// firstLayer / preMatch 从已部署配置和档案推算(拿不到就不带),与前端 dist 的契约对齐;见 STATUS.md。
 package penetration
 
 import (
@@ -31,8 +31,9 @@ func (e *InputError) Error() string { return e.Msg }
 var targetPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 
 // DNSPredictor 预测域名的 DNS 走向(*routetest.DNSPredictor 满足)。
+// 用 PredictPlain:「规则路由」不带 runtimeChain / runtimeLeaf(上游 v0.1.511 的 penetration 响应里没有这两个键)。
 type DNSPredictor interface {
-	Predict(ctx context.Context, domain string) (*dnsdecide.Decision, error)
+	PredictPlain(ctx context.Context, domain string) (*dnsdecide.Decision, error)
 }
 
 // Resolver 向内核的 DNS 入站解析一个域名(*routetest.Service 满足):返回答案里有没有占位地址(fake-ip)、
@@ -52,11 +53,22 @@ type Service struct {
 	Resolver Resolver
 	// Proxies 读内核的代理列表;nil 或返回 error 时线路写 chainError。
 	Proxies func(ctx context.Context) ([]singbox.KernelProxy, error)
+	// Mihomo 报告当前内核是不是 mihomo;nil = 按不是处理。
+	// 只有 mihomo 把内置出站叫 DIRECT / REJECT(配置里用的是用户给的名字,上游的推算结果里显示的也是后者)。
+	Mihomo func(ctx context.Context) bool
+	// Builtin 返回内置直连 / 拒绝在配置里的名字;nil 或读不到 = 链里原样保留内核的名字。
+	Builtin func(ctx context.Context) (direct, block string)
 	// Stale 报告「内核还在跑旧的分流配置」;nil = 否。
 	Stale func(ctx context.Context) bool
 	// CustomName 返回前置自定义分流(固定置顶那一条)的名字。只在命中的规则落在自定义分流那一段时才调用;
 	// nil 或返回空 = 不知道名字,这时不给 owner(不猜)。
 	CustomName func(ctx context.Context) string
+	// FirstLayer 返回部署时写下的那一层判定(config.meta.json 的 firstLayer,原样回传,见 MetaFirstLayer);nil = 响应不带这个字段。
+	FirstLayer func(ctx context.Context) map[string]any
+	// PreMatch 给这次查询的入口预判;nil = 响应不带这个字段,前端按 firstLayer 显示。
+	// 只有已部署配置里真有「首包预判放行」规则(不带出口的 bypass)时才会被调用——上游同样如此,
+	// 没有这类规则时入口那一步交给 firstLayer 的入口模式说。
+	PreMatch func(ctx context.Context, in PreMatchInput) *PreMatch
 }
 
 type Matched struct {
@@ -111,29 +123,25 @@ type Result struct {
 	ChainError    string                   `json:"chainError,omitempty"`
 	MatchError    string                   `json:"matchError,omitempty"`
 	RoutingStale  bool                     `json:"routingStale,omitempty"`
+	FirstLayer    map[string]any           `json:"firstLayer,omitempty"`
+	PreMatch      *PreMatch                `json:"preMatch,omitempty"`
 }
 
 // ParseTarget 校验并规范化目标:IP 字面量,或域名(小写、去掉末尾的点)。
 func ParseTarget(raw string) (routedecide.Target, error) {
 	t := strings.TrimSpace(raw)
 	if t == "" {
-		return routedecide.Target{}, &InputError{"请填写要查询的域名或 IP"}
+		return routedecide.Target{}, &InputError{"target is required"}
 	}
-	if len(t) > 253 || strings.HasPrefix(t, "-") || !targetPattern.MatchString(t) {
-		return routedecide.Target{}, &InputError{"目标只能是域名或 IP(字母、数字、点、冒号、短横线)"}
+	// 与 462/511 的 isValidPenetrationTarget 一致:只按字符集与不能以 "-" 开头校验,
+	// 不做严格的域名/IP 语法解析(a..b、host:80、超长串都由调用方按域名继续推算)。
+	if strings.HasPrefix(t, "-") || !targetPattern.MatchString(t) {
+		return routedecide.Target{}, &InputError{"target must be a valid domain or IP address"}
 	}
 	if a, err := netip.ParseAddr(t); err == nil {
 		return routedecide.Target{IP: a.Unmap()}, nil
 	}
-	if strings.Contains(t, ":") {
-		return routedecide.Target{}, &InputError{"不是合法的 IP 地址"}
-	}
 	t = strings.TrimSuffix(strings.ToLower(t), ".")
-	for _, label := range strings.Split(t, ".") {
-		if label == "" || len(label) > 63 {
-			return routedecide.Target{}, &InputError{"不是合法的域名"}
-		}
-	}
 	return routedecide.Target{Domain: t}, nil
 }
 
@@ -155,6 +163,7 @@ func (s *Service) Query(ctx context.Context, raw string) (*Result, error) {
 	var resolved *Resolved
 	if !t.IsIP() && s.Resolver != nil {
 		resolved = s.resolve(ctx, t.Domain)
+		t.FakeIP = resolved.FakeIP
 		if !resolved.FakeIP {
 			t.DestIP = pickDest(resolved.Addresses)
 		}
@@ -162,6 +171,26 @@ func (s *Service) Query(ctx context.Context, raw string) (*Result, error) {
 	d := routedecide.Decide(ctx, v, sets, t)
 
 	res := &Result{Chain: []string{}, Assumed: d.Assumed, PreResolve: d.PreResolve, Resolved: resolved}
+	if s.FirstLayer != nil {
+		res.FirstLayer = s.FirstLayer(ctx)
+	}
+	if s.PreMatch != nil && hasPreMatchRules(v.Rules) {
+		// 目标此刻的地址:IP 目标就是它自己;域名目标是这次解析出来的那个,拿到占位地址时为空
+		// (连接进内核后按域名找回目标,入口按 IP 分不出它是不是节点服务器)
+		targetIP := ""
+		fakeIP := false
+		if t.IsIP() {
+			targetIP = t.IP.String()
+		} else if resolved != nil {
+			fakeIP = resolved.FakeIP
+			if !resolved.FakeIP {
+				if a := pickDest(resolved.Addresses); a.IsValid() {
+					targetIP = a.String()
+				}
+			}
+		}
+		res.PreMatch = s.PreMatch(ctx, PreMatchInput{Rules: v.Rules, TargetIP: targetIP, FakeIP: fakeIP, Sets: sets})
+	}
 	if s.Stale != nil {
 		res.RoutingStale = s.Stale(ctx)
 	}
@@ -171,7 +200,7 @@ func (s *Service) Query(ctx context.Context, raw string) (*Result, error) {
 	case s.DNS == nil:
 		res.DNS = map[string]any{"error": "DNS 判定没有接入"}
 	default:
-		if dd, err := s.DNS.Predict(ctx, t.Domain); err != nil {
+		if dd, err := s.DNS.PredictPlain(ctx, t.Domain); err != nil {
 			res.DNS = map[string]any{"error": fmt.Sprintf("DNS 判定失败: %v", err)}
 		} else {
 			res.DNS = dd
@@ -189,7 +218,12 @@ func (s *Service) Query(ctx context.Context, raw string) (*Result, error) {
 		et := t
 		if d.ViaIP.IsValid() {
 			res.Matched.ViaIP = d.ViaIP.String()
-			et.IP = d.ViaIP // 靠地址命中的:条目里把 IP 条目也列出来
+		}
+		// 条目要把「域名」和「它解析出的地址」两个目标各自对上的条件都列出来(上游 v0.1.511 的 entries
+		// 就是这么列的):真机上查节点域名,内联的节点直连规则同时列出 domain 和 ip_cidr 两条。
+		// 拿到的只是占位地址(FakeIP)时不按地址列(上游同样只按域名)。
+		if !et.IP.IsValid() && t.DestIP.IsValid() {
+			et.IP = t.DestIP
 		}
 		if es, ok := sets.(EntrySets); ok {
 			all := collectEntries(ctx, es, d.Rule, et)
@@ -210,28 +244,56 @@ func (s *Service) Query(ctx context.Context, raw string) (*Result, error) {
 		res.Matched.OwnerName = res.Owner.Name
 	}
 
-	// 线路:从命中的出站(没命中是 final)出发,顺着内核当前选中的节点走到叶子;reject 没有线路
-	if d.Action == "reject" || d.Outbound == "" {
-		return res, nil
+	// 线路:从命中的出站(没命中是 final)出发,顺着内核当前选中的节点走到叶子;reject 没有线路。
+	// finalLeaf 是「这次推算结果的叶子」:没有线路(拒绝 / 没有出站)时为空,前提的 sameOutcome 一律 false。
+	var now map[string]string
+	var known map[string]bool
+	finalLeaf := ""
+	if d.Action != "reject" && d.Outbound != "" {
+		var perr error
+		now, known, perr = s.proxyState(ctx)
+		if perr != nil {
+			res.Chain = []string{d.Outbound}
+			res.ChainError = "读不到内核的代理列表,线路只到这一层: " + perr.Error()
+			finalLeaf = d.Outbound // 读不到内核状态:按名字比(上游 v0.1.462 的 api/penetration.mjs 同样处理)
+		} else {
+			res.Chain = s.chainNames(ctx, drill(d.Outbound, now, known))
+			// finalOutbound 是命中那条规则指向的出站(上游 v0.1.511 给的就是这一层,2026-12-11 真机核过:
+			// 百度 → 「国内」、谷歌 → 「Google」,不是链末尾的节点)。
+			policy := d.Outbound
+			res.FinalOutbound = &policy
+			finalLeaf = res.Chain[len(res.Chain)-1]
+		}
+	} else if len(res.Assumed) > 0 {
+		// 命中的是拒绝 / 没有出站:这次没有线路可走,但前提的叶子照样要按内核此刻的线路算
+		// (上游 v0.1.511 真机:命中拒绝时前提条目照样带 leaf)。读不到就按出站名比。
+		now, known, _ = s.proxyState(ctx)
 	}
-	now, known, perr := s.proxyState(ctx)
-	if perr != nil {
-		res.Chain = []string{d.Outbound}
-		res.ChainError = "读不到内核的代理列表,线路只到这一层: " + perr.Error()
-		return res, nil
-	}
-	res.Chain = drill(d.Outbound, now, known)
-	leaf := res.Chain[len(res.Chain)-1]
-	res.FinalOutbound = &leaf
+	// 每一条前提都要给 sameOutcome(上游 v0.1.462 的 api/penetration.mjs 就是这么写的,511 同一口径):
+	// 前端按它决定这条前提要不要提示——给不出就等于「有影响」,徽标会从「已推算」变成「按前提推算」。
+	// 命中的是拒绝 / 没有线路时也要标(真机:172.19.0.1 命中拒绝,上游的前提条目照样带 leaf 与 sameOutcome=false)。
+	//   - 前提是拒绝:和这次命中的结果一样(也命中拒绝)才算没影响;
+	//   - 前提没有出站:有影响;
+	//   - 其余:看它命中时的叶子是不是和这次结果的叶子同一个。
 	for i := range res.Assumed {
 		a := &res.Assumed[i]
-		if a.Outbound == "" {
-			continue
+		switch {
+		case a.Action == "reject":
+			same := res.Matched != nil && res.Matched.Action == "reject"
+			a.SameOutcome = &same
+		case a.Outbound == "":
+			same := false
+			a.SameOutcome = &same
+		default:
+			leaf := a.Outbound // 读不到内核代理列表时按名字比
+			if now != nil {
+				l := s.chainNames(ctx, drill(a.Outbound, now, known))
+				leaf = l[len(l)-1]
+			}
+			a.Leaf = leaf
+			same := finalLeaf != "" && leaf == finalLeaf
+			a.SameOutcome = &same
 		}
-		l := drill(a.Outbound, now, known)
-		a.Leaf = l[len(l)-1]
-		same := a.Leaf == leaf
-		a.SameOutcome = &same
 	}
 	return res, nil
 }
@@ -279,6 +341,32 @@ func (s *Service) proxyState(ctx context.Context) (now map[string]string, known 
 	return now, known, nil
 }
 
+// chainNames 把链路里的内置出站换成配置里的名字(只有 mihomo 才把内置直连 / 拒绝叫 DIRECT / REJECT)。
+func (s *Service) chainNames(ctx context.Context, chain []string) []string {
+	if s.Mihomo == nil || !s.Mihomo(ctx) || s.Builtin == nil {
+		return chain
+	}
+	direct, block := s.Builtin(ctx)
+	if direct == "" && block == "" {
+		return chain
+	}
+	out := make([]string, len(chain))
+	for i, n := range chain {
+		switch n {
+		case "DIRECT":
+			if direct != "" {
+				n = direct
+			}
+		case "REJECT", "REJECT-DROP":
+			if block != "" {
+				n = block
+			}
+		}
+		out[i] = n
+	}
+	return out
+}
+
 const maxChain = 8
 
 // drill 从 name 出发沿着「当前选中」往下走,最多 maxChain 层(防环)。选中的是内核代理列表里没有的叶子(内置直连等)也记进去。
@@ -297,9 +385,16 @@ func drill(name string, now map[string]string, known map[string]bool) []string {
 
 // ownerOf 判断命中的规则属于谁:先看是不是前置自定义分流(按它在配置里的位置认,见 inCustomSpan),
 // 再按内置规则的形状认(私网、NTP、节点站点、终端、内核占位段),出站是站点集分组的算站点集;
-// 认不出的不给,不猜。没有规则命中走 final = 内置的「其他」。customName 取前置自定义分流的名字(只在命中它时才调用)。
+// 认不出的不给,不猜。没有规则命中走 final:final 是站点集分组时算站点集,否则算内置的「其他」。
+// customName 取前置自定义分流的名字(只在命中它时才调用)。
 func ownerOf(d *routedecide.Decision, v *routedecide.View, customName func() string) *Owner {
 	if d.Index == nil {
+		// 没有规则命中、走 final。上游 v0.1.511 对 example.com(没命中任何规则、final = 「其他」)
+		// 给的是 {kind:"policy", name:"其他"}——2026-12-11 真机核过;main 原来一律给 builtin/other。
+		switch v.Types[d.Outbound] {
+		case "selector", "urltest", "loadbalance":
+			return &Owner{Kind: "policy", Name: d.Outbound}
+		}
 		return &Owner{Kind: "builtin", Name: "other"}
 	}
 	if inCustomSpan(v, *d.Index) {
@@ -324,6 +419,11 @@ func ownerOf(d *routedecide.Decision, v *routedecide.View, customName func() str
 		return &Owner{Kind: "builtin", Name: "clients"}
 	case d.Action == "reject" && hasKey(r, "ip_cidr"):
 		return &Owner{Kind: "builtin", Name: "kernel"}
+	// 内联后的节点直连(上游 v0.1.511 的推算规则表把节点地址直接写进规则,见 dnsdecide.InlineNodeDirect):
+	// 出站是内置直连、规则带 domain / domain_suffix / ip_cidr 的算「订阅和节点站点直连」
+	// (上游 engine/rule-owner.mjs 同一口径;真机:节点服务器域名 → {kind:"builtin", name:"nodes"})。
+	case v.Types[d.Outbound] == "direct" && (hasKey(r, "domain") || hasKey(r, "domain_suffix") || hasKey(r, "ip_cidr")):
+		return &Owner{Kind: "builtin", Name: "nodes"}
 	}
 	switch v.Types[d.Outbound] {
 	case "selector", "urltest", "loadbalance":
@@ -447,14 +547,18 @@ func collectEntries(ctx context.Context, es EntrySets, rule map[string]any, t ro
 		}
 	}
 	walk(rule)
+	// 规则集只列「让这条规则命中的那一份」:上游 v0.1.511 在命中后按 onlyTags:[命中的 tag] 展开,
+	// 真机上 www.tiktok.com 命中 {rule_set:["geosite-tiktok","geosite-tiktok@!cn"]} 只列 geosite-tiktok 一条
+	// (main 原来两份都列,多出一条)。
 	for _, tag := range tags {
 		es2, err := es.Entries(ctx, tag, t.Domain, t.IP)
-		if err != nil {
+		if err != nil || len(es2) == 0 {
 			continue
 		}
 		for _, e := range es2 {
 			add(Entry{Type: e.Type, Value: e.Value, Source: tag})
 		}
+		break
 	}
 	return out
 }

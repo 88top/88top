@@ -1,8 +1,14 @@
 package eu.darken.sdmse.corpsefinder.ui.settings
 
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
@@ -26,6 +32,7 @@ class CorpseFinderSettingsScreenTest : BaseComposeRobolectricTest() {
         state: CorpseFinderSettingsViewModel.State,
         onWatcherChanged: (Boolean) -> Unit = {},
         onWatcherBadgeClick: () -> Unit = {},
+        onWatcherAutoDeleteChanged: (Boolean) -> Unit = {},
         onFilterSdcardChanged: (Boolean) -> Unit = {},
         onIncludeRiskKeeperChanged: (Boolean) -> Unit = {},
         onHelp: () -> Unit = {},
@@ -36,6 +43,7 @@ class CorpseFinderSettingsScreenTest : BaseComposeRobolectricTest() {
                     state = state,
                     onWatcherChanged = onWatcherChanged,
                     onWatcherBadgeClick = onWatcherBadgeClick,
+                    onWatcherAutoDeleteChanged = onWatcherAutoDeleteChanged,
                     onFilterSdcardChanged = onFilterSdcardChanged,
                     onIncludeRiskKeeperChanged = onIncludeRiskKeeperChanged,
                     onHelp = onHelp,
@@ -80,10 +88,78 @@ class CorpseFinderSettingsScreenTest : BaseComposeRobolectricTest() {
         composeRule.onNode(isToggleable() and hasText("Automatic deletion")).assertIsNotEnabled()
 
         composeRule.onAllNodes(isToggleable() and hasText("Uninstall watcher")).assertCountEquals(0)
+        // The drawn switch shows the effective state, which TalkBack announces too.
+        composeRule.onNode(hasClickAction() and hasText("Uninstall watcher"))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Off"))
         composeRule.onNode(hasClickAction() and hasText("Uninstall watcher")).performClick()
 
         changed shouldBe null
         badgeClicks shouldBe 1
+    }
+
+    @Test
+    fun `automatic deletion announces off while the watcher is off, also with a stored on value`() {
+        composeRule.setSettingsScreen(
+            state = CorpseFinderSettingsViewModel.State(
+                isPro = true,
+                isWatcherEnabled = false,
+                isWatcherAutoDeleteEnabled = true,
+            ),
+        )
+
+        composeRule.onNode(isToggleable() and hasText("Automatic deletion"))
+            .assertIsNotEnabled()
+            .assertIsOff()
+    }
+
+    @Test
+    fun `automatic deletion announces off while the watcher is locked without Pro`() {
+        composeRule.setSettingsScreen(
+            state = CorpseFinderSettingsViewModel.State(
+                isPro = false,
+                isWatcherEnabled = true,
+                isWatcherAutoDeleteEnabled = true,
+            ),
+        )
+
+        composeRule.onNode(isToggleable() and hasText("Automatic deletion"))
+            .assertIsNotEnabled()
+            .assertIsOff()
+    }
+
+    @Test
+    fun `automatic deletion announces on while the watcher runs`() {
+        composeRule.setSettingsScreen(
+            state = CorpseFinderSettingsViewModel.State(
+                isPro = true,
+                isWatcherEnabled = true,
+                isWatcherAutoDeleteEnabled = true,
+            ),
+        )
+
+        composeRule.onNode(isToggleable() and hasText("Automatic deletion"))
+            .assertIsEnabled()
+            .assertIsOn()
+    }
+
+    @Test
+    fun `automatic deletion stored off toggles on while the watcher runs`() {
+        var changed: Boolean? = null
+        composeRule.setSettingsScreen(
+            state = CorpseFinderSettingsViewModel.State(
+                isPro = true,
+                isWatcherEnabled = true,
+                isWatcherAutoDeleteEnabled = false,
+            ),
+            onWatcherAutoDeleteChanged = { changed = it },
+        )
+
+        composeRule.onNode(isToggleable() and hasText("Automatic deletion"))
+            .assertIsEnabled()
+            .assertIsOff()
+            .performClick()
+
+        assertEquals(true, changed)
     }
 
     @Test

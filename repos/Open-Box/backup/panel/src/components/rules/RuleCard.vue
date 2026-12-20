@@ -96,6 +96,7 @@
       <div class="border-base-content/15 border-b"></div>
       <ProxyGroup
         :name="selected"
+        compact-icon
         class="transparent-collapse"
       />
     </template>
@@ -111,13 +112,10 @@ import {
 } from '@/api'
 import HelpTrigger from '@/components/common/HelpTrigger.vue'
 import { useBounceOnVisible } from '@/composables/bouncein'
-import { NOT_CONNECTED } from '@/constant'
-import { getColorForLatency } from '@/helper'
 import { useTooltip } from '@/helper/tooltip'
 import { activeConnections } from '@/store/connections'
 import {
   getProxyRouteChain,
-  getLatencyByName,
   proxyGroupList,
   proxyMap,
 } from '@/store/proxies'

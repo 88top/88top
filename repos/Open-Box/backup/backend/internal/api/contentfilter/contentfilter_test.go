@@ -21,6 +21,8 @@ func newMux(t *testing.T) *http.ServeMux {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	svc := &cf.Service{
 		Store: st, Dir: filepath.Join(t.TempDir(), "cf"),
 		Fetch: func(_ context.Context, u string) ([]byte, error) {
@@ -32,6 +34,8 @@ func newMux(t *testing.T) *http.ServeMux {
 			}
 			return nil, &rulelist.FetchError{Msg: "无法连接"}
 		},
+		// 单测不依赖随包默认集(全新安装会自动铺那三份),这里当成「默认集为空」测接口本身。
+		Defaults: func() ([]cf.Default, error) { return nil, nil },
 	}
 	mux := http.NewServeMux()
 	Register(mux, Deps{Service: svc})
@@ -45,7 +49,8 @@ func call(t *testing.T, mux *http.ServeMux, method, path, body string) (int, map
 	mux.ServeHTTP(rec, req)
 	var m map[string]any
 	if rec.Body.Len() > 0 {
-		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+		// 路由层 404 是纯文本(上游 v0.1.509 同样如此),不是 JSON,不算失败
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil && !strings.HasPrefix(rec.Body.String(), "404 page not found") {
 			t.Fatalf("%s %s 响应不是 JSON: %q", method, path, rec.Body.String())
 		}
 	}
@@ -74,8 +79,14 @@ func TestFullFlow(t *testing.T) {
 	if s["enabled"] != true || s["ruleCount"] != float64(1) || s["scriptCount"] != float64(0) || s["arguments"].(map[string]any)["values"].(map[string]any)["h"] != "a.com" {
 		t.Fatalf("记录: %v", s)
 	}
-	if _, has := s["skipped"]; has {
-		t.Fatal("skipped 为 0 时不输出")
+	// 对齐 v0.1.509:skipped 是 0 也照样带出来(官方面板的返回就是这个形状)
+	if s["skipped"] != float64(0) {
+		t.Fatalf("skipped 应为 0: %v", s["skipped"])
+	}
+	for _, k := range []string{"sourceUrl", "hostnames", "arguments"} {
+		if _, has := s[k]; !has {
+			t.Fatalf("字段 %q 应始终存在: %v", k, s)
+		}
 	}
 
 	code, m = call(t, mux, "GET", "/api/openbox/content-filter/"+id+"/source", "")
@@ -89,40 +100,14 @@ func TestFullFlow(t *testing.T) {
 		t.Fatalf("停用: %d %v", code, m)
 	}
 
-	// 恢复默认(DESIGN 第 8 节):三份随包规则回来并启用,用户自己加的保留原样(这里是刚被停用的「甲」)
+	// 恢复默认:这个测试的默认集是空的(见 newMux),按 DESIGN 第 8 节 = 清空列表。
+	// 「随包默认三份与官方 v0.1.509 一致」在 internal/contentfilter/official509_test.go 里验。
 	code, m = call(t, mux, "POST", "/api/openbox/content-filter/restore-defaults", "")
-	if code != 200 {
-		t.Fatalf("恢复默认: %d %v", code, m)
+	if code != 200 || len(m["sets"].([]any)) != 0 {
+		t.Fatalf("默认集为空时恢复默认应清空列表: %d %v", code, m)
 	}
-	byID := map[string]map[string]any{}
-	for _, e := range m["sets"].([]any) {
-		set := e.(map[string]any)
-		byID[set["id"].(string)] = set
-	}
-	if len(byID) != 4 {
-		t.Fatalf("应是三份随包规则加用户自己的一份: %v", m)
-	}
-	for id, want := range map[string][2]string{
-		"2aec6f268d71d8f4": {"综合省流", "quantumultx"},
-		"7f19db176d8f1d7b": {"Youtube-Surge", "surge"},
-		"a08ac43e05eb8590": {"Youtube-补丁", "surge"},
-	} {
-		set := byID[id]
-		if set == nil || set["name"] != want[0] || set["dialect"] != want[1] || set["enabled"] != true {
-			t.Fatalf("随包规则 %s 应回来并启用: %v", id, set)
-		}
-	}
-	if mine := byID[id]; mine == nil || mine["name"] != "甲" || mine["enabled"] != false {
-		t.Fatalf("用户自己加的要保留原样(仍是停用): %v", mine)
-	}
-
-	code, m = call(t, mux, "DELETE", "/api/openbox/content-filter/"+id, "")
-	if code != 200 || len(m["sets"].([]any)) != 3 {
-		t.Fatalf("删除用户自己加的: %d %v", code, m)
-	}
-	code, _ = call(t, mux, "DELETE", "/api/openbox/content-filter/"+id, "")
-	if code != 404 {
-		t.Fatalf("已删除,再删应 404: %d", code)
+	if code, _ = call(t, mux, "DELETE", "/api/openbox/content-filter/"+id, ""); code != 200 {
+		t.Fatalf("已清空,再删应幂等 200: %d", code)
 	}
 }
 
@@ -135,21 +120,21 @@ func TestErrorStatuses(t *testing.T) {
 		{"没名字", "POST", "/api/openbox/content-filter", `{"dialect":"surge","text":"DOMAIN,a"}`, 400},
 		{"格式不认识", "POST", "/api/openbox/content-filter", `{"name":"a","dialect":"clash","text":"DOMAIN,a"}`, 400},
 		{"链接格式错(来自抓取层)", "POST", "/api/openbox/content-filter/preview", `{"dialect":"surge","sourceUrl":"https://x/bad"}`, 400},
-		{"抓取失败", "POST", "/api/openbox/content-filter/preview", `{"dialect":"surge","sourceUrl":"https://down/x"}`, 502},
+		{"抓取失败", "POST", "/api/openbox/content-filter/preview", `{"dialect":"surge","sourceUrl":"https://down/x"}`, 400},
 		{"JSON 坏了", "POST", "/api/openbox/content-filter", `{`, 400},
-		{"更新不存在的", "POST", "/api/openbox/content-filter", `{"id":"nope","name":"a","dialect":"surge","text":"DOMAIN,a"}`, 404},
-		{"缺 enabled", "PATCH", "/api/openbox/content-filter/x", `{}`, 400},
+		{"更新不存在的", "POST", "/api/openbox/content-filter", `{"id":"nope","name":"a","dialect":"surge","text":"DOMAIN,a"}`, 400},
+		{"缺 enabled(不存在 id)", "PATCH", "/api/openbox/content-filter/x", `{}`, 404},
 		{"启停不存在的", "PATCH", "/api/openbox/content-filter/x", `{"enabled":true}`, 404},
 		{"取不存在的文本", "GET", "/api/openbox/content-filter/x/source", "", 404},
-		{"方法不对", "PUT", "/api/openbox/content-filter", "", 405},
-		{"preview 不收 GET", "GET", "/api/openbox/content-filter/preview", "", 405},
+		{"方法不对", "PUT", "/api/openbox/content-filter", "", 404},
+		{"preview 不收 GET", "GET", "/api/openbox/content-filter/preview", "", 404},
 	}
 	for _, c := range cases {
 		code, m := call(t, mux, c.method, c.path, c.body)
 		if code != c.want {
 			t.Errorf("%s: 得到 %d %v,期望 %d", c.name, code, m, c.want)
 		}
-		if c.want >= 400 && c.want != 405 && m["error"] == nil {
+		if c.want >= 400 && c.want != 404 && m["error"] == nil {
 			t.Errorf("%s: 错误响应要带 error 字段: %v", c.name, m)
 		}
 	}

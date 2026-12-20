@@ -855,9 +855,20 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			if err := coreClient.CallInto(ctx, "emitOutbounds", []any{nodes}, &out); err != nil {
 				return nil, "", err
 			}
+			nodeTypes := make(map[string]string, len(nodes))
+			for _, n := range nodes {
+				nodeTypes[n.Tag] = n.Type
+			}
 			rej := make([]subs.NodeRejection, 0, len(out.Rejected))
+			addRej := func(tag, msg string) {
+				// 511:anytls 节点即使 tls 未开启也通过订阅校验(内核校验的 TLS required 不剔除)。
+				if nodeTypes[tag] == "anytls" && strings.Contains(msg, "TLS required") {
+					return
+				}
+				rej = append(rej, subs.NodeRejection{Tag: tag, Error: msg})
+			}
 			for _, r := range out.Rejected {
-				rej = append(rej, subs.NodeRejection{Tag: r.Tag, Error: r.Error})
+				addRej(r.Tag, r.Error)
 			}
 			ob := make([]any, 0, len(out.Outbounds))
 			for _, m := range out.Outbounds {
@@ -870,7 +881,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			cfgMap := map[string]any{"outbounds": ob, "endpoints": ep}
 			kr, unlocated := singbox.KernelRejectedNodes(ctx, cfg.SingBox, cfg.ConfigDir, cfgMap)
 			for _, r := range kr {
-				rej = append(rej, subs.NodeRejection{Tag: r.Tag, Error: r.Error})
+				addRej(r.Tag, r.Error)
 			}
 			return rej, unlocated, nil
 		})
@@ -1007,6 +1018,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 服务状态与订阅保存的返回都用这一份:在线更新排着 / 正在跑的一两秒里先把 nodes 按住,
 	// 别让右上角闪一下「要重启内核」(上游 createRestartPending 的 hotApplier.busy())。
 	pendingWatch := hotapply.PendingWatch{Base: applied, Busy: hotSvc.Busy}
+	// 511:基础设施类改动(dns.mode / DNS 基础设置 / TUN、监听或系统入口)不做在线热更新,
+	// 回 ok:false + reason + message(如「DNS 接管方式变化需要重新部署」),等用户重新部署。
+	hotSvc.Infra = func(ctx context.Context) (string, string) {
+		p, err := pendingWatch.Pending(ctx)
+		if err != nil || !p.Pending {
+			return "", ""
+		}
+		return singbox.InfraChange(p.Details)
+	}
 	serviceapi.Register(srv.Mux(), serviceapi.Deps{
 		Services:    svcCtl,
 		Conflicts:   conflictDetector,
@@ -1046,14 +1066,27 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		_, statErr := os.Stat(cfg.KernelConfigFile())
 		return running, statErr == nil
 	}
-	// 档案 PUT 触及 chainProxies / testUrl / testExpectedStatus / routing 时同步热更新并回带 applied(462/511)。
+	// 档案 PUT 的 applied 要带 pendingRestart.details(511):与 pendingRestart 同一判断,只是不丢明细。
+	pendingRestartDetails := func(ctx context.Context) (bool, []string, []string) {
+		if initKind == system.InitNone {
+			return false, nil, nil
+		}
+		if core, err := svcCtl.Status(ctx, cfg.CoreService); err != nil || !core.Running {
+			return false, nil, nil
+		}
+		if p, err := pendingWatch.Pending(ctx); err == nil && p.Pending {
+			return true, p.Reasons, p.Details
+		}
+		return false, nil, nil
+	}
+	// 511:档案 PUT 非空且触及会影响配置的键时,保存后带 applied(基础设施类回 ok:false + reason + message)。
 	profileapi.Register(srv.Mux(), profileapi.Deps{
 		Profile: profileSvc,
 		Apply: func(ctx context.Context) profileapi.ApplyResult {
 			r := hotSvc.RunNow(ctx)
-			return profileapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+			return profileapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message, Reason: r.Reason}
 		},
-		Pending: pendingRestart,
+		Pending: pendingRestartDetails,
 	})
 	// 列表接口要算「本订阅有多少节点还没进内核」:直接从**已部署的配置文件**解析出站 tag。
 	// 不用 KernelProxies(那个要问正在运行的内核的 Clash API,内核没在跑就读不到,而

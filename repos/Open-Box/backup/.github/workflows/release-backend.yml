@@ -3,17 +3,28 @@ name: Release (backend)
 # 自研后端的发布工作流(M6 第六节)。
 #
 # 上游自 v0.1.463 起闭源,只有编译后的 panel/dist。本仓库不再重新封装上游产物,而是自己构建:
-#   1. prepare  从 backend/packaging/versions.env 取上游号,拼出版本号 v0.1.<上游号>-main.<run_number>,
-#               并确认这个 tag 还没被用过(发布不可覆盖,重复跑请用 --version 指定新号)。
+#   1. prepare  版本号与官方错开:官方 v0.1.x,自研 v1.1.x,首个版本 v1.1.501,
+#               之后按远端已有的 v1.1.<N> 自动 +1。同时确认这个 tag 还没被用过
+#               (发布不可覆盖,重复跑请用 version 输入指定新号)。
 #   2. panel    在 panel/ 里 pnpm install --frozen-lockfile + pnpm build,产出 panel/dist(与架构无关,只做一次)。
 #   3. package  按 amd64 / arm64 各跑一次 backend/packaging/build-package.sh:
-#               后端、openbox-core、sing-box(补丁源码自己编)、Mihomo(同上)、panel/dist、
+#               后端、openbox-core、sing-box(上游源码包自己编)、Mihomo(同上)、panel/dist、
 #               同步来的 openwrt / debian、后端服务脚本 -> manifest.json + tar.gz + SHA256SUMS。
-#   4. release  把两个架构的包、合并后的 SHA256SUMS、install.sh / uninstall.sh 附到**草稿**发布上。
-#               草稿对 update 的 check 不可见,所以没手动点发布前用户不会被推送升级。
+#   4. release  把两个架构的包、合并后的 SHA256SUMS、install.sh / uninstall.sh 附到发布上。
+#               默认**直接发布**(draft=false),这样 update 的 check 立刻能看到新版本;
+#               想先自己确认再点发布,就在 Run workflow 时把 draft 勾上。
 #
-# 规则库(M6 第十二节第 4 条):versions.env 里 INCLUDE_GEODATA=0,所以默认不随包。维护者核过许可后
-# 把 INCLUDE_GEODATA 改成 1,并在这里给 build-package.sh 加 --geodata <目录>(要先有摆规则库的步骤)。
+# 规则库:versions.env 里 INCLUDE_GEODATA=1,随包带上。构建时用 --geodata-build
+# 让 build-package.sh 调 build-geodata.sh:取 MetaCubeX/meta-rules-dat 的 sing 分支
+# **最新提交**,再用刚编好的 sing-box 把其中**全部**分类 rule-set compile 成 .srs 放进包。
+#
+# 分层(规范第七节):两个上游各自独立判断,谁变了只重编那一层。
+#   check-upstream  取作者内核发布仓库(liandu2024/Open-Box)的最新 release 标签与两个
+#                   源码包资产名,加上 meta-rules-dat 的最新提交,与 upstream-state.json
+#                   比对,把「哪些变了」传给后面的任务(只读 state,不写)
+#   package         内核按指纹做 actions/cache,规则库按提交号做 cache;没变就整段复用
+#   release         发布成功后更新 upstream-state.json,记录这次实际用的 release 与资产名
+# 发布只由人手动触发;定时的试编默认注释掉(见文件末尾)。
 #
 # 可选的仓库变量(Settings → Secrets and variables → Actions → Variables):
 #   OPENBOX_UPDATE_MIRROR  只写进 release notes 的镜像前缀示例,构建不用
@@ -22,12 +33,20 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号(留空 = v0.1.<versions.env 里的上游号>-main.<本次 run number>)'
+        description: '版本号(留空 = v1.1.<上一个版本号 +1>,首个版本是 v1.1.501)'
         required: false
       draft:
-        description: '建草稿发布(推荐;确认无误后在 GitHub 页面手动点发布)'
+        description: '建草稿发布(直接发就用默认的 false;想先自己确认再点发布就勾上)'
         type: boolean
-        default: true
+        default: false
+      force:
+        description: '忽略哈希比对,强制重编内核与规则库(平时不用勾)'
+        type: boolean
+        default: false
+  # 定时试编:默认注释掉,需要时自己取消注释。启用后只检查与试编,永远不发布。
+  # 每天都在跑;上游没变就直接结束,有变化才试编并写工作流摘要,产物只作 artifact 保留。
+  # schedule:
+  #   - cron: '17 3 * * *'
 
 permissions:
   contents: read
@@ -37,12 +56,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 上游最新号码 vs 上次发布记录的(规范第七节第 3 条)。
+  # 内核只跟作者的内核发布仓库(liandu2024/Open-Box),规则库跟 MetaCubeX。
+  # 标签用 git ls-remote;只有最新那一个 release 会调一次 API 查源码包资产。
+  check-upstream:
+    name: Check upstream
+    runs-on: ubuntu-latest
+    outputs:
+      kernel_changed: ${{ steps.c.outputs.kernel_changed }}
+      kernel_ref: ${{ steps.c.outputs.kernel_ref }}
+      kernel_tag_commit: ${{ steps.c.outputs.kernel_tag_commit }}
+      kernel_asset_singbox: ${{ steps.c.outputs.kernel_asset_singbox }}
+      kernel_asset_mihomo: ${{ steps.c.outputs.kernel_asset_mihomo }}
+      kernel_has_source: ${{ steps.c.outputs.kernel_has_source }}
+      kernel_stale: ${{ steps.c.outputs.kernel_stale }}
+      backup_ref: ${{ steps.c.outputs.backup_ref }}
+      backup_ready: ${{ steps.c.outputs.backup_ready }}
+      rules_changed: ${{ steps.c.outputs.rules_changed }}
+      geodata_ref: ${{ steps.c.outputs.geodata_ref }}
+      summary: ${{ steps.c.outputs.summary }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        name: Compare with last release
+        # force 勾了就当「全变了」:重编内核与规则库,用来排除缓存/产物的问题
+        run: sh backend/packaging/check-upstream.sh '${{ inputs.force && '1' || '0' }}'
+
   prepare:
     name: Prepare
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
-      upstream: ${{ steps.v.outputs.upstream }}
     steps:
       - uses: actions/checkout@v4
 
@@ -54,7 +98,18 @@ jobs:
           . backend/packaging/versions.env
           version='${{ inputs.version }}'
           if [ -z "$version" ]; then
-            version="v0.1.${OPENBOX_UPSTREAM}-main.${{ github.run_number }}"
+            # 版本号与官方错开:官方是 v0.1.x,自研从 v1.1.501 起(编号接着官方的 500 往后排),
+            # 免得两个 tag 长得像,更新检查时也分得清是哪一个。
+            # 自动递增:查远端已有的 v1.1.<N> 取最大号 +1。用 ls-remote 而不是本地 tag,
+            # 因为 checkout 默认浅克隆、不带 tag。
+            latest=$(git ls-remote --tags origin 'refs/tags/v1.1.*' 2>/dev/null \
+              | sed -n 's#.*refs/tags/v1\.1\.\([0-9][0-9]*\)\(\^{}\)\{0,1\}$#\1#p' \
+              | sort -n | tail -n 1)
+            if [ -n "$latest" ]; then
+              version="v1.1.$((latest + 1))"
+            else
+              version="v1.1.501"
+            fi
           fi
           case "$version" in
             v[0-9]*) ;;
@@ -65,9 +120,12 @@ jobs:
             echo "tag $version 已经存在。重跑请用 Run workflow 的 version 输入指定一个新号。" >&2
             exit 1
           fi
-          echo "版本号:$version(上游 v0.1.$OPENBOX_UPSTREAM)"
+          # 上游对齐号不在这里算:versions.env 已经把版本号全部交给 resolve-kernel-release.sh,
+          # 这里再取一次只会拿到未定义变量(set -u 直接失败,Release #46 就是这么挂的)。
+          # 真正的对齐号由 package 阶段写进包根 BUILD-INFO.json 的 upstream_alignment,
+          # 发布说明从那份文件读,与包内实际编的版本天然一致。
+          echo "版本号:$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "upstream=$OPENBOX_UPSTREAM" >> "$GITHUB_OUTPUT"
 
   panel:
     name: Build panel
@@ -102,7 +160,7 @@ jobs:
 
   package:
     name: Package (${{ matrix.arch }})
-    needs: [prepare, panel]
+    needs: [prepare, panel, check-upstream]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -121,28 +179,183 @@ jobs:
           name: panel-dist
           path: panel/dist
 
-      # 内核要现编:两个都是打过 open-box 补丁的源码(地址与 sha256 钉在 versions.env),
-      # 不能用 SagerNet / MetaCubeX 的官方二进制(见 docs/M6.md 第六节 c)。
-      - name: Build package
+      # 内核产物指纹(规范第六节第 7 步):源码包 sha256 + 标签 + 参数 + Go 版本 + 架构。
+      # 同一指纹 = 同一份二进制,不用重编。
+      # **两个内核分开算**:sing-box 升级不该让 mihomo 跟着重编(第八节层间隔离);
+      # 规则库单独升级时两个指纹都不变,内核二进制的 SHA256 必须与上一版相同。
+      - id: fp
+        name: Kernel fingerprints
         run: |
           set -eu
+          {
+            echo "sb=$(sh backend/packaging/kernel-fingerprint.sh '${{ matrix.arch }}' --kernel sing-box)"
+            echo "mh=$(sh backend/packaging/kernel-fingerprint.sh '${{ matrix.arch }}' --kernel mihomo)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore sing-box cache
+        if: ${{ !inputs.force }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/openbox-kernel-bin
+          key: kernel-sing-box-${{ steps.fp.outputs.sb }}
+
+      - name: Restore mihomo cache
+        if: ${{ !inputs.force }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/openbox-kernel-bin
+          key: kernel-mihomo-${{ steps.fp.outputs.mh }}
+
+      # 规则库按提交号缓存:2286 个分类重编一次要几分钟,而大多数发布规则库都没变
+      - name: Restore geodata cache
+        if: ${{ !inputs.force }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/openbox-geodata
+          key: geodata-${{ needs.check-upstream.outputs.geodata_ref }}
+
+      - name: Point builds at the caches
+        run: |
+          set -eu
+          {
+            echo "OPENBOX_KERNEL_OUT_CACHE=$HOME/.cache/openbox-kernel-bin"
+            echo "OPENBOX_GEODATA_OUT_CACHE=$HOME/.cache/openbox-geodata"
+            echo "OPENBOX_KERNEL_FORCE=${{ inputs.force && '1' || '0' }}"
+            # 用 check-upstream 取到的号码,别让构建自己再取一次(两次之间上游可能又动)
+            echo "GEODATA_REF=${{ needs.check-upstream.outputs.geodata_ref }}"
+          } >> "$GITHUB_ENV"
+
+      - name: Upstream summary
+        run: |
+          echo "内核变更:${{ needs.check-upstream.outputs.kernel_changed }}(${{ needs.check-upstream.outputs.kernel_ref }}),规则库变更:${{ needs.check-upstream.outputs.rules_changed }}"
+          echo "${{ needs.check-upstream.outputs.summary }}"
+          if [ "${{ needs.check-upstream.outputs.kernel_stale }}" = "true" ]; then
+            echo "::warning::上游可能不再维护内核源码包,已到「自己拆魔改」的时点"
+          fi
+
+      # 内核要现编:两个都是打过 open-box 补丁的源码(地址与 sha256 钉在 versions.env),
+      # 不能用 SagerNet / MetaCubeX 的官方二进制。
+      # --geodata-build:下载规则库源码(校验 sha256)并用刚编好的 sing-box 把全部分类编成 .srs 随包。
+      # versions.env 的 INCLUDE_GEODATA=1 时,这一步缺了会在 build-package.sh 里直接失败。
+      - name: Build package
+        # pipefail:没有它 `... | tee` 的退出码永远是 tee 的 0,脚本 die 了这一步也是绿的。
+        shell: bash
+        run: |
+          set -o pipefail
           sh backend/packaging/build-package.sh '${{ matrix.arch }}' pkg \
-            --version '${{ needs.prepare.outputs.version }}'
+            --version '${{ needs.prepare.outputs.version }}' \
+            --geodata-build 2>&1 | tee /tmp/package-${{ matrix.arch }}.log
+      # 有的网络环境下浏览器取不到 Actions 日志页(只显示 "This job failed"),Annotations 却能看到:
+      # 失败时把日志最后 3000 字节写进注释,不用下载附件也能定位。
+      - name: Package failure summary
+        if: failure()
+        shell: bash
+        run: |
+          [ -f /tmp/package-${{ matrix.arch }}.log ] || { echo "::error::没有 package 日志:失败发生在 Build package 之前(检出 / 装 Go / 下载前端产物)"; exit 0; }
+          _tail="$(tail -c 3000 /tmp/package-${{ matrix.arch }}.log | tr -d '\r' | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')"
+          echo "::error title=Build package 失败(${{ matrix.arch }}) 日志末尾::${_tail}"
+
+      # 打包脚本 set -eu,中途 die 就直接退出;把完整输出留下来才看得到是哪一步、报了什么。
+      - name: Upload package log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.arch }}-log
+          path: /tmp/package-${{ matrix.arch }}.log
+          if-no-files-found: warn
 
       - name: Show what got built
         run: |
           set -eu
           ls -l pkg
           cat pkg/SHA256SUMS
-          # 包里该有的东西一个都不能少:两个内核、后端、core、前端、服务脚本
-          tar -tzf pkg/*.tar.gz > /tmp/files.txt
-          for f in bin/openbox-backend bin/openbox-core bin/sing-box bin/mihomo \
-                   bin/openbox-backend-run panel/dist/index.html manifest.json \
-                   service/openwrt/openbox-backend service/systemd/openbox-backend.service; do
-            grep -qx "openbox-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}/$f" /tmp/files.txt \
-              || { echo "包里缺 $f" >&2; exit 1; }
+
+          # 随包的 shell 脚本必须是 LF 换行。
+          # CRLF 的脚本在路由器上根本跑不起来:sh 读到 "set -eu\r",
+          # \r 被当成参数的一部分,报 "set: line 24: illegal option -",
+          # 前面还会先冒一句 ": not found"(那一行只剩一个 \r)。
+          # 2026-12-04 就这么让用户卡了一整天:scripts/install.sh 被 Windows 的
+          # 换行处理成 CRLF 推上去,本地安装直接失败。
+          # .gitattributes 里已按路径钉死 eol=lf,这里再兜一层:包里只要有一个
+          # shell 脚本带 \r 就不许发。
+          _crlf_bad=""
+          # 覆盖所有会装到设备上的 shell 脚本:带 .sh 的、openwrt/bin 与 openwrt/initd
+          # 下没有后缀的、debian/bin 与 debian/shim 下的。曾经只列了 openwrt 两项,
+          # 漏掉 debian/ 和 compat/node,所以那一批一直是 CRLF 也没人发现。
+          for _f in $(tar -tzf pkg/*.tar.gz | grep -E '(^|/)(openwrt/bin/[^/]+|openwrt/bin/compat/[^/]+|openwrt/initd/[^/]+|debian/bin/[^/]+|debian/shim/[^/]+|[^/]+\.sh)$'); do
+            # 只查文本文件:openwrt/bin/compat/ 下还有 libobmadvise-*.so 这类 ELF 二进制,
+            # 里面出现 0x0D 字节是正常的,不是换行问题(2026-12-04 因此误判、整个发布被拦)。
+            # 含 NUL 字节的当二进制跳过(脚本里不会有 NUL)。
+            _nul="$(tar -xzOf pkg/*.tar.gz "$_f" | LC_ALL=C tr -cd '\000' | wc -c)"
+            if [ "$_nul" -eq 0 ] && tar -xzOf pkg/*.tar.gz "$_f" | grep -qU $'\r'; then
+              _crlf_bad="$_crlf_bad $_f"
+            fi
           done
+          if [ -n "$_crlf_bad" ]; then
+            echo "下面这些包内脚本是 CRLF 换行,装到路由器上会报 illegal option -:" >&2
+            for _f in $_crlf_bad; do echo "  $_f" >&2; done
+            exit 1
+          fi
+          echo "包内 shell 脚本均为 LF 换行"
+
+          # 包里该有的东西一个都不能少:两个内核、后端、core、前端、服务脚本。
+          # install.sh / update.sh 会从下面这些路径取文件,少一个就是「装完缺东西」,
+          # 在设备上表现为某个功能莫名其妙不工作(真机踩过:/etc/init.d/openbox 没装上,
+          # 面板三个状态全「—」)。所以逐个校验,缺了在打包阶段就失败。
+          # 新增随包文件时,只要 install.sh 会用到,就往这张表里加一行。
+          tar -tzf pkg/*.tar.gz > /tmp/files.txt
+          # 包结构是扁平的(顶层直接是 bin/ panel/ …,与官方发布包一致);
+          # 老版本曾整包套一层 openbox-<版本>-linux-<架构>/,这里两种都认。
+          has_file() {
+            grep -qxF "$1" /tmp/files.txt && return 0
+            grep -qxF "openbox-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}/$1" /tmp/files.txt
+          }
+          for f in bin/openbox-panel bin/openbox-core bin/sing-box bin/mihomo \
+                   panel/dist/index.html manifest.json meta.json uninstall.sh \
+                   openwrt/initd/openbox openwrt/initd/openbox-panel \
+                   openwrt/bin/open-box \
+                   openwrt/luci/root/usr/share/luci/menu.d/luci-app-openbox.json \
+                   openwrt/luci/root/usr/share/rpcd/acl.d/luci-app-openbox.json \
+                   debian/systemd/openbox.service debian/systemd/openbox-panel.service \
+                   debian/bin/openbox-ctl debian/bin/openbox-panel-ctl \
+                   debian/bin/openbox-panel-run; do
+            has_file "$f" || { echo "包里缺 $f" >&2; exit 1; }
+          done
+          # LuCI 视图文件按目录拷,文件名会变(status.js → main.js),所以只校验目录下至少有一个 .js
+          grep -qE '(^|/)openwrt/luci/htdocs/luci-static/resources/view/openbox/.*\.js$' /tmp/files.txt \
+            || { echo "包里缺 LuCI 视图文件(openwrt/luci/.../view/openbox/*.js)" >&2; exit 1; }
+          # 规则库:INCLUDE_GEODATA=1 时必须是全量:geosite-cn / geoip-cn 在,且 geosite、geoip 的 .srs
+          # 各自有一大批(源码里是 2000 多份 geosite、200 多份 geoip;只剩零星几个说明编漏了)。
+          # 这条以前只数手挑清单里那几个,所以「只带 2 个分类」一直没被发现。
+          # shellcheck source=/dev/null
+          . backend/packaging/versions.env
+          if [ "$INCLUDE_GEODATA" = 1 ]; then
+            for f in geodata/geosite-cn.srs geodata/geoip-cn.srs; do
+              has_file "$f" || { echo "包里缺规则库文件 $f(INCLUDE_GEODATA=1)" >&2; exit 1; }
+            done
+            n_site=$(grep -cE '(^|/)geodata/geosite-[^/]+\.srs$' /tmp/files.txt || true)
+            n_ip=$(grep -cE '(^|/)geodata/geoip-[^/]+\.srs$' /tmp/files.txt || true)
+            [ "$n_site" -ge 1000 ] && [ "$n_ip" -ge 100 ] \
+              || { echo "规则库分类太少(geosite=$n_site geoip=$n_ip),可能没编全" >&2; exit 1; }
+            echo "规则库已随包:geosite $n_site 份 / geoip $n_ip 份"
+          fi
           echo "文件数:$(wc -l < /tmp/files.txt)"
+
+      # 体积门禁 + 内核构建标签(M6 第四节、第五节)。阈值与基线在
+      # backend/packaging/size-baseline.json(字节),标签在 versions.env。
+      # 脚本独立可跑,本地复现 CI 结论用同一条命令:
+      #   sh backend/packaging/check-size.sh amd64 pkg/openbox-....tar.gz
+      - name: Size and kernel-tag gate
+        shell: bash
+        run: |
+          set -eu
+          shopt -s nullglob
+          pkgs=(pkg/*.tar.gz)
+          if [ ${#pkgs[@]} -ne 1 ]; then
+            echo "::error::pkg 里应当只有一个安装包,实际:$(ls pkg 2>/dev/null | tr '\n' ' ')"
+            exit 1
+          fi
+          sh backend/packaging/check-size.sh '${{ matrix.arch }}' "${pkgs[0]}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -154,8 +367,12 @@ jobs:
           retention-days: 7
 
   release:
-    name: Draft release
-    needs: [prepare, package]
+    # 这个名字原来叫 "Draft release",但实际是不是草稿由 draft 输入决定(默认 false)。
+    # 名字会显示在运行图上,容易让人以为「没勾 draft 还是发了草稿」。
+    name: Publish release
+    # 定时试编(取消注释 schedule 后)只出 artifact,永远不发布
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    needs: [prepare, package, check-upstream]
     runs-on: ubuntu-latest
     permissions:
       # 只有这个任务需要写权限
@@ -182,16 +399,49 @@ jobs:
           test "$(wc -l < SHA256SUMS)" -eq 2
           sha256sum -c SHA256SUMS
 
-      - name: Add install / uninstall scripts
+      - name: Add install / uninstall / update scripts
         run: |
           set -eu
-          # 路由器上装包用的脚本就在仓库里,原样附上,并给各自的 sha256 便于用户先核对再执行
-          for s in install uninstall; do
-            test -s "backend/packaging/$s.sh"
-            cp "backend/packaging/$s.sh" "$s.sh"
+          # 路由器上装包用的脚本就在仓库里,原样附上,并给各自的 sha256 便于用户先核对再执行。
+          #
+          # update.sh 是必须的:LuCI 的「检查更新」和 open-box check 用
+          #   <release>/update.sh.sha256 是否存在
+          # 来判断这个 release 是不是「给路由器用的完整包」(见 openwrt/bin/open-box
+          # 的 _ob_router_release_ok)。缺了它,检查更新永远查不到新版本 —— 表现就是
+          # 「检查更新」按钮一直没反应 / 一直说已是最新。
+          cp "scripts/install.sh" install.sh
+          cp "scripts/uninstall.sh" uninstall.sh
+          cp "scripts/update.sh" update.sh
+          for s in install uninstall update; do
+            test -s "$s.sh"
             sha256sum "$s.sh" > "$s.sh.sha256"
           done
           ls -l ./*.tar.gz ./*.sh ./*.sha256 SHA256SUMS
+
+      # 上游格式的资产别名。update.sh 照搬上游取法时用的是
+      #   open-box-<版本>-linux-<架构>.tar.gz(带版本号)或 open-box-linux-<架构>.tar.gz(稳定名),
+      # 校验一律「资产名.sha256」,不是合并的 SHA256SUMS。
+      # 放在 release 阶段而不是打包阶段:pkg/ 里保持只有唯一的那个包,
+      # 打包步骤的 `pkgs=(pkg/*.tar.gz)` 单包断言和 `tar -tzf pkg/*.tar.gz` 才不会被打破。
+      # 旧的 openbox-<版本>-... 必须一起发出去,已经装在机器上的旧 update.sh 认那个名字。
+      - name: Add upstream-format aliases
+        run: |
+          set -eu
+          version='${{ needs.prepare.outputs.version }}'
+          # 架构后缀要按 update.sh 的写法:x86_64 → x64,arm64 → arm64。
+          # 包本身叫 ...-linux-amd64 / -arm64,但别名必须换成 x64:
+          # update.sh 的 ARCH 是 x64,名字不一致就永远取不到。
+          for pair in "amd64:x64" "arm64:arm64"; do
+            src_arch="${pair%%:*}"
+            ob_arch="${pair##*:}"
+            src="openbox-${version}-linux-${src_arch}.tar.gz"
+            [ -f "$src" ] || { echo "::error::缺少 $src"; exit 1; }
+            for alias in "open-box-${version}-linux-${ob_arch}.tar.gz" "open-box-linux-${ob_arch}.tar.gz"; do
+              cp "$src" "$alias"
+              sha256sum "$alias" > "$alias.sha256"
+            done
+          done
+          ls -l open-box-*.tar.gz open-box-*.sha256
 
       - name: Compose release notes
         run: |
@@ -202,7 +452,20 @@ jobs:
           # manifest.json 的字段见 backend/internal/release/manifest.go:
           # 组件都在 components 下(只有 backend / core / singbox / panel / geodata),files 是数组。
           # 没有 mihomo 组件,所以 Mihomo 版本从 versions.env 取(与打进去的是同一个值)。
-          fields=$(tar -xzOf "openbox-${version}-linux-amd64.tar.gz" manifest.json | python3 -c '
+          #
+          # 包里是扁平结构(manifest.json 在根),但历史上也曾整包套一层
+          # openbox-<版本>-linux-<架构>/ —— 两种都试,免得又因为结构变化挂在这里。
+          #
+          # 注意不能写 `tar -tzf ... | grep -qxF ...`:grep 命中后立刻退出,tar 还在写,
+          # 会吃 SIGPIPE,管道退出码变成 141(被当成"没找到"),于是错误地去取旧路径然后失败。
+          # 先把清单落到文件,再查文件。
+          tar -tzf "openbox-${version}-linux-amd64.tar.gz" > /tmp/mf_list.txt
+          if grep -qxF "manifest.json" /tmp/mf_list.txt; then
+            _mf_path="manifest.json"
+          else
+            _mf_path="openbox-${version}-linux-amd64/manifest.json"
+          fi
+          fields=$(tar -xzOf "openbox-${version}-linux-amd64.tar.gz" "$_mf_path" | python3 -c '
           import json, sys
           m = json.load(sys.stdin)
           c = m.get("components", {})
@@ -223,20 +486,47 @@ jobs:
           geo=$(printf '%s\n' "$fields" | sed -n 5p)
           geodate=$(printf '%s\n' "$fields" | sed -n 6p)
           count=$(printf '%s\n' "$fields" | sed -n 7p)
+
+          # 内核源码包与规则库的标识(第七节第 2 条:要写进 BUILD-INFO.json **和发布说明**)。
+          # 包根 BUILD-INFO.json 记的是这次实际用的:内核是源码包 sha256,规则库是提交号。
+          # 按清单取最浅的那个,兼容套目录的老包。
+          _bi_path=$(grep -E '(^|/)BUILD-INFO\.json$' /tmp/mf_list.txt | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+          up_sb=""; up_mh=""; up_geo=""; up_align=""; up_mhver=""
+          if [ -n "$_bi_path" ]; then
+            _bi=$(tar -xzOf "openbox-${version}-linux-amd64.tar.gz" "$_bi_path" | python3 -c '
+            import json, sys
+            d = json.load(sys.stdin)
+            k = d.get("kernels") or {}
+            def one(name):
+                e = k.get(name) or {}
+                return e.get("upstream_commit") or (e.get("source_sha256") or "")[:12] or e.get("version", "")
+            for v in (one("sing-box"), one("mihomo"), (d.get("geodata") or {}).get("ref", ""),
+                      d.get("upstream_alignment") or (d.get("kernel_source") or {}).get("release", ""),
+                      (k.get("mihomo") or {}).get("version", "")):
+                print(v)')
+            up_sb=$(printf '%s\n' "$_bi" | sed -n 1p)
+            up_mh=$(printf '%s\n' "$_bi" | sed -n 2p)
+            up_geo=$(printf '%s\n' "$_bi" | sed -n 3p)
+            # 对齐号与 Mihomo 版本都从包内取,不从 versions.env 取:那里已经不钉版本了,
+            # 硬读只会拿到未定义变量(set -u 下直接失败),或者与包内实际编的版本对不上。
+            up_align=$(printf '%s\n' "$_bi" | sed -n 4p)
+            up_mhver=$(printf '%s\n' "$_bi" | sed -n 5p)
+          fi
           {
             echo "## Open-Box ${version}"
             echo ""
             echo "自研后端 + 自研 core + 同步的前端面板,不依赖上游闭源服务端。"
             echo ""
-            echo "- 上游对齐版本:\`v0.1.${OPENBOX_UPSTREAM}\`"
+            echo "- 上游对齐版本:\`${up_align:-未记录}\`"
             echo "- 构建时间(UTC):\`$(printf '%s\n' "$fields" | sed -n 2p)\`"
             echo "- openbox-core:\`${core:-未标注}\`"
-            echo "- sing-box:\`${singbox:-未标注}\`(补丁源码 \`${SINGBOX_SOURCE_ASSET}\` 自己编)"
-            echo "- Mihomo:\`${MIHOMO_BUILD_VERSION}\`(补丁源码 \`${MIHOMO_SOURCE_ASSET}\` 自己编)"
+            echo "- sing-box:\`${singbox:-未标注}\`(作者源码包自己编)"
+            echo "- Mihomo:\`${up_mhver:-未记录}\`(作者源码包自己编)"
+            echo "- 源码包 sha256:sing-box \`${up_sb:-未记录}\` · Mihomo \`${up_mh:-未记录}\` · 规则库 \`${up_geo:-未记录}\`"
             if [ -n "$geo" ]; then
-              echo "- 规则库:\`${geo}\`${geodate:+(数据日期 ${geodate})}"
+              echo "- 规则库:\`${geo}\`${geodate:+(数据日期 ${geodate})}——全部分类已编译进包的 \`.srs\`,装机即生效"
             else
-              echo "- 规则库:本包**未包含**(来源与许可待核对,见 docs/M6.md 第十二节第 4 条);装好后在面板里按需下载"
+              echo "- 规则库:本包**未包含**;依赖 geosite / geoip 的分流没有规则集可用,切换 sing-box 内核会被拦下。"
             fi
             echo "- 包内文件数:\`${count}\`"
             echo ""
@@ -261,7 +551,7 @@ jobs:
             echo "sh uninstall.sh"
             echo '```'
             echo ""
-            echo "安装布局在 \`/opt/open-box\`;后端服务名 \`openbox-backend\`,内核服务名 \`openbox\`。"
+            echo "安装布局在 \`/opt/open-box\`;面板服务名 \`openbox-panel\`,内核服务名 \`openbox\`。"
           } > release-notes.md
           cat release-notes.md
 
@@ -279,3 +569,59 @@ jobs:
             *.sh
             *.sha256
             SHA256SUMS
+
+      # 记录这次实际用的上游提交号(第七节第 7 条):state 只在**手动发布成功后**更新,
+      # 试编和失败的运行都不动它,否则「上次发布用的什么」就失真了,下次比对会把旧内容
+      # 当成已经跟上的,永远不重编。
+      - name: Record upstream state
+        env:
+          GEODATA_COMMIT: ${{ needs.check-upstream.outputs.geodata_ref }}
+          KERNEL_REF: ${{ needs.check-upstream.outputs.kernel_ref }}
+          KERNEL_TAG_COMMIT: ${{ needs.check-upstream.outputs.kernel_tag_commit }}
+          KERNEL_ASSET_SINGBOX: ${{ needs.check-upstream.outputs.kernel_asset_singbox }}
+          KERNEL_ASSET_MIHOMO: ${{ needs.check-upstream.outputs.kernel_asset_mihomo }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import datetime, json, os, pathlib
+
+          path = pathlib.Path("backend/packaging/upstream-state.json")
+          doc = json.loads(path.read_text(encoding="utf-8"))
+
+          geo = os.environ.get("GEODATA_COMMIT") or ""
+          if geo:
+              doc["geodata"] = {"ref": geo, "commit": geo}
+
+          # 内核层只有一个来源:作者的 release + 两个源码包。记下这次真的用了什么,
+          # 下次比对就靠 tag / 资产名判断要不要重编。first_seen_at 只在 tag 变化时重置,
+          # 它是「上游多久没动」的起点,不能每次发布都刷成今天。
+          k_ref = os.environ.get("KERNEL_REF") or ""
+          if k_ref:
+              ks = doc.setdefault("kernel_source", {})
+              prev = ks.get("tag")
+              ks["tag"] = k_ref
+              if os.environ.get("KERNEL_TAG_COMMIT"):
+                  ks["tag_commit"] = os.environ["KERNEL_TAG_COMMIT"]
+              if os.environ.get("KERNEL_ASSET_SINGBOX"):
+                  ks["singbox_asset"] = os.environ["KERNEL_ASSET_SINGBOX"]
+              if os.environ.get("KERNEL_ASSET_MIHOMO"):
+                  ks["mihomo_asset"] = os.environ["KERNEL_ASSET_MIHOMO"]
+              ks["has_source"] = True
+              if prev != k_ref or not ks.get("first_seen_at"):
+                  ks["first_seen_at"] = datetime.datetime.now(datetime.timezone.utc).strftime(
+                      "%Y-%m-%dT%H:%M:%SZ"
+                  )
+
+          path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+          if git diff --quiet -- backend/packaging/upstream-state.json; then
+            echo "上游状态没变,不提交"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add backend/packaging/upstream-state.json
+          git commit -m "chore(release): 记录本次发布所用的上游提交号"
+          # 推不上去(分支保护 / 并发提交)只警告:发布已经发出去了,让下次构建
+          # 多重编一次,比让一次已经成功的发布变成失败要好。
+          git push origin "HEAD:main" || echo "::warning::upstream-state.json 没推上去,请手工更新"

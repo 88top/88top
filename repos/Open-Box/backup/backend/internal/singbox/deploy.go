@@ -10,10 +10,9 @@ package singbox
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,8 +21,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/deploycancel"
+	"github.com/timeflysoon/Open-Box/backend/internal/kernelhttp"
+	"github.com/timeflysoon/Open-Box/backend/internal/kernelrestart"
+	"github.com/timeflysoon/Open-Box/backend/internal/kernelwatch"
 	"github.com/timeflysoon/Open-Box/backend/internal/store"
 	"github.com/timeflysoon/Open-Box/backend/internal/system"
 )
@@ -33,9 +37,12 @@ const (
 	StageRunning  = "running"
 	StageConflict = "conflict"
 	StageValidate = "validate"
-	StageStart    = "start"
-	StageVerify   = "verify"
-	StageError    = "error"
+	// StageCancelled 是「这次部署被停止取消了」(上游 deploy-runner 的 stage 'cancelled')。
+	// 它不是失败:用户在部署途中点了停止,部署在下一个检查点收手,系统的状态由那个停止动作决定。
+	StageCancelled = "cancelled"
+	StageStart     = "start"
+	StageVerify    = "verify"
+	StageError     = "error"
 )
 
 // DeployResult 对应前端的 OpenboxDeployResult。
@@ -44,10 +51,20 @@ type DeployResult struct {
 	Stage   string   `json:"stage"`
 	Message string   `json:"message"`
 	BadTags []string `json:"badTags"`
+	// Warning:部署成功但有附带说明(目前只有 auto_redirect 起不来降级成纯 tun 时的那段话)。
+	// 上游 v0.1.511 实测:成功响应里 message 为空、这段话放在单独的 warning 字段里。
+	Warning string `json:"warning,omitempty"`
+	// Kernel:只有 mihomo 成功响应带 "kernel":"mihomo"(511 实测);sing-box 响应没有这个字段。
+	Kernel string `json:"kernel,omitempty"`
 	// RolledBack:新配置没能跑起来,已经换回旧配置。Message 里写着回滚后的状态。
-	RolledBack bool `json:"rolledBack,omitempty"`
+	// 只在 Go 内部分派用,不进 HTTP 响应(511 的响应体里没有 rolledBack)。
+	RolledBack bool `json:"-"`
 	// Busy:已有一次部署在进行,这次什么都没做(不进响应;HTTP 层据此回 409,也不记成「最近一次部署」)。
 	Busy bool `json:"-"`
+	// Watch 是「确认在跑之后继续盯一阵」的那段(上游 deploy.mjs 的 lateCrashWatch):
+	// 崩了就在后台降级 / 回滚,返回那次的结果;一直正常返回 nil。nil = 不盯。
+	// 只在内存里传给部署状态那层,不进 HTTP 响应。
+	Watch func(ctx context.Context) *DeployResult `json:"-"`
 }
 
 // Builder 生成配置(*Generator 满足)。
@@ -66,11 +83,14 @@ type Health func(ctx context.Context, cfg map[string]any) error
 
 // Deployer 做一次完整的部署。零值字段用默认值:HealthTimeout 20 秒,StableFor 3 秒,Poll 500 毫秒,Health = DefaultHealth。
 type Deployer struct {
-	Build       Builder
-	Files       Files
-	SingBox     string // sing-box 可执行文件
-	ConfigDir   string // 放正式配置和临时校验文件的目录
-	ConfigFile  string // 正式配置路径,空 = ConfigDir/config.json
+	Build      Builder
+	Files      Files
+	SingBox    string // sing-box 可执行文件
+	ConfigDir  string // 放正式配置和临时校验文件的目录
+	ConfigFile string // 正式配置路径,空 = ConfigDir/config.json
+	// EntryFile 是入口旁路的 nft 路径(空 = 不写)。服务脚本在启动内核前读它,
+	// 所以必须在重启之前落盘;部署失败回滚时恢复旧内容。
+	EntryFile   string
 	Service     ServiceControl
 	ServiceName string
 	Health      Health
@@ -82,14 +102,26 @@ type Deployer struct {
 	// Track 非 nil:生成配置之前取一份输入指纹,部署成功后存下来,服务状态的 pendingRestart 靠它判断
 	// 「配置改了、内核还没用上」(见 pending.go)。回滚和校验失败不更新记录。
 	Track Tracker
-	// BeforeApply 在校验通过、替换正式配置(也就是要重启内核)之前调用,用来撤销 DNS 接管:内核重启的这几秒里
-	// dnsmasq 不能还指着它。返回 error = 没撤销成功,为安全起见不动手(StageError,正式配置和服务都没碰)。
-	// 校验没过的部署到不了这一步,所以不会白白撤销。nil = 不处理 DNS。
-	BeforeApply func(ctx context.Context) error
-	// AfterRunning 在内核起来并通过健康检查之后调用(部署成功;或失败回滚后旧配置又健康了),用来按 dns.mode
-	// 重新对齐 DNS 接管。返回的一句话附在 Message 后面(空串不附)。它的失败不改变 OK:内核是好的,
-	// 接管那边出错时已自动恢复到接管之前的状态,并在这句话里说明。nil = 不处理 DNS。
-	AfterRunning func(ctx context.Context) string
+	// AfterWrite 在配置与入口规则落盘之后、防火墙与重启之前调用 —— 上游 v0.1.462 system/deploy.mjs
+	// 就固定在这个位置接管 dnsmasq(第 5 步)。返回 error = 接管失败,这次部署回滚到直连。
+	// nil = 不处理 DNS。
+	// RecordFirstLayer 在 DNS 接管之后把这次部署的第一层判定写进 config.meta.json 的 firstLayer;
+	// nil = 不写(老调用方)。
+	RecordFirstLayer func(firstLayer map[string]any) error
+	AfterWrite       func(ctx context.Context) error
+	// AfterBuild 在配置生成之后、落盘之前调用一次(部署后处理:按目标分流给 dns-proxy 写 detour)。
+	// 返回 error = 这次部署失败(main 里接的是 FixProxyDetour)。
+	AfterBuild func(ctx context.Context, cfg map[string]any) error
+	// Firewall 在重启之前把 fw4 规则(面板 / DNS / tun forward / tun input / v6 拦截 / 共享网络)
+	// 对齐到这份配置(上游第 6 步),参数是这份配置的 tun 设备名(空 = 没有 tun)。
+	// 返回 error = 防火墙没对齐,回滚到直连。nil = 不碰防火墙。
+	Firewall func(ctx context.Context, tunDevice string) error
+	// Precheck 在重启之前核对 tun 设备(上游第 7 步);二进制与配置文件的存在性由 Deploy 自己查。
+	// 返回 error = 缺东西,内核起不来,回滚到直连。nil = 跳过这一项。
+	Precheck func(ctx context.Context) error
+	// Rollback 把机器恢复成直连(上游 rollbackToDirect:停内核 → 还原 DNS → 撤代理侧防火墙规则)。
+	// 返回附在失败提示后面的一句话和是否每一步都成功;nil = 只停内核。
+	Rollback func(ctx context.Context) (summary string, ok bool)
 	// SavePlan 非 nil:部署成功(内核健康)后调用,把这份配置对应的故障转移计划(Built.Failover)存下来,
 	// 状态接口按已部署的那份计划说话。回滚和校验失败不调(旧配置对应的旧计划还在)。它的失败不改变 OK
 	// (内核是好的),错误作为一句话附在 Message 后面。
@@ -100,12 +132,28 @@ type Deployer struct {
 	// (真机联调时踩到过:2026-11-25,设备跑 mihomo,点「部署」后被回滚且服务没有恢复成原样)。
 	// nil = 不检查(单内核的老用法)。
 	RouterKernel func() (string, error)
+	// KernelLog 返回内核最近的日志行(OpenWrt 的 logread -e sing-box;system.Services.KernelLogLines 满足)。
+	// 重启前记一个标记,重启后失败时只认标记之后新进程留下的 FATAL,把原话放进失败提示(上游 deploy.mjs 的
+	// readLastKernelFatal),并据它决定要不要原样再起一次(见 kernelfatal.go)。nil = 不读,行为与以前一致。
+	KernelLog func(ctx context.Context) []string
+	// Rebuild 按改过的档案重新生成一份配置,profilePatch 是要盖上去的那几项
+	// (auto_redirect 起不来时用 map{"tun": {"autoRedirect": false}} 降级成纯 tun,上游 deploy.mjs 的 rebuild)。
+	// nil = 不降级,按普通崩溃回滚。
+	Rebuild func(ctx context.Context, profilePatch map[string]any) (*Built, error)
 
 	HealthTimeout time.Duration
 	StableFor     time.Duration
 	Poll          time.Duration
+	// VerifySettle 是「看第二眼」之前的等待,默认 3 秒(上游 VERIFY_SETTLE_MS)。测试里调小。
+	VerifySettle time.Duration
+	// NodeSelectionTimeout 是「读新内核的出站节点选择」最多等多久(上游 511 实测约 30 秒)。
+	// 读不到只记一行日志、部署照常成功(见 waitNodeSelection)。
+	NodeSelectionTimeout time.Duration
 
 	mu sync.Mutex
+	// gen 是部署代次:后台盯防据此判断「已经有新的部署开始了」(上游 deploy-runner 的 serial);
+	// 新一代开始就什么都不做,免得它拿旧配置去回滚一次刚部署好的内核。
+	gen atomic.Int64
 }
 
 func (d *Deployer) configPath() string {
@@ -119,6 +167,13 @@ func (d *Deployer) configPath() string {
 func (d *Deployer) PrevPath() string {
 	p := d.configPath()
 	return strings.TrimSuffix(p, filepath.Ext(p)) + ".prev" + filepath.Ext(p)
+}
+
+// RejectedPath 是「sing-box 校验没通过的那份配置」的留存路径(config.rejected.json,和正式配置同目录)。
+// Check 校验完就删临时文件,没有它就看不到内核到底拒绝了什么;只在校验失败时写,下次校验通过或恢复出厂时清掉。
+func (d *Deployer) RejectedPath() string {
+	p := d.configPath()
+	return strings.TrimSuffix(p, filepath.Ext(p)) + ".rejected" + filepath.Ext(p)
 }
 
 func fail(stage, msg string, bad []string) DeployResult {
@@ -154,6 +209,7 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	if d.Build == nil || d.Service == nil || d.ConfigDir == "" || d.ServiceName == "" {
 		return fail(StageError, "部署没有配置完整(缺少配置生成、服务管理或目录)", nil)
 	}
+	d.gen.Add(1) // 新一代部署开始:上一代的后台盯防据此停手
 
 	// 0. 当前路由器选中的内核不是 sing-box 时,这条流程（写 config.json、重启、按 sing-box 的控制接口
 	// 做健康检查）一定跑不通:配置文件名、控制接口地址和密钥都不一样。拒绝比「重启一次再回滚」安全,
@@ -168,15 +224,17 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		}
 	}
 
-	// 1. 先摸清现状:读不到服务状态就不动
+	// 1. 冲突检测:别的代理工具在跑就不启动,一个文件都不写、内核不动(上游 deploy.mjs 第 1 步)。
+	// 无条件检测 —— 内核自己在跑时也一样:两边都要接管防火墙、DNS 和路由,同时跑只会互相踩。
+	if d.Conflicts != nil {
+		if names, err := d.Conflicts(ctx); err == nil && len(names) > 0 {
+			return fail(StageConflict, conflictMessage(names), nil)
+		}
+	}
+	// 2. 先摸清现状:读不到服务状态就不动
 	before, err := d.Service.Status(ctx, d.ServiceName)
 	if err != nil {
 		return fail(StageError, "读不到内核服务的状态,为安全起见没有改动:"+err.Error(), nil)
-	}
-	if !before.Running && d.Conflicts != nil {
-		if names, err := d.Conflicts(ctx); err == nil && len(names) > 0 {
-			return fail(StageConflict, "检测到其它代理服务正在运行:"+strings.Join(names, "、")+"。同时运行会抢占端口、DNS 和防火墙,为安全起见没有启动内核,请先停掉它们", nil)
-		}
 	}
 	prev, err := os.ReadFile(d.configPath())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -191,6 +249,19 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	if err != nil {
 		return fail(StageValidate, "生成配置失败:"+err.Error(), nil)
 	}
+	// 入口旁路:先用随包规则库把计划核对成「哪些集合真能放行」,再据此写 obflip-byp-* 动态集。
+	// 这一步以前没有,于是所有候选集合一律写满网段(包括此刻走代理的、以及被 FakeIP 占位段覆盖的),
+	// 真机上表现为 sing-box 的入口把占位地址放走、终端连不上(「真实路由」超时、没有连接信息)。
+	bypass := built.Bypass // 生成阶段(kernelgen)已经核对过就复用,不重复解码规则库
+	if bypass == nil {
+		var berr error
+		bypass, berr = d.Files.ResolveBypass(ctx, built.BypassPlan, built.FakeIPPools)
+		if berr != nil {
+			return fail(StageValidate, "核对入口旁路集合失败,未应用:"+berr.Error(), nil)
+		}
+	}
+	d.Files.Bypass = bypass
+	built.Bypass = bypass
 	rep, err := d.Files.WriteLocalSetsFlip(ctx, built.Config, built.DirectHosts, built.FlipFlags)
 	if err != nil {
 		return fail(StageError, "准备规则集文件被中断:"+err.Error(), nil)
@@ -208,6 +279,15 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		}
 		return fail(StageValidate, "配置引用的规则集还没准备好,未应用:"+strings.Join(why, "、"), bad)
 	}
+	// 部署后处理:规则集路径落盘之后再按目标分流给 dns-proxy 的上游写 detour
+	// (上游 v0.1.511 的 applyProxyUpstreamRoutes 也在配置成形之后做)。
+	if d.AfterBuild != nil {
+		if werr := d.AfterBuild(ctx, built.Config); werr != nil {
+			return fail(StageError, "dns 上游分流判定失败:"+werr.Error(), nil)
+		}
+		// 改过 Config 之后丢掉 core 的原始字节,否则写盘仍用旧内容
+		built.InvalidateRaw()
+	}
 	data, err := built.JSON()
 	if err != nil {
 		return fail(StageValidate, "序列化配置失败:"+err.Error(), nil)
@@ -216,22 +296,39 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		var ce *CheckError
 		switch {
 		case errors.As(err, &ce):
-			return fail(StageValidate, ce.Error(), nil)
+			// 留一份被拒绝的配置(0600)供排查;写不成不影响失败结果,只是少一条线索
+			note := ""
+			if werr := store.WriteFileAtomic(d.RejectedPath(), data, 0o600); werr == nil {
+				note = "(被拒绝的配置已存到 " + d.RejectedPath() + ")"
+			}
+			// 归因(上游 system/validate.mjs):先按完整配置定位内核报错说的是哪个出站 / endpoint;
+			// 定位不到才把配置按节点逐个探测一遍,把坏节点 tag 塞进 badTags。
+			raw := FirstLine(ce.Output)
+			desc := DescribeConfigError(raw, built.Config, built.Nodes, built.Subscriptions, nil)
+			if !desc.Located {
+				bad, _ := AttributeBadNodes(ctx, d.SingBox, d.ConfigDir, built.Config)
+				desc = DescribeConfigError(raw, built.Config, built.Nodes, built.Subscriptions, bad)
+			}
+			return fail(StageValidate, "sing-box 校验未通过:"+desc.Message+note, desc.BadTags)
 		case errors.Is(err, ErrNoSingBox):
 			return fail(StageValidate, err.Error(), nil)
 		}
 		return fail(StageValidate, "校验配置失败:"+err.Error(), nil)
+	}
+	// 这份配置校验通过了:上一次留下的被拒绝配置已经过时,删掉(里面有节点信息,不留着)
+	_ = os.Remove(d.RejectedPath())
+
+	// 校验通过、还没动系统:排队或校验期间用户点了停止,就到这里为止(上游 deploy.mjs 第 3 步
+	// 之后那个检查点)。一个文件都没写,内核也没动,所以不需要回滚。
+	if deploycancel.Cancelled(ctx) {
+		return fail(StageCancelled, "部署被「停止」取消,没有改动系统", nil)
 	}
 
 	// 3. 应用。从这里起不再理会请求取消
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.applyBudget())
 	defer cancel()
 
-	if d.BeforeApply != nil {
-		if err := d.BeforeApply(actx); err != nil {
-			return fail(StageError, "为安全起见没有改动内核和配置:"+err.Error(), nil)
-		}
-	}
+	// 3a. 落盘。旧配置留一份 .prev 供人工恢复;失败回滚是「回直连」,不换回旧配置(上游同一语义)。
 	if hadPrev {
 		if err := store.WriteFileAtomic(d.PrevPath(), prev, 0o600); err != nil {
 			return fail(StageError, "备份旧配置失败,未应用:"+err.Error(), nil)
@@ -240,20 +337,137 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	if err := store.WriteFileAtomic(d.configPath(), data, 0o600); err != nil {
 		return fail(StageError, "写入新配置失败,未应用:"+err.Error(), nil)
 	}
+	// 入口旁路与配置一起生效:服务脚本在内核启动前读这个文件,晚写就只能等下一次重启。
+	if d.EntryFile != "" {
+		if err := writeEntryFile(d.EntryFile, built.Entry); err != nil {
+			// 配置已替换,但内核还没重启(动作在后面),把旧配置放回去即可,不必重启
+			if hadPrev {
+				_ = store.WriteFileAtomic(d.configPath(), prev, 0o600)
+			} else {
+				_ = os.Remove(d.configPath())
+			}
+			return fail(StageError, "写入入口规则失败,未重启内核:"+err.Error(), nil)
+		}
+	}
 
+	// 3b. DNS 接管(上游第 5 步:写盘之后、重启之前)。失败就回直连,不留「内核在跑、DNS 没接管」。
+	if d.AfterWrite != nil {
+		if err := d.AfterWrite(actx); err != nil {
+			return d.toDirect(actx, StageError, "接管 DNS 失败:"+err.Error())
+		}
+	}
+
+	// 第一层判定写进 config.meta.json(上游在 DNS 接管之后重写元数据,规则路由原样回传它)。
+	if d.RecordFirstLayer != nil && built.FirstLayer != nil {
+		if err := d.RecordFirstLayer(built.FirstLayer); err != nil {
+			return fail(StageError, "写入第一层判定失败:"+err.Error(), nil)
+		}
+	}
+	// 3c. 防火墙(上游第 6 步):六类规则各自对齐,全部改完只 commit + reload 一次。
+	if d.Firewall != nil {
+		if err := d.Firewall(actx, tunDeviceOf(built.Config)); err != nil {
+			return d.toDirect(actx, StageError, "对齐防火墙规则失败:"+err.Error())
+		}
+	}
+
+	// 3d. 重启之前预检(上游第 7 步):procd 的 rc_procd 会吞掉 start_service 的返回码,
+	// 二进制 / 配置缺失时 start 仍可能退出 0 且以零实例注册,所以这里自己先看一眼。
+	//
+	// 预检之前先看「有没有被停止取消」:DNS / 防火墙已经按新配置改过了、内核还没起,这是半接管
+	// 状态,被取消就得回滚到直连,不能留着(上游 deploy.mjs 第 6 步之后那个检查点)。
+	if deploycancel.Cancelled(actx) {
+		return d.toDirect(actx, StageCancelled, "部署被「停止」取消")
+	}
+	if msg := d.precheck(actx); msg != "" {
+		return d.toDirect(actx, StageStart, msg)
+	}
+
+	// 4. 重启内核并确认它真的在跑(上游 v0.1.511 实测口径):重启前记日志标记;起完看两眼
+	// (立刻、3 秒后),而不是一眼 —— procd 会把崩掉的内核立刻拉起来形成死循环,只看第一眼正好撞上
+	// 「刚起来还没死」的那一瞬;崩了读新进程的 FATAL,按它决定原样再起一次 / 回滚。
+	// 部署期也做 auto_redirect 降级(511 实测:0/1/2 秒带 auto-redirect FATAL、降级后不再崩时,
+	// 原样再起一次仍崩就关掉 auto_redirect 重新生成并重启,成功返回 running + warning 字段;
+	// 降级后还起不来才回滚 verify)。确认在跑之后的晚崩降级在后台盯防里(8 秒实测)。
 	action := "start"
 	if before.Running {
 		action = "restart"
 	}
-	res, err := d.Service.Do(actx, d.ServiceName, action)
-	if err != nil || !res.OK {
-		return d.rollback(actx, StageStart, "内核"+actionName(action)+"失败:"+describe(res, err), before.Running, hadPrev, prev)
+	autoRedirect := autoRedirectOf(built.Config)
+	warning := ""
+	fallbackTried := false
+	retry := startRetry{autoRedirect: autoRedirect}
+	var logMark logMark
+	for {
+		logMark = d.kernelLogMark(actx)
+		res, err := d.Service.Do(actx, d.ServiceName, action)
+		if err != nil || !res.OK {
+			return d.toDirect(actx, StageStart, "内核"+actionName(action)+"失败:"+describe(res, err))
+		}
+		// 面板刚重启过内核:看门狗在这之后的一小段时间里不把「没在跑」当异常(见 internal/kernelrestart)。
+		kernelrestart.Mark()
+		crashed := false
+		for _, wait := range []time.Duration{0, d.verifySettle()} {
+			if wait > 0 && !sleep(actx, wait) {
+				return d.crashResult(actx, StageVerify, "")
+			}
+			// 内核已经起了:被停止取消的话交给排在后面的那个停止动作去停,这里只要别报成功、
+			// 别开自启、别回滚(上游 deploy.mjs 验证循环里的检查点)。
+			if deploycancel.Cancelled(actx) {
+				return fail(StageCancelled, "部署被「停止」取消,内核由随后的停止动作处理", nil)
+			}
+			// 读不到状态按没在跑处理(上游 serviceStatus 在命令失败时也返回 running:false)
+			if st, serr := d.Service.Status(actx, d.ServiceName); serr != nil || !st.Running {
+				crashed = true
+				break
+			}
+		}
+		if !crashed {
+			// 进程在跑:读新内核的出站节点选择。511 读不到只记一行日志、部署照常成功
+			// (实测:内核在跑但控制接口永不答话时,511 仍然返回 running,部署约 38 秒)。
+			if err := d.waitNodeSelection(actx, built.Config); err != nil {
+				slog.Info("[deploy] 恢复节点选择未完成:无法读取新内核的出站节点选择", "error", err)
+			}
+			break
+		}
+		fatal := d.lastKernelFatal(actx, logMark)
+		if wait, again := retry.next(fatal); again {
+			if !sleep(actx, wait) {
+				return d.crashResult(actx, StageVerify, fatal)
+			}
+			action = "restart"
+			continue
+		}
+		// auto_redirect 起不来(原样再起一次仍失败):关掉 auto_redirect 重新生成、落盘、重启一次,
+		// 降级成纯 tun 再确认。成功就带着 warning 继续走成功路径;降级后还崩才回滚。
+		if autoRedirect && !fallbackTried && d.Rebuild != nil && kernelwatch.AutoRedirectFatal.MatchString(fatal) {
+			nb, rerr := d.Rebuild(actx, map[string]any{"tun": map[string]any{"autoRedirect": false}})
+			if rerr == nil {
+				rerr = d.applyRebuilt(actx, nb)
+			}
+			if rerr != nil {
+				slog.Warn("[deploy] auto_redirect 降级重新生成失败", "error", rerr)
+			} else {
+				built = nb
+				autoRedirect = false
+				fallbackTried = true
+				warning = kernelwatch.FallbackWarning(fatal)
+				action = "restart"
+				continue
+			}
+		}
+		// 进程没在跑、又没留下 FATAL(被杀 / OOM):上游那句「内核启动后未在运行」
+		return d.crashResult(actx, StageVerify, fatal)
 	}
-	if err := d.waitHealthy(actx, built.Config); err != nil {
-		return d.rollback(actx, StageVerify, "内核已"+actionName(action)+",但健康检查没通过:"+err.Error(), before.Running, hadPrev, prev)
+	// 5. 部署成功 = 这台机器确实要用这个内核,打开它的开机自启。
+	// 上游就是这么做的(装完/部署后重启路由器内核自己回来),否则用户每次重启后
+	// 都要手动点一下「开机自启」——那样面板显示的自启状态和实际意图也不一致。
+	// 失败不阻断部署:内核已经在跑了,只是重启后不会自动起来,记进提示里。
+	enableNote := ""
+	if _, eerr := d.Service.Do(actx, d.ServiceName, "enable"); eerr != nil {
+		enableNote = "已运行,但设置开机自启失败:" + eerr.Error()
 	}
 	d.recordApplied(fp)
-	note := d.afterRunning(actx)
+	note := enableNote
 	if d.SavePlan != nil {
 		if err := d.SavePlan(built.Failover); err != nil {
 			msg := "故障转移计划没保存成功,故障转移状态可能不准:" + err.Error()
@@ -264,14 +478,77 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 			}
 		}
 	}
-	return DeployResult{OK: true, Stage: StageRunning, Message: joinNote("已应用并正常运行", note), BadTags: []string{}}
+	// 后台盯防:确认在跑之后继续盯,晚崩的照样降级或回滚(511 实测 3 秒崩约 +12 秒回滚、
+	// 8 秒 auto_redirect 降级成纯 tun 并 running、20/50 秒不回收)。部署期已经降级过就记 fallbackTried,后台不再降级。
+	watch := d.lateWatch(logMark, autoRedirect, fallbackTried)
+	return DeployResult{OK: true, Stage: StageRunning, Message: note, Warning: warning, BadTags: []string{}, Watch: watch}
 }
 
-func (d *Deployer) afterRunning(ctx context.Context) string {
-	if d.AfterRunning == nil {
-		return ""
+// toDirect 回滚到直连(上游 system/deploy.mjs 的 rollbackToDirect):停内核 → 还原 DNS →
+// 撤掉代理侧防火墙规则。不换回旧配置 —— 用户要的是能上网,旧配置留在 .prev 里供人工恢复。
+func (d *Deployer) toDirect(ctx context.Context, stage, reason string) DeployResult {
+	// 上游的提示尾巴是 `${detail},${rollbackSummary}`:一个逗号接「已恢复直连」或没恢复成的那几步。
+	return DeployResult{Stage: stage, BadTags: []string{}, RolledBack: true, Message: reason + "," + d.rollbackSummary(ctx)}
+}
+
+// crashResult 是「内核起来又没了」的回滚。读到 FATAL 就按上游那句
+// 「内核启动后崩溃,<回滚结果>:<FATAL 原话>」写,用户不用再去翻 logread;
+// 没读到(被杀 / OOM 没留日志)就写「内核启动后未在运行,<回滚结果>」。
+func (d *Deployer) crashResult(ctx context.Context, stage, fatal string) DeployResult {
+	return DeployResult{Stage: stage, BadTags: []string{}, RolledBack: true,
+		Message: kernelwatch.CrashMessage(fatal, d.rollbackSummary(ctx))}
+}
+
+// rollbackSummary 回滚到直连并返回附在提示后面的一句话。
+func (d *Deployer) rollbackSummary(ctx context.Context) string {
+	if d.Rollback != nil {
+		summary, _ := d.Rollback(ctx)
+		return summary
 	}
-	return d.AfterRunning(ctx)
+	if res, err := d.Service.Do(ctx, d.ServiceName, "stop"); err != nil || !res.OK {
+		// 步骤名与 deployflow.RollbackToDirect(上游 rollbackToDirect 的 stop-core)一致
+		return "恢复直连未完成（stop-core: " + describe(res, err) + "）"
+	}
+	return "已恢复直连"
+}
+
+// precheck 是重启前的核对(上游 deploy.mjs 第 7 步):二进制、配置文件在不在,再问 tun 设备。
+// 返回非空就是起不来的原因。
+func (d *Deployer) precheck(ctx context.Context) string {
+	// 文案与上游逐字一致:procd 的 rc_procd 会吞掉 start_service 的返回码,这里主动归因,
+	// 把「内核启动后未在运行」收窄成「文件缺失」。
+	if _, err := os.Stat(d.SingBox); err != nil {
+		return "sing-box 二进制或配置文件缺失"
+	}
+	if _, err := os.Stat(d.configPath()); err != nil {
+		return "sing-box 二进制或配置文件缺失"
+	}
+	if d.Precheck != nil {
+		if err := d.Precheck(ctx); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
+}
+
+// tunDeviceOf 取这份配置里 tun 入站的接口名(防火墙的 forward / input 两条规则按它写)。
+func tunDeviceOf(cfg map[string]any) string {
+	list, _ := cfg["inbounds"].([]any)
+	for _, e := range list {
+		m, ok := e.(map[string]any)
+		if !ok || m["type"] != "tun" {
+			continue
+		}
+		name, _ := m["interface_name"].(string)
+		return name
+	}
+	return ""
+}
+
+// conflictMessage 是检测到别的代理工具在跑时给用户看的话(与上游 system/conflicts.mjs 同一句)。
+func conflictMessage(names []string) string {
+	joined := strings.Join(names, "、")
+	return "检测到 " + joined + " 正在运行。同一台路由器上不能同时运行两个代理工具,会互相冲突,Open-Box 不启动内核。请先停用 " + joined + "(关掉它的主开关或卸载)再启动。"
 }
 
 func joinNote(msg, note string) string {
@@ -308,6 +585,37 @@ func (d *Deployer) healthTimeout() time.Duration {
 		return d.HealthTimeout
 	}
 	return 20 * time.Second
+}
+
+// nodeSelectionTimeout 是「读新内核的出站节点选择」最多等多久(511 实测约 30 秒)。
+func (d *Deployer) nodeSelectionTimeout() time.Duration {
+	if d.NodeSelectionTimeout > 0 {
+		return d.NodeSelectionTimeout
+	}
+	return 30 * time.Second
+}
+
+// waitNodeSelection 读新内核的出站节点选择(控制接口答话)。511 只拿它恢复节点选择,读不到记一行
+// 「恢复节点选择未完成:无法读取新内核的出站节点选择」就继续,部署照常算成功 —— 所以这里不查服务
+// 状态(崩没崩由前面的两眼和后面的后台盯防负责),也不做「稳定一小会儿」的复核。
+func (d *Deployer) waitNodeSelection(ctx context.Context, cfg map[string]any) error {
+	health := d.Health
+	if health == nil {
+		health = DefaultHealth
+	}
+	deadline := time.Now().Add(d.nodeSelectionTimeout())
+	var last error
+	for {
+		if last = health(ctx, cfg); last == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return last
+		}
+		if !sleep(ctx, d.poll()) {
+			return ctx.Err()
+		}
+	}
 }
 
 func (d *Deployer) stableFor() time.Duration {
@@ -379,61 +687,16 @@ func sleep(ctx context.Context, d time.Duration) bool {
 //   - 没有旧配置(第一次部署):删掉新配置,保持停止(部署前就没在跑)。
 //
 // 返回的结果带着失败原因和回滚结果;回滚本身失败要明说,因为这时系统状态不确定,需要人看一眼。
-func (d *Deployer) rollback(ctx context.Context, stage, reason string, wasRunning, hadPrev bool, prev []byte) DeployResult {
-	var problems []string
-	if hadPrev {
-		if err := store.WriteFileAtomic(d.configPath(), prev, 0o600); err != nil {
-			problems = append(problems, "写回旧配置失败:"+err.Error())
+// writeEntryFile 写入入口旁路;内容为空表示这份配置不需要入口规则,把旧文件删掉,
+// 否则服务脚本下一次启动还会把上一份规则装上去。
+func writeEntryFile(path, content string) error {
+	if strings.TrimSpace(content) == "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
-	} else if err := os.Remove(d.configPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		problems = append(problems, "删除新配置失败:"+err.Error())
+		return nil
 	}
-	if len(problems) > 0 {
-		// 配置都没换回去,再重启只会重复刚才的失败;不动服务,把现状说清楚
-		return DeployResult{Stage: stage, BadTags: []string{}, Message: reason + ";回滚失败(" + strings.Join(problems, ";") +
-			"),系统可能停在新配置上,请检查 " + d.configPath() + ",旧配置备份在 " + d.PrevPath()}
-	}
-	restored := "已回滚到上一份配置"
-	if !hadPrev {
-		restored = "已撤销这次的配置"
-	}
-	tail := "内核已恢复运行"
-	switch {
-	case wasRunning && hadPrev:
-		if res, err := d.Service.Do(ctx, d.ServiceName, "restart"); err != nil || !res.OK {
-			problems = append(problems, "旧配置重启失败:"+describe(res, err))
-		} else if err := d.waitHealthyPrev(ctx, prev); err != nil {
-			problems = append(problems, "旧配置重启后仍不正常:"+err.Error())
-		}
-	case wasRunning:
-		// 部署前内核在跑、却没有我们的配置文件:不知道它用的是什么,不擅自停它
-		problems = append(problems, "部署前内核在运行但没有配置文件,无法确定该恢复成什么,没有改动服务")
-	default:
-		tail = "内核保持停止(部署前就没在运行)"
-		if res, err := d.Service.Do(ctx, d.ServiceName, "stop"); err != nil || !res.OK {
-			problems = append(problems, "停止内核失败:"+describe(res, err))
-		}
-	}
-	if len(problems) > 0 {
-		return DeployResult{Stage: stage, BadTags: []string{}, RolledBack: true,
-			Message: reason + ";" + restored + ",但" + strings.Join(problems, ";") + ",请检查内核服务"}
-	}
-	msg := reason + ";" + restored + "," + tail
-	if wasRunning && hadPrev {
-		// 旧配置的内核又健康了:BeforeApply 撤销过的 DNS 接管要接回去(没接回去也只是说明,不改回滚结果)
-		msg = joinNote(msg, d.afterRunning(ctx))
-	}
-	return DeployResult{Stage: stage, BadTags: []string{}, RolledBack: true, Message: msg}
-}
-
-// waitHealthyPrev 用旧配置的内容做健康检查(旧配置是原样的 JSON 字节,解析一下取控制接口和入站)。
-func (d *Deployer) waitHealthyPrev(ctx context.Context, prev []byte) error {
-	var cfg map[string]any
-	if err := json.Unmarshal(prev, &cfg); err != nil {
-		// 旧配置读不懂就只看进程是否在跑
-		cfg = map[string]any{}
-	}
-	return d.waitHealthy(ctx, cfg)
+	return store.WriteFileAtomic(path, []byte(strings.TrimRight(content, "\n")+"\n"), 0o644)
 }
 
 // ---------- 默认健康检查 ----------
@@ -467,6 +730,9 @@ func controllerOf(cfg map[string]any) (addr, secret string) {
 	secret, _ = api["secret"].(string)
 	return dialAddr(strings.TrimSpace(ec)), secret
 }
+
+// DialAddr 把监听地址换成本机能连的地址(空主机 / 0.0.0.0 / :: 换成回环);不是 host:port 返回空。
+func DialAddr(listen string) string { return dialAddr(listen) }
 
 // dialAddr 把监听地址换成本机能连的地址:空主机 / 0.0.0.0 / :: 都换成回环。
 func dialAddr(listen string) string {
@@ -522,12 +788,11 @@ func probeController(ctx context.Context, addr, secret string) error {
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
-	resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+	resp, err := kernelhttp.Do(req)
 	if err != nil {
 		return errors.New("控制接口还连不上")
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_, _ = kernelhttp.ReadBody(resp, 4<<10)
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("控制接口返回 %d", resp.StatusCode)
 	}

@@ -95,10 +95,11 @@ func fwdProxy(t *testing.T) (port int, hits func() int) {
 }
 
 type env struct {
-	mux  *http.ServeMux
-	subs *subs.Service
-	prof *profile.Service
-	hist *latencyhistory.Service
+	mux    *http.ServeMux
+	subs   *subs.Service
+	prof   *profile.Service
+	hist   *latencyhistory.Service
+	groups *nodegroups.Service
 }
 
 func newEnv(t *testing.T, singbox_ string) *env {
@@ -108,9 +109,12 @@ func newEnv(t *testing.T, singbox_ string) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	e := &env{subs: subs.New(st, nil), mux: http.NewServeMux()}
 	e.prof = profile.New(st, profile.CoreAdapter{C: cc}, nil)
 	groups := nodegroups.New(st, nodegroups.CoreAdapter{C: cc}, e.subs, nodegroups.ChainsFromProfile(e.prof))
+	e.groups = groups
 	gen := singbox.NewGenerator(cc, st, e.prof, groups, e.subs, singbox.System{}, singbox.Options{
 		RulesetDir: "/data/rules", CacheFile: "/data/cache.db", CertPath: "/etc/c.crt", KeyPath: "/etc/c.key",
 	})
@@ -123,9 +127,28 @@ func needSingBox(t *testing.T) string {
 	t.Helper()
 	p, err := exec.LookPath("sing-box")
 	if err != nil {
-		t.Skip("没有 sing-box,跳过(云端 Actions 里装好后跑)")
+		// 云端 Actions 里装了 sing-box,这些用例必须真跑:缺依赖时跳过就等于「绿勾但没测」。
+		// 2026-12-07 为此在 CI 里设 REQUIRE_SINGBOX=1,让缺依赖直接红。
+		if os.Getenv("REQUIRE_SINGBOX") != "" {
+			t.Fatalf("没有 sing-box,而 REQUIRE_SINGBOX 已设置:云端跑测试时缺依赖必须红,不能跳: %v", err)
+		}
+		t.Skip("没有 sing-box,跳过(设 REQUIRE_SINGBOX=1 可让缺依赖直接失败)")
 	}
 	return p
+}
+
+// 511 订阅分享链接不接受 http(s) 行（链式代理 input 才用 parseHTTPProxy）；测试里需要
+// 本地前向代理节点时，用等价 sing-box JSON HTTP outbound，不改变被测的延迟/链式路径。
+func httpProxySub(port int, tags ...string) string {
+	outs := make([]any, 0, len(tags))
+	for _, tag := range tags {
+		outs = append(outs, map[string]any{
+			"type": "http", "tag": tag, "server": "127.0.0.1", "server_port": port,
+			"username": "u", "password": "p",
+		})
+	}
+	b, _ := json.Marshal(map[string]any{"outbounds": outs})
+	return string(b)
 }
 
 func (e *env) addSub(t *testing.T, name, content string) {
@@ -172,12 +195,28 @@ func TestStoredJobs(t *testing.T) {
 	bin := needSingBox(t)
 	port, hits := fwdProxy(t)
 	e := newEnv(t, bin)
-	e.addSub(t, "A", fmt.Sprintf("http://u:p@127.0.0.1:%d#PX 01\n", port))
+	e.addSub(t, "A", httpProxySub(port, "PX 01"))
+
+	// 第 3 个 job 用的是默认 urltest 组名。先确认这个组真的在:否则它和「已删除的节点」
+	// 一样,只是因为名字不存在才 not-found —— 断言会空转(2026-12-07 就这么绿了很久)。
+	gs, err := e.groups.Groups(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inGroup := false
+	for _, g := range gs {
+		if m, ok := g.(map[string]any); ok && m["name"] == "所有-自动" {
+			inGroup = true
+		}
+	}
+	if !inGroup {
+		t.Fatalf("默认组「所有-自动」不在节点组里,后面那条 not-found 就证明不了「组不参与节点测速」: %v", gs)
+	}
 
 	w := e.post(t, "/api/openbox/nodes/latency", map[string]any{"jobs": []any{
 		map[string]any{"tag": "PX 01", "url": target},
 		map[string]any{"tag": "已删除的节点", "url": target},
-		map[string]any{"tag": "自动选择", "url": target}, // 是组
+		map[string]any{"tag": "所有-自动", "url": target}, // 是默认的 urltest 组(82a801da 起默认组叫这个名)
 	}, "timeoutMs": 3000})
 	res := decodeResults(t, w)
 	if len(res) != 3 {
@@ -216,7 +255,7 @@ func TestStoredJobsRecordFalse(t *testing.T) {
 	bin := needSingBox(t)
 	port, _ := fwdProxy(t)
 	e := newEnv(t, bin)
-	e.addSub(t, "A", fmt.Sprintf("http://u:p@127.0.0.1:%d#PX 01\n", port))
+	e.addSub(t, "A", httpProxySub(port, "PX 01"))
 	w := e.post(t, "/api/openbox/nodes/latency", map[string]any{"jobs": []any{
 		map[string]any{"tag": "PX 01", "url": target, "record": false},
 	}, "timeoutMs": 3000})
@@ -235,7 +274,7 @@ func TestStoredJobsStream(t *testing.T) {
 	bin := needSingBox(t)
 	port, _ := fwdProxy(t)
 	e := newEnv(t, bin)
-	e.addSub(t, "A", fmt.Sprintf("http://u:p@127.0.0.1:%d#PX 01\nhttp://u:p@127.0.0.1:%d#PX 02\n", port, port))
+	e.addSub(t, "A", httpProxySub(port, "PX 01", "PX 02"))
 
 	w := e.post(t, "/api/openbox/nodes/latency", map[string]any{"progress": true, "jobs": []any{
 		map[string]any{"tag": "PX 01", "url": target}, map[string]any{"tag": "PX 02", "url": target}, map[string]any{"tag": "nope", "url": target},
@@ -292,7 +331,7 @@ func TestPreview(t *testing.T) {
 	}
 	// 没保存的订阅:内容直接给,按预览出来的节点名测
 	w := e.post(t, "/api/openbox/nodes/latency", map[string]any{
-		"content": fmt.Sprintf("http://u:p@127.0.0.1:%d#PV 01\n", port), "name": "X", "tags": []string{"PV 01", "没有"},
+		"content": httpProxySub(port, "PV 01"), "name": "X", "tags": []string{"PV 01", "没有"},
 		"renameOptions": map[string]any{"enabled": false},
 	})
 	res := decodeResults(t, w)
@@ -310,8 +349,9 @@ func TestPreview(t *testing.T) {
 	if w := e.post(t, "/api/openbox/nodes/latency", map[string]any{"content": "x", "tags": []string{}}); w.Code != 400 {
 		t.Fatalf("tags 为空应 400: %d", w.Code)
 	}
-	if w := e.post(t, "/api/openbox/nodes/latency", map[string]any{"loginId": "abc", "tags": []string{"a"}}); w.Code != 501 {
-		t.Fatalf("login 来源应 501: %d %s", w.Code, w.Body)
+	// 登录来源已实装:loginId 认不出(这里没登录过)与预览同口径,回 400
+	if w := e.post(t, "/api/openbox/nodes/latency", map[string]any{"loginId": "abc", "tags": []string{"a"}}); w.Code != 400 {
+		t.Fatalf("未知 loginId 应 400: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -319,7 +359,7 @@ func TestChain(t *testing.T) {
 	bin := needSingBox(t)
 	port, hits := fwdProxy(t)
 	e := newEnv(t, bin)
-	e.addSub(t, "A", fmt.Sprintf("http://u:p@127.0.0.1:%d#PX 01\n", port))
+	e.addSub(t, "A", httpProxySub(port, "PX 01"))
 
 	w := e.post(t, "/api/openbox/chain-proxies/latency", map[string]any{
 		"link": fmt.Sprintf("http://u:p@127.0.0.1:%d#CH", port), "upstream": "PX 01", "testUrl": target, "timeoutMs": 3000,
@@ -337,7 +377,7 @@ func TestChain(t *testing.T) {
 	}
 	// 上游是组:via 取组里默认选中的节点
 	w = e.post(t, "/api/openbox/chain-proxies/latency", map[string]any{
-		"link": fmt.Sprintf("http://u:p@127.0.0.1:%d#CH", port), "upstream": "自动选择", "testUrl": target, "timeoutMs": 3000,
+		"link": fmt.Sprintf("http://u:p@127.0.0.1:%d#CH", port), "upstream": "所有-自动", "testUrl": target, "timeoutMs": 3000,
 	})
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
 	if w.Code != 200 || out["via"] != "PX 01" {
@@ -347,18 +387,23 @@ func TestChain(t *testing.T) {
 		"没有链接":   {"upstream": "PX 01"},
 		"没有上游":   {"link": "http://u:p@127.0.0.1:1#CH"},
 		"链接解析不了": {"link": "not a link", "upstream": "PX 01"},
-		"上游不存在":  {"link": "http://u:p@127.0.0.1:1#CH", "upstream": "不存在的节点"},
 	} {
 		if w := e.post(t, "/api/openbox/chain-proxies/latency", body); w.Code != 400 {
 			t.Fatalf("%s 应 400: %d %s", name, w.Code, w.Body)
 		}
+	}
+	// 511：上游不是可测节点时返回 409，并说明此刻落在哪个节点。
+	if w := e.post(t, "/api/openbox/chain-proxies/latency", map[string]any{
+		"link": "http://u:p@127.0.0.1:1#CH", "upstream": "不存在的节点",
+	}); w.Code != 409 || !strings.Contains(w.Body.String(), "不是可以测的节点") {
+		t.Fatalf("上游不存在应 409: %d %s", w.Code, w.Body)
 	}
 }
 
 func TestNoSingBox(t *testing.T) {
 	port, _ := fwdProxy(t)
 	e := newEnv(t, "/nonexistent/sing-box")
-	e.addSub(t, "A", fmt.Sprintf("http://u:p@127.0.0.1:%d#PX 01\n", port))
+	e.addSub(t, "A", httpProxySub(port, "PX 01"))
 	w := e.post(t, "/api/openbox/nodes/latency", map[string]any{"jobs": []any{map[string]any{"tag": "PX 01", "url": target}}})
 	if w.Code != 503 || !strings.Contains(w.Body.String(), "sing-box") {
 		t.Fatalf("%d %s", w.Code, w.Body)
@@ -375,8 +420,8 @@ func TestBadRequests(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/openbox/nodes/latency", nil)
 	w := httptest.NewRecorder()
 	e.mux.ServeHTTP(w, req)
-	if w.Code != 405 {
-		t.Fatalf("GET 应 405: %d", w.Code)
+	if w.Code != 404 {
+		t.Fatalf("GET 应 404: %d", w.Code)
 	}
 }
 
@@ -460,7 +505,7 @@ func TestChainIP(t *testing.T) {
 	bin := needSingBox(t)
 	port := ipProxy(t, fakeIPServices(t))
 	e := newEnv(t, bin)
-	e.addSub(t, "A", fmt.Sprintf("http://u:p@127.0.0.1:%d#PX 01\n", port))
+	e.addSub(t, "A", httpProxySub(port, "PX 01"))
 	link := fmt.Sprintf("http://u:p@127.0.0.1:%d#CH", port)
 	call := func(ipUrls any) (int, map[string]any) {
 		body := map[string]any{"link": link, "upstream": "PX 01", "testUrl": target, "timeoutMs": 3000}
@@ -499,7 +544,7 @@ func TestChainIP(t *testing.T) {
 		}
 	}
 
-	// 不在白名单里的地址一律 400,文案带「ipUrls」(前端靠它降级重测),而且一个请求都不会发出去
+	// 不在白名单里的地址一律 400，511 文案为「IP 信息接口仅支持 Net.Coffee」，而且一个请求都不会发出去
 	for _, bad := range [][]string{
 		{"http://ip.net.coffee/cdn-cgi/trace"}, {"https://example.com/ip"}, {"https://u:p@ip.net.coffee"}, {"https://ip.net.coffee:8443"},
 		{""}, {"ip.net.coffee"}, {"https://ip.net.coffee", "https://evil.test"}, {"https://ip.net.coffee.evil.test"},
@@ -507,8 +552,8 @@ func TestChainIP(t *testing.T) {
 		{"https://api.ip.sb/geoip"}, {"https://ipwho.is"}, {"https://api.ipapi.is"},
 	} {
 		code, out = call(bad)
-		if msg, _ := out["error"].(string); code != 400 || !strings.Contains(msg, "ipUrls") {
-			t.Fatalf("%v 应 400 且带 ipUrls: %d %v", bad, code, out)
+		if msg, _ := out["error"].(string); code != 400 || msg != "IP 信息接口仅支持 Net.Coffee" {
+			t.Fatalf("%v 应 400 且提示仅支持 Net.Coffee: %d %v", bad, code, out)
 		}
 	}
 }
@@ -521,7 +566,7 @@ func TestChainIPLineDown(t *testing.T) {
 	dead := l.Addr().(*net.TCPAddr).Port
 	l.Close()
 	e := newEnv(t, bin)
-	e.addSub(t, "A", fmt.Sprintf("http://u:p@127.0.0.1:%d#PX 01\n", dead))
+	e.addSub(t, "A", httpProxySub(dead, "PX 01"))
 	w := e.post(t, "/api/openbox/chain-proxies/latency", map[string]any{
 		"link": fmt.Sprintf("http://u:p@127.0.0.1:%d#CH", port), "upstream": "PX 01", "testUrl": target, "timeoutMs": 2000,
 		"ipUrls": []string{"https://ip.net.coffee/cdn-cgi/trace"},
@@ -550,5 +595,16 @@ func TestNormalizeIPURLs(t *testing.T) {
 	}
 	if got, err := normalizeIPURLs(nil); err != nil || len(got) != 0 {
 		t.Fatalf("%v %v", got, err)
+	}
+}
+
+func TestDecodeChainReqTopLevelTypeErrorsMatch511(t *testing.T) {
+	for _, c := range []struct{ body, want string }{
+		{"[]", "json: cannot unmarshal array into Go value of type map[string]interface {}"},
+		{`"x"`, "json: cannot unmarshal string into Go value of type map[string]interface {}"},
+	} {
+		if _, msg := decodeChainReq([]byte(c.body)); msg != c.want {
+			t.Fatalf("%s: %q", c.body, msg)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package sub
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -18,6 +19,12 @@ import (
 const (
 	yamlMaxDepth = 64
 	yamlMaxFlow  = 32
+)
+
+var (
+	errYAMLDuplicateKey  = errors.New("duplicate key")
+	errYAMLAliasNotFound = errors.New("alias not found")
+	errYAMLBadMerge      = errors.New("bad merge")
 )
 
 type yamlLine struct {
@@ -75,10 +82,10 @@ func yamlPrepare(src string) ([]yamlLine, error) {
 			continue
 		}
 		if s == "---" || s == "..." {
-			if len(out) > 0 {
-				return nil, fmt.Errorf("第 %d 行:不支持多文档", i+1)
+			if len(out) == 0 {
+				continue
 			}
-			continue
+			break
 		}
 		indent := 0
 		for indent < len(s) && s[indent] == ' ' {
@@ -257,6 +264,35 @@ func (p *yamlParser) seq(indent int) (any, error) {
 			out = append(out, v)
 			continue
 		}
+		if rest[0] == '&' {
+			name, remain := splitAnchor(rest)
+			if remain == "" {
+				p.pos++
+				v, err := p.block(indent + 1)
+				if err != nil {
+					return nil, err
+				}
+				p.anchors[name] = v
+				out = append(out, v)
+				continue
+			}
+			p.pos++
+			v, err := p.value(rest)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+			continue
+		}
+		if rest[0] == '*' {
+			p.pos++
+			v, err := p.value(rest)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+			continue
+		}
 		// 「- key: v」:把剩余部分当作缩进更深的一行重新解析
 		p.lines[p.pos] = yamlLine{no: ln.no, indent: indent + 1 + (len(after) - len(rest)), text: rest}
 		v, err := p.block(indent + 1)
@@ -271,6 +307,7 @@ func (p *yamlParser) seq(indent int) (any, error) {
 func (p *yamlParser) mapping(indent int) (any, error) {
 	m := map[string]any{}
 	var merges []any
+	hasMerge := false
 	for p.pos < len(p.lines) && p.lines[p.pos].indent == indent && !isSeqItem(p.lines[p.pos].text) {
 		ln := p.lines[p.pos]
 		key, rest, ok := splitKey(ln.text)
@@ -302,8 +339,18 @@ func (p *yamlParser) mapping(indent int) (any, error) {
 			p.anchors[anchor] = v
 		}
 		if key == "<<" {
+			if hasMerge || !validMerge(v) {
+				if hasMerge {
+					return nil, errYAMLDuplicateKey
+				}
+				return nil, errYAMLBadMerge
+			}
+			hasMerge = true
 			merges = append(merges, v)
 			continue
+		}
+		if _, exists := m[key]; exists {
+			return nil, errYAMLDuplicateKey
 		}
 		m[key] = v
 	}
@@ -321,6 +368,24 @@ func splitAnchor(s string) (name, rest string) {
 		return s, ""
 	}
 	return s[:i], strings.TrimSpace(s[i+1:])
+}
+
+func validMerge(v any) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		return true
+	case []any:
+		if len(t) == 0 {
+			return false
+		}
+		for _, e := range t {
+			if _, ok := e.(map[string]any); !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // applyMerges 实现 YAML 的合并键:显式写出的键优先;多个来源时靠前的优先。
@@ -366,6 +431,9 @@ func (p *yamlParser) value(s string) (any, error) {
 		f := &yamlFlow{s: s, p: p}
 		v, err := f.value()
 		if err != nil {
+			if errors.Is(err, errYAMLDuplicateKey) || errors.Is(err, errYAMLAliasNotFound) {
+				return nil, err
+			}
 			return nil, p.errf("%v", err)
 		}
 		f.skip()
@@ -385,7 +453,7 @@ func (p *yamlParser) value(s string) (any, error) {
 	case s[0] == '*':
 		v, ok := p.anchors[s[1:]]
 		if !ok {
-			return nil, p.errf("别名 %s 找不到定义", s)
+			return nil, fmt.Errorf("%w: %v", errYAMLAliasNotFound, p.errf("别名 %s 找不到定义", s))
 		}
 		return v, nil
 	case s[0] == '|' || s[0] == '>':
@@ -393,6 +461,10 @@ func (p *yamlParser) value(s string) (any, error) {
 	}
 	return yamlPlain(s), nil
 }
+
+// yamlNumber 表示未加引号的数字标量(保留原始文本,避免前导零/大数丢精度);
+// 与带引号的字符串区分开,供需要判断 YAML 原始类型的地方使用。
+type yamlNumber string
 
 func yamlPlain(s string) any {
 	switch s {
@@ -403,7 +475,16 @@ func yamlPlain(s string) any {
 	case "null", "Null", "NULL", "~":
 		return nil
 	}
-	return strings.TrimPrefix(s, "!!str ")
+	s = strings.TrimPrefix(s, "!!str ")
+	if s != "" {
+		if _, err := strconv.ParseInt(s, 0, 64); err == nil {
+			return yamlNumber(s)
+		}
+		if _, err := strconv.ParseFloat(s, 64); err == nil {
+			return yamlNumber(s)
+		}
+	}
+	return s
 }
 
 // yamlQuoted 从 s[i] 的引号开始读一个带引号的字符串,返回内容和结束后的下标。
@@ -519,7 +600,7 @@ func (f *yamlFlow) value() (any, error) {
 		}
 		v, ok := f.p.anchors[f.s[start:f.i]]
 		if !ok {
-			return nil, fmt.Errorf("别名 *%s 找不到定义", f.s[start:f.i])
+			return nil, fmt.Errorf("%w: %v", errYAMLAliasNotFound, fmt.Errorf("别名 *%s 找不到定义", f.s[start:f.i]))
 		}
 		return v, nil
 	}
@@ -574,6 +655,7 @@ func (f *yamlFlow) mapping() (any, error) {
 	f.i++ // {
 	m := map[string]any{}
 	var merges []any
+	hasMerge := false
 	for {
 		f.skip()
 		if f.i >= len(f.s) {
@@ -605,8 +687,18 @@ func (f *yamlFlow) mapping() (any, error) {
 			}
 		}
 		if key == "<<" {
+			if hasMerge || !validMerge(v) {
+				if hasMerge {
+					return nil, errYAMLDuplicateKey
+				}
+				return nil, errYAMLBadMerge
+			}
+			hasMerge = true
 			merges = append(merges, v)
 		} else {
+			if _, exists := m[key]; exists {
+				return nil, errYAMLDuplicateKey
+			}
 			m[key] = v
 		}
 		f.skip()

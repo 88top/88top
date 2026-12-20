@@ -22,6 +22,8 @@ type fake struct {
 	did      []string
 	result   system.ActionResult
 	doErr    error
+	// seq 非空时把动作也记进这条共享时间线(用来断言「先取消部署、再停」的先后)
+	seq *[]string
 }
 
 func (f *fake) Status(_ context.Context, name string) (system.ServiceInfo, error) {
@@ -33,6 +35,9 @@ func (f *fake) Status(_ context.Context, name string) (system.ServiceInfo, error
 
 func (f *fake) Do(_ context.Context, name, action string) (system.ActionResult, error) {
 	f.did = append(f.did, name+" "+action)
+	if f.seq != nil {
+		*f.seq = append(*f.seq, name+" "+action)
+	}
 	return f.result, f.doErr
 }
 
@@ -55,7 +60,7 @@ func TestStatus(t *testing.T) {
 		"openbox-backend": {Autostart: &yes},
 	}}
 	rec := do(setup(f, system.InitOpenWrt), http.MethodGet, "/api/openbox/service/status")
-	if rec.Code != 200 || rec.Header().Get("Cache-Control") == "" {
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "" {
 		t.Fatalf("%d %v", rec.Code, rec.Header())
 	}
 	var got map[string]any
@@ -67,8 +72,11 @@ func TestStatus(t *testing.T) {
 	if core["running"] != true || core["autostart"] != true {
 		t.Fatalf("core=%v", core)
 	}
-	if panel["running"] != true || panel["autostart"] != true {
+	if panel["running"] != true {
 		t.Fatalf("panel=%v", panel)
+	}
+	if _, has := panel["autostart"]; has {
+		t.Fatalf("511 的 panel 不带 autostart: %v", panel)
 	}
 	if got["platform"] != "openwrt" || got["arch"] != "arm64" {
 		t.Fatalf("%v", got)
@@ -129,7 +137,7 @@ func TestActionErrors(t *testing.T) {
 	}
 	// 只接受 POST
 	rec = do(setup(f, system.InitSystemd), http.MethodGet, "/api/openbox/service/core/start")
-	if rec.Code != http.StatusMethodNotAllowed {
+	if rec.Code != http.StatusNotFound {
 		t.Fatalf("%d", rec.Code)
 	}
 }
@@ -145,7 +153,7 @@ func TestKernelVersion(t *testing.T) {
 	mux := http.NewServeMux()
 	Register(mux, Deps{Services: &fake{}, Kind: system.InitNone, SingBox: bin})
 	rec := do(mux, http.MethodGet, "/api/openbox/kernel/version")
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"1.14.4"`) || !strings.Contains(rec.Body.String(), `"ok":true`) {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"sing-box version 1.14.4"`) || !strings.Contains(rec.Body.String(), `"ok":true`) {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	mux = http.NewServeMux()
@@ -336,7 +344,7 @@ func TestKernelVersionSelection(t *testing.T) {
 
 	// 没有选择文件:sing-box,Mihomo 在 PATH 里能找到 → mihomoAvailable
 	code, got := kernelVersionBody(t, Deps{SingBox: sb, Mihomo: mh, KernelFile: sel})
-	if code != 200 || got["kernel"] != "sing-box" || got["version"] != "1.14.4" || got["ok"] != true || got["mihomoAvailable"] != true {
+	if code != 200 || got["kernel"] != "sing-box" || got["version"] != "sing-box version 1.14.4" || got["ok"] != true || got["mihomoAvailable"] != true || got["mihomoInstalled"] != true {
 		t.Fatalf("%d %v", code, got)
 	}
 	// 选了 mihomo:版本取 mihomo -v 的第一行
@@ -350,13 +358,13 @@ func TestKernelVersionSelection(t *testing.T) {
 	// 安装包没带 Mihomo:mihomoAvailable=false(没配置路径、或路径找不到都一样)
 	for _, mihomo := range []string{"", "no-such-mihomo"} {
 		code, got = kernelVersionBody(t, Deps{SingBox: sb, Mihomo: mihomo})
-		if code != 200 || got["kernel"] != "sing-box" || got["mihomoAvailable"] != false {
+		if code != 200 || got["kernel"] != "sing-box" || got["mihomoAvailable"] != false || got["mihomoInstalled"] != false {
 			t.Fatalf("%q: %d %v", mihomo, code, got)
 		}
 	}
 	// 选了 mihomo 但没有 Mihomo:仍是 200,ok=false,version 为空
 	code, got = kernelVersionBody(t, Deps{SingBox: sb, Mihomo: "no-such-mihomo", KernelFile: sel})
-	if code != 200 || got["kernel"] != "mihomo" || got["ok"] != false || got["version"] != "" || got["mihomoAvailable"] != false {
+	if code != 200 || got["kernel"] != "mihomo" || got["ok"] != false || got["version"] != "" || got["mihomoAvailable"] != false || got["mihomoInstalled"] != false {
 		t.Fatalf("%d %v", code, got)
 	}
 	// 选择文件无效:500,不假装成 sing-box

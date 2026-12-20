@@ -8,7 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -41,7 +41,7 @@ type DHCPLease struct {
 
 const (
 	vtermDHCPTimeout = 20 * time.Second
-	vtermScriptName  = "obterm-dhcp.sh"
+	vtermScriptName  = "openbox-probe-dhcp.sh"
 )
 
 // udhcpc 在事件发生时运行这个脚本、把租约放在环境变量里;脚本只把值逐行打到标准输出,
@@ -173,13 +173,15 @@ func (n *VTermNet) PointGatewayAt(ctx context.Context, v VirtualTerminal, gatewa
 // runDHCPClient 在命名空间里跑一次 kind 种类的客户端并解析出租约;临时文件(回调脚本、dhclient 的
 // pid / 租约文件)用完就删,不论成败。
 func (n *VTermNet) runDHCPClient(ctx context.Context, ns, peer, client, kind string) (DHCPLease, error) {
-	base := filepath.Base(client)
+	base := path.Base(client)
 	dir := n.ScriptDir
 	if dir == "" {
 		dir = os.TempDir()
 	}
 	writeScript := func(body string) (string, error) {
-		script := filepath.Join(dir, vtermScriptName)
+		// 这些路径是给命名空间里的 Linux 程序用的(ip netns exec … -s <脚本>),必须用 POSIX 分隔符:
+		// filepath.Join 在非 Linux 宿主上会拼成 Windows 反斜杠,本地测试因此和真机不一致。
+		script := path.Join(dir, vtermScriptName)
 		if err := n.writeFile(script, []byte(body), 0o700); err != nil {
 			return "", fmt.Errorf("写不了取址回调脚本 %s:%w", script, err)
 		}
@@ -215,8 +217,8 @@ func (n *VTermNet) runDHCPClient(ctx context.Context, ns, peer, client, kind str
 		if err != nil {
 			return DHCPLease{}, err
 		}
-		pid := filepath.Join(dir, "obterm-dhclient.pid")
-		lf := filepath.Join(dir, "obterm-dhclient.leases")
+		pid := path.Join(dir, "openbox-probe-dhclient.pid")
+		lf := path.Join(dir, "openbox-probe-dhclient.leases")
 		defer func() {
 			_ = n.remove(script)
 			_ = n.remove(pid)
@@ -244,7 +246,9 @@ func (n *VTermNet) runDHCPClient(ctx context.Context, ns, peer, client, kind str
 		return DHCPLease{}, err
 	}
 	defer func() { _ = n.remove(script) }()
-	r, err := runIn("-i", peer, "-n", "-q", "-f", "-t", "3", "-T", "2", "-s", script)
+	// -x hostname:DHCP 请求里带上主机名(上游 udhcpc 也是这么发的):路由器 / 旁路由的租约表里
+	// 这台虚拟终端显示成 openbox-probe,而不是一串 MAC 或别人的默认名。
+	r, err := runIn("-i", peer, "-n", "-q", "-f", "-t", "3", "-T", "2", "-x", "hostname:"+VTermProbeName, "-s", script)
 	if err != nil {
 		return DHCPLease{}, err
 	}

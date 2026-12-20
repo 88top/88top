@@ -4,8 +4,11 @@ package contentfilter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 
 	cf "github.com/timeflysoon/Open-Box/backend/internal/contentfilter"
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
@@ -80,7 +83,6 @@ func (h *handlers) reply(w http.ResponseWriter, l cf.List, err error, fallback s
 }
 
 func (h *handlers) list(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	l, err := h.s.List(r.Context())
 	h.reply(w, l, err, "读取内容过滤失败")
 }
@@ -95,21 +97,63 @@ type saveBody struct {
 }
 
 func (h *handlers) save(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	var b saveBody
-	if !httpx.DecodeJSON(w, r, &b, maxBody) {
+	// 511:保存接口的坏 JSON / 空体统一回 invalid content filter payload(与 preview 一致)。
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if rerr != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(rerr, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
+		httpx.Error(w, http.StatusBadRequest, "invalid content filter payload")
 		return
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		httpx.Error(w, http.StatusBadRequest, "invalid content filter payload")
+		return
+	}
+	// 字段类型不符按「没传」处理(如 arguments:[] 由服务报规则文件为空),顶层不是对象仍 invalid payload。
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid content filter payload")
+		return
+	}
+	b.ID, _ = m["id"].(string)
+	b.Name, _ = m["name"].(string)
+	b.Dialect, _ = m["dialect"].(string)
+	b.SourceURL, _ = m["sourceUrl"].(string)
+	if t, ok := m["text"].(string); ok {
+		b.Text = &t
+	}
+	if a, ok := m["arguments"].(map[string]any); ok {
+		b.Arguments = a
 	}
 	l, err := h.s.Save(r.Context(), cf.SaveInput{
 		ID: b.ID, Name: b.Name, Dialect: b.Dialect, SourceURL: b.SourceURL, Text: b.Text, Arguments: b.Arguments,
 	})
+	if errors.Is(err, cf.ErrNotFound) {
+		// 511:POST 带不存在的 id 保存统一 400 规则集不存在(PATCH/DELETE 仍是 404)。
+		httpx.Error(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	h.reply(w, l, err, "保存内容过滤失败")
 }
 
 func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	var b saveBody
-	if !httpx.DecodeJSON(w, r, &b, maxBody) {
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if rerr != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(rerr, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
+		httpx.Error(w, http.StatusBadRequest, "invalid content filter payload")
+		return
+	}
+	if strings.TrimSpace(string(raw)) == "" || json.Unmarshal(raw, &b) != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid content filter payload")
 		return
 	}
 	text, err := h.s.Preview(r.Context(), cf.PreviewInput{Dialect: b.Dialect, SourceURL: b.SourceURL, Arguments: b.Arguments})
@@ -121,35 +165,37 @@ func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) patch(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
+	id := r.PathValue("id")
+	if _, err := h.s.Source(r.Context(), id); err != nil {
+		h.reply(w, cf.List{}, err, "修改内容过滤失败")
+		return
+	}
 	var b struct {
-		Enabled *bool `json:"enabled"`
+		Enabled any `json:"enabled"`
 	}
 	if !httpx.DecodeJSON(w, r, &b, 4<<10) {
 		return
 	}
-	if b.Enabled == nil {
-		httpx.Error(w, http.StatusBadRequest, "缺少 enabled")
+	on, ok := b.Enabled.(bool)
+	if !ok {
+		httpx.Error(w, http.StatusBadRequest, "开关格式不合法")
 		return
 	}
-	l, err := h.s.SetEnabled(r.Context(), r.PathValue("id"), *b.Enabled)
+	l, err := h.s.SetEnabled(r.Context(), id, on)
 	h.reply(w, l, err, "修改内容过滤失败")
 }
 
 func (h *handlers) delete(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	l, err := h.s.Delete(r.Context(), r.PathValue("id"))
 	h.reply(w, l, err, "删除内容过滤失败")
 }
 
 func (h *handlers) restore(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	l, err := h.s.RestoreDefaults(r.Context())
 	h.reply(w, l, err, "恢复默认失败")
 }
 
 func (h *handlers) source(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	text, err := h.s.Source(r.Context(), r.PathValue("id"))
 	if err != nil {
 		fail(w, err, "读取规则文本失败")

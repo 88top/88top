@@ -31,35 +31,48 @@
         <!-- 内核参数:DNS 劫持、直连、IPv6、测速地址。改动写进档案,重启内核后生效。
              相邻的设置合成三张大卡片,卡片之间用分隔线隔开。 -->
         <template v-if="profile">
-          <div class="card bg-base-100 border-base-300/60 border">
-            <div class="kernel-group">
-              <DirectBypassCard
-                :profile="profile"
-                :patch-profile="patchProfile"
-              />
-              <BlockQuicCard
-                :profile="profile"
-                :patch-profile="patchProfile"
-              />
-              <BypassPortsCard
-                :profile="profile"
-                :patch-profile="patchProfile"
-              />
-              <!-- Mihomo 才有:额外 TLS 嗅探端口 -->
+          <!-- 与上游一致:一张大卡片,子卡片用 embedded,之间用分隔线隔开;kernel-group 只借用本页的胶囊形控件样式 -->
+          <div class="card bg-base-100 border-base-300/60 kernel-group overflow-hidden border">
+            <DirectBypassCard
+              :profile="profile"
+              :patch-profile="patchProfile"
+              embedded
+            />
+            <div class="border-base-300/60 mx-[var(--app-card-space)] border-t"></div>
+            <BlockQuicCard
+              :profile="profile"
+              :patch-profile="patchProfile"
+              embedded
+            />
+            <div class="border-base-300/60 mx-[var(--app-card-space)] border-t"></div>
+            <BypassPortsCard
+              :profile="profile"
+              :patch-profile="patchProfile"
+              embedded
+            />
+            <div class="border-base-300/60 mx-[var(--app-card-space)] border-t"></div>
+            <!-- Mihomo 才有:额外 TLS 嗅探端口 -->
+            <template v-if="kernelVersion?.kernel === 'mihomo'">
               <MihomoTlsSniffPortsCard
-                v-if="kernelVersion?.kernel === 'mihomo'"
                 :profile="profile"
                 :patch-profile="patchProfile"
               />
+              <div class="border-base-300/60 mx-[var(--app-card-space)] border-t"></div>
+            </template>
+            <!-- 容器(Docker 旁路由)里没有 IPv6 开关 -->
+            <template v-if="serviceStatus?.platform !== 'container'">
               <Ipv6Card
                 :profile="profile"
                 :patch-profile="patchProfile"
+                embedded
               />
-              <TunOptionsCard
-                :profile="profile"
-                :patch-profile="patchProfile"
-              />
-            </div>
+              <div class="border-base-300/60 mx-[var(--app-card-space)] border-t"></div>
+            </template>
+            <TunOptionsCard
+              :profile="profile"
+              :patch-profile="patchProfile"
+              embedded
+            />
           </div>
 
           <div class="card bg-base-100 border-base-300/60 border">
@@ -197,8 +210,8 @@ onMounted(async () => {
   margin-inline: var(--app-card-space, 12px);
   border-top: 1px solid var(--app-divider-color, color-mix(in oklab, var(--color-base-300) 60%, transparent));
 }
-/* 每张设置卡片里,标题和它下面的说明之间再空出 4px,与上游 v0.1.317 一致 */
-.kernel-group .card-body > div:first-child > p {
+/* 其余两组还是旧结构:标题和说明之间再空出 4px(第一组已是上游 v0.1.500 的 gap-1 结构,不再叠加) */
+.kernel-group:not(.overflow-hidden) .card-body > div:first-child > p {
   margin-top: 0.25rem;
 }
 /* 这一页的按钮、输入框、下拉、黑白名单切换统一用胶囊形,和上游一致。

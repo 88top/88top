@@ -2,7 +2,9 @@ package singbox
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -132,6 +134,16 @@ func (l ListFiles) syncOne(ctx context.Context, u, tag string, rep *ListReport, 
 	domPath := filepath.Join(l.Dir, tag+".srs")
 	ipPath := filepath.Join(l.Dir, tag+"-ip.srs")
 	fallback := func(reason string) {
+		// 沿用旧文件前先验明正身:早先版本(或上游 Node 版)把域名和 IP 混编在同一份 list-<hash>.srs 里,
+		// 沿用它就会被当成纯域名集引用进 DNS 规则,sing-box 1.14 起直接 FATAL:
+		//   validate dns rule[N]: Legacy Address Filter Fields in DNS rules is deprecated
+		// 域名那份里查出 ip_cidr 就删掉不用(换成「没有这份」),宁可这条名单暂时不生效,也不能让内核起不来。
+		if hasSRS(domPath) && srsHasIPCIDR(ctx, l.SingBox, domPath) {
+			if os.Remove(domPath) == nil {
+				rep.Pruned = append(rep.Pruned, domPath)
+			}
+			reason += "(旧的域名文件里混有 IP 规则,已弃用)"
+		}
 		d, i := hasSRS(domPath), hasSRS(ipPath)
 		if d || i {
 			rep.Shapes[tag] = ListShape{Domain: d, IP: i}
@@ -267,8 +279,28 @@ type ListedBuilder struct {
 	Lists ListFiles
 }
 
-// Build 实现 Builder。规则集链接没处理好的(没有旧文件可沿用),原因记在 Built.ListIssues,部署据此报缺。
+// Build 实现 Builder。规则集链接没处理好的(没有旧文件可沿用),原因记在 Built.ListIssues。
+//
+// 失败的链接不能让它「不在形状表里」:core 对形状表里没有的 tag 按老规矩引用一份
+// (见 core/internal/routing 的 routeRulesetTags),于是会生成一个指向不存在文件的
+// rule_set,部署阶段判「规则集还没准备好」整体拒绝,内核直接起不来。
+// 真机现象:--purge 卸载后重装,data/rules/ 里的 list-*.srs 没了,raw.githubusercontent.com
+// 又连不上,两个规则集链接把整个内核卡死在「启动失败」。
+//
+// 所以这里把失败的 tag 补成「空形状」:core 看到 has=true 但 domain / ip 都为 false,
+// 两份都不引用,内核照常起来;哪几条没生效由 Built.ListIssues 带给用户看。
 func (b ListedBuilder) Build(ctx context.Context) (*Built, error) {
+	return b.build(ctx, nil)
+}
+
+// BuildPatch 与 Build 相同,只是把 profilePatch 盖在档案上再生成配置。
+// 给「auto_redirect 起不来、关掉它重新生成一份纯 tun 配置」用(上游 deploy.mjs 的 rebuild):
+// 不能只把字段删掉 —— 排除表、DNS 改写、入口旁路都跟着变,所以整份重新生成。
+func (b ListedBuilder) BuildPatch(ctx context.Context, profilePatch map[string]any) (*Built, error) {
+	return b.build(ctx, profilePatch)
+}
+
+func (b ListedBuilder) build(ctx context.Context, profilePatch map[string]any) (*Built, error) {
 	urls, err := b.Gen.RuleListURLs(ctx)
 	if err != nil {
 		return nil, err
@@ -277,7 +309,17 @@ func (b ListedBuilder) Build(ctx context.Context) (*Built, error) {
 	if err != nil {
 		return nil, err
 	}
-	built, err := b.Gen.BuildWith(ctx, &Override{RuleLists: rep.Shapes})
+	// 复制一份再补空形状,不改 Sync 返回的报告(它要如实反映「写/留/删/缺」)
+	shapes := make(map[string]ListShape, len(rep.Shapes)+len(rep.Issues))
+	for k, v := range rep.Shapes {
+		shapes[k] = v
+	}
+	for _, is := range rep.Issues {
+		if _, ok := shapes[is.Tag]; !ok {
+			shapes[is.Tag] = ListShape{Domain: false, IP: false}
+		}
+	}
+	built, err := b.Gen.BuildWith(ctx, &Override{RuleLists: shapes, ProfilePatch: profilePatch})
 	if err != nil {
 		return nil, err
 	}
@@ -288,4 +330,60 @@ func (b ListedBuilder) Build(ctx context.Context) (*Built, error) {
 		}
 	}
 	return built, nil
+}
+
+// srsHasIPCIDR 判断一份已编好的 .srs 里有没有 ip_cidr 类条件(含嵌套的 logical 规则)。
+// 靠 `sing-box rule-set decompile` 还原源码后查字段名;找不到 sing-box、解不开时按「没有」处理——
+// 那种情况下本来也编不了新文件、起不了 sing-box 内核,不在这里多拦一道。
+func srsHasIPCIDR(ctx context.Context, singBox, path string) bool {
+	bin := singBox
+	if bin == "" {
+		bin = "sing-box"
+	}
+	exe, err := exec.LookPath(bin)
+	if err != nil {
+		return false
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".inspect-*")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(dir)
+	out := filepath.Join(dir, "out.json")
+	cctx, cancel := context.WithTimeout(ctx, compileTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, exe, "rule-set", "decompile", "--output", out, path)
+	if err := cmd.Run(); err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		return false
+	}
+	var doc struct {
+		Rules []json.RawMessage `json:"rules"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	var walk func(rules []json.RawMessage) bool
+	walk = func(rules []json.RawMessage) bool {
+		for _, r := range rules {
+			var m map[string]json.RawMessage
+			if json.Unmarshal(r, &m) != nil {
+				continue
+			}
+			for _, k := range []string{"ip_cidr", "source_ip_cidr", "ip_is_private", "ip_accept_any"} {
+				if _, ok := m[k]; ok {
+					return true
+				}
+			}
+			var sub []json.RawMessage
+			if json.Unmarshal(m["rules"], &sub) == nil && walk(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(doc.Rules)
 }

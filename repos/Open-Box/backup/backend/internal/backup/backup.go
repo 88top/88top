@@ -15,12 +15,14 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/nodegroups"
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
+	"github.com/timeflysoon/Open-Box/backend/internal/subshare"
 )
 
 // 文件格式标记和版本。
@@ -46,9 +48,36 @@ type Includes struct {
 }
 
 // Node 是备份里的一个订阅节点:订阅 id 加上节点本身(字段摊平在同一层)。
+// 导出按上游格式:节点的订阅键是 subscriptionId(sub.Node 自带),source 是订阅来源格式(clash 等);
+// Subscription 只在导入时承接旧版 main 备份的 `subscription` 键,不写回文件。
 type Node struct {
-	Subscription string `json:"subscription"`
+	Subscription string `json:"-"`
+	Source       string `json:"source,omitempty"`
 	sub.Node
+}
+
+// UnmarshalJSON 同时认 `subscriptionId`(上游/511 导出的备份里节点所属订阅的键)和 `subscription`
+// (旧版 main 导出的键);两个都有时以 `subscription` 为准。`source` 等字段由 plain 解析后忽略。
+func (n *Node) UnmarshalJSON(b []byte) error {
+	type plain Node // 去掉方法,免得递归
+	if err := json.Unmarshal(b, (*plain)(n)); err != nil {
+		return err
+	}
+	if n.Subscription == "" {
+		var alt struct {
+			Subscription   string `json:"subscription"`
+			SubscriptionID string `json:"subscriptionId"`
+		}
+		if err := json.Unmarshal(b, &alt); err != nil {
+			return err
+		}
+		if alt.Subscription != "" {
+			n.Subscription = alt.Subscription
+		} else {
+			n.Subscription = alt.SubscriptionID
+		}
+	}
+	return nil
 }
 
 // Backup 是整个备份文件。
@@ -62,8 +91,31 @@ type Backup struct {
 	Groups         []any             `json:"groups"`
 	Subscriptions  any               `json:"subscriptions,omitempty"` // 没勾是 nil(整个键不出现);勾了但没有订阅是 []
 	Nodes          any               `json:"nodes,omitempty"`
+	Shares         []subshare.Share  `json:"subscriptionShares,omitempty"`
+	ContentFilter  json.RawMessage   `json:"contentFilter,omitempty"`
 	PanelSettings  map[string]string `json:"panelSettings"`
 	BackgroundImg  string            `json:"backgroundImage"`
+}
+
+// MarshalJSON 让备份顶层按 511 的口径按键名字典序输出。
+func (b Backup) MarshalJSON() ([]byte, error) {
+	type plain Backup
+	raw, err := json.Marshal(plain(b))
+	if err != nil {
+		return nil, err
+	}
+	var v map[string]any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, err
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return nil, err
+	}
+	if cf, ok := rawMap["contentFilter"]; ok && len(cf) > 0 {
+		v["contentFilter"] = cf
+	}
+	return json.Marshal(v)
 }
 
 // 依赖(测试里换假的)。
@@ -87,6 +139,17 @@ type (
 		CheckRestore(ctx context.Context, in subs.RestoreInput) (*subs.RestoreResult, error)
 		Restore(ctx context.Context, in subs.RestoreInput) (*subs.RestoreResult, error)
 	}
+	// Shares 读写订阅分享(只在勾了订阅时导出/导入)。
+	Shares interface {
+		Dump(ctx context.Context) ([]subshare.Share, error)
+		Replace(ctx context.Context, in []subshare.Share) error
+	}
+	// ContentFilter 读写内容过滤规则集（备份里的 contentFilter 数组）。
+	ContentFilter interface {
+		BackupRaw(ctx context.Context) (json.RawMessage, error)
+		CheckBackup(raw json.RawMessage) error
+		RestoreBackup(ctx context.Context, raw json.RawMessage) error
+	}
 	// Panel 读写面板设置和背景图。
 	Panel interface {
 		Settings(ctx context.Context) (map[string]string, error)
@@ -100,10 +163,12 @@ type (
 
 // Service 做导出和导入。
 type Service struct {
-	Profiles Profiles
-	Groups   Groups
-	Subs     Subs
-	Panel    Panel
+	Profiles      Profiles
+	Groups        Groups
+	Subs          Subs
+	Shares        Shares
+	ContentFilter ContentFilter
+	Panel         Panel
 	// Version 写进文件的 openboxVersion,空就不写。
 	Version string
 	Now     func() time.Time
@@ -139,6 +204,13 @@ func (s *Service) Export(ctx context.Context, opts Options) (*Backup, error) {
 		Includes: Includes{Subscriptions: opts.Subscriptions, ChainProxies: opts.ChainProxies, ClientRoutes: opts.ClientRoutes, Servers: opts.Servers},
 		Profile:  pick(prof, opts), Groups: nonNil(groups), PanelSettings: settings, BackgroundImg: img,
 	}
+	if s.ContentFilter != nil {
+		raw, err := s.ContentFilter.BackupRaw(ctx)
+		if err != nil {
+			return nil, wrap("内容过滤", err)
+		}
+		out.ContentFilter = raw
+	}
 	if opts.Subscriptions {
 		recs, byID, err := s.Subs.Dump(ctx)
 		if err != nil {
@@ -147,13 +219,21 @@ func (s *Service) Export(ctx context.Context, opts Options) (*Backup, error) {
 		nodes := []Node{}
 		for _, r := range recs {
 			for _, n := range byID[r.ID] {
-				nodes = append(nodes, Node{Subscription: r.ID, Node: n})
+				n.SubscriptionID = r.ID
+				nodes = append(nodes, Node{Subscription: r.ID, Source: r.Format, Node: n})
 			}
 		}
 		if recs == nil {
 			recs = []subs.Record{}
 		}
 		out.Subscriptions, out.Nodes = recs, nodes
+		if s.Shares != nil {
+			shares, err := s.Shares.Dump(ctx)
+			if err != nil {
+				return nil, wrap("订阅分享", err)
+			}
+			out.Shares = shares
+		}
 	}
 	return out, nil
 }

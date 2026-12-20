@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -24,7 +25,7 @@ func noLink(format string, a ...any) error {
 // parseLink(EncodeLink(n)) 与 n 在这些字段上一致;其余字段(如 multiplex)分享链接没有通行写法,不输出。
 func EncodeLink(n Node) (string, error) {
 	if strings.TrimSpace(n.Server) == "" || n.ServerPort < 1 || n.ServerPort > 65535 {
-		return "", noLink("节点缺少服务器地址或端口")
+		return "", noLink("节点地址或端口无效")
 	}
 	f := n.Fields
 	if f == nil {
@@ -49,6 +50,10 @@ func EncodeLink(n Node) (string, error) {
 		return encodeSocks(n, f)
 	case "http", "https":
 		return encodeHTTP(n, f)
+	case "wireguard":
+		return encodeWireguard(n, f)
+	case "snell":
+		return "", noLink("Snell 协议暂无通用分享链接格式，请通过订阅分享以 Clash 配置导出")
 	}
 	return "", noLink("暂不支持为 %s 类型的节点生成分享链接", n.Type)
 }
@@ -58,7 +63,7 @@ func EncodeLink(n Node) (string, error) {
 func fstr(m map[string]any, k string) string {
 	switch v := m[k].(type) {
 	case string:
-		return strings.TrimSpace(v)
+		return v
 	case float64:
 		return strconv.FormatFloat(v, 'f', -1, 64)
 	case int:
@@ -89,8 +94,8 @@ func flist(m map[string]any, k string) []string {
 	case []any:
 		var out []string
 		for _, e := range v {
-			if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
+			if s, ok := e.(string); ok {
+				out = append(out, s)
 			}
 		}
 		return out
@@ -98,41 +103,49 @@ func flist(m map[string]any, k string) []string {
 	return nil
 }
 
-// esc 做 URL 组件转义,空格写 %20(parseLink 用 PathUnescape / ParseQuery 读,两者都认)。
-func esc(s string) string {
-	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
-}
+// pathEsc 做 URL 路径/用户信息/fragment 转义,对齐 511 的 url.PathEscape。
+func pathEsc(s string) string { return url.PathEscape(s) }
 
 // hostPort 拼 host:port,IPv6 加方括号。
 func hostPort(server string, port int) string {
-	if strings.Contains(server, ":") && !strings.HasPrefix(server, "[") {
+	if strings.HasPrefix(server, "[") {
+		if !strings.Contains(server, "]") {
+			server += "]"
+		}
+	} else if strings.Contains(server, ":") {
 		server = "[" + server + "]"
 	}
 	return server + ":" + strconv.Itoa(port)
 }
 
-// query 按写入顺序拼查询串,空值跳过。
-type query struct{ parts []string }
+// query 收集查询参数,空值跳过;输出时按参数名排序并用 QueryEscape(空格为 +),对齐 511。
+type query struct{ pairs [][2]string }
 
 func (q *query) add(k, v string) {
 	if v == "" {
 		return
 	}
-	q.parts = append(q.parts, esc(k)+"="+esc(v))
+	q.pairs = append(q.pairs, [2]string{k, v})
 }
 
 func (q *query) String() string {
-	if len(q.parts) == 0 {
+	if len(q.pairs) == 0 {
 		return ""
 	}
-	return "?" + strings.Join(q.parts, "&")
+	ps := append([][2]string(nil), q.pairs...)
+	sort.SliceStable(ps, func(i, j int) bool { return ps[i][0] < ps[j][0] })
+	parts := make([]string, 0, len(ps))
+	for _, p := range ps {
+		parts = append(parts, url.QueryEscape(p[0])+"="+url.QueryEscape(p[1]))
+	}
+	return "?" + strings.Join(parts, "&")
 }
 
 func fragment(tag string) string {
 	if strings.TrimSpace(tag) == "" {
 		return ""
 	}
-	return "#" + esc(tag)
+	return "#" + pathEsc(tag)
 }
 
 // addTLS 把 tls 字段写成 security / sni / alpn / fp / pbk / sid / allowInsecure。
@@ -184,11 +197,42 @@ func transportParts(tr map[string]any) (typ, host, path, service string, err err
 	case "grpc":
 		return "grpc", "", "", fstr(tr, "service_name"), nil
 	case "http":
-		return "h2", strings.Join(flist(tr, "host"), ","), fstr(tr, "path"), "", nil
+		host := strings.Join(flist(tr, "host"), ",")
+		if host == "" {
+			if h := fmap(tr, "headers"); h != nil {
+				host = fstr(h, "Host")
+				if host == "" {
+					host = fstr(h, "host")
+				}
+			}
+		}
+		return "http", host, fstr(tr, "path"), "", nil
 	case "httpupgrade":
 		return "httpupgrade", fstr(tr, "host"), fstr(tr, "path"), "", nil
+	case "xhttp":
+		host := fstr(tr, "host")
+		if host == "" {
+			if h := fmap(tr, "headers"); h != nil {
+				host = fstr(h, "Host")
+				if host == "" {
+					host = fstr(h, "host")
+				}
+			}
+		}
+		return "xhttp", host, fstr(tr, "path"), "", nil
+	case "quic":
+		return "quic", fstr(tr, "host"), fstr(tr, "path"), "", nil
 	default:
-		return "", "", "", "", noLink("暂不支持为 %s 传输方式生成分享链接", t)
+		host := fstr(tr, "host")
+		if host == "" {
+			if h := fmap(tr, "headers"); h != nil {
+				host = fstr(h, "Host")
+				if host == "" {
+					host = fstr(h, "host")
+				}
+			}
+		}
+		return t, host, fstr(tr, "path"), fstr(tr, "service_name"), nil
 	}
 }
 
@@ -196,49 +240,47 @@ func transportParts(tr map[string]any) (typ, host, path, service string, err err
 
 func encodeVLESS(n Node, f map[string]any) (string, error) {
 	uuid := fstr(f, "uuid")
-	if uuid == "" {
-		return "", noLink("节点缺少 uuid")
-	}
 	typ, host, path, service, err := transportParts(fmap(f, "transport"))
 	if err != nil {
 		return "", err
+	}
+	if typ == "" {
+		typ = "tcp"
 	}
 	q := &query{}
 	q.add("encryption", "none")
 	q.add("flow", fstr(f, "flow"))
-	addTLS(q, fmap(f, "tls"), false)
-	q.add("type", typ)
-	q.add("host", host)
-	q.add("path", path)
-	q.add("serviceName", service)
-	return "vless://" + esc(uuid) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
-}
-
-func encodeTrojan(n Node, f map[string]any) (string, error) {
-	pw := fstr(f, "password")
-	if pw == "" {
-		return "", noLink("节点缺少密码")
-	}
-	typ, host, path, service, err := transportParts(fmap(f, "transport"))
-	if err != nil {
-		return "", err
-	}
-	q := &query{}
 	addTLS(q, fmap(f, "tls"), true)
 	q.add("type", typ)
 	q.add("host", host)
 	q.add("path", path)
 	q.add("serviceName", service)
-	return "trojan://" + esc(pw) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
+	return "vless://" + pathEsc(uuid) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
+}
+
+func encodeTrojan(n Node, f map[string]any) (string, error) {
+	pw := fstr(f, "password")
+	typ, host, path, service, err := transportParts(fmap(f, "transport"))
+	if err != nil {
+		return "", err
+	}
+	if typ == "" {
+		typ = "tcp"
+	}
+	q := &query{}
+	addTLS(q, fmap(f, "tls"), false)
+	q.add("type", typ)
+	q.add("host", host)
+	q.add("path", path)
+	q.add("serviceName", service)
+	return "trojan://" + pathEsc(pw) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
 }
 
 func encodeAnyTLS(n Node, f map[string]any) (string, error) {
 	pw := fstr(f, "password")
-	if pw == "" {
-		return "", noLink("节点缺少密码")
-	}
 	q := &query{}
-	if tls := fmap(f, "tls"); tls != nil {
+	if tls := fmap(f, "tls"); tls != nil && fbool(tls, "enabled") {
+		q.add("security", "tls")
 		q.add("sni", fstr(tls, "server_name"))
 		q.add("alpn", strings.Join(flist(tls, "alpn"), ","))
 		if u := fmap(tls, "utls"); u != nil && fbool(u, "enabled") {
@@ -248,15 +290,13 @@ func encodeAnyTLS(n Node, f map[string]any) (string, error) {
 			q.add("insecure", "1")
 		}
 	}
-	return "anytls://" + esc(pw) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
+	return "anytls://" + pathEsc(pw) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
 }
 
 func encodeHysteria2(n Node, f map[string]any) (string, error) {
 	pw := fstr(f, "password")
-	if pw == "" {
-		return "", noLink("节点缺少密码")
-	}
 	q := &query{}
+	q.add("security", "tls")
 	if tls := fmap(f, "tls"); tls != nil {
 		q.add("sni", fstr(tls, "server_name"))
 		q.add("alpn", strings.Join(flist(tls, "alpn"), ","))
@@ -268,11 +308,23 @@ func encodeHysteria2(n Node, f map[string]any) (string, error) {
 		q.add("obfs", fstr(o, "type"))
 		q.add("obfs-password", fstr(o, "password"))
 	}
-	if sp := fstr(f, "server_ports"); sp != "" {
-		q.add("mport", sp)
+	if ports := flist(f, "server_ports"); len(ports) > 0 {
+		parts := make([]string, 0, len(ports))
+		for _, p := range ports {
+			if a, b, ok := strings.Cut(p, ":"); ok {
+				if a == b {
+					parts = append(parts, a)
+				} else {
+					parts = append(parts, a+"-"+b)
+				}
+			} else {
+				parts = append(parts, p)
+			}
+		}
+		q.add("mport", strings.Join(parts, ","))
 		q.add("hop-interval", fstr(f, "hop_interval"))
 	}
-	return "hysteria2://" + esc(pw) + "@" + hostPort(n.Server, n.ServerPort) + "/" + q.String() + fragment(n.Tag), nil
+	return "hysteria2://" + pathEsc(pw) + "@" + hostPort(n.Server, n.ServerPort) + "/" + q.String() + fragment(n.Tag), nil
 }
 
 func encodeTUIC(n Node, f map[string]any) (string, error) {
@@ -282,6 +334,7 @@ func encodeTUIC(n Node, f map[string]any) (string, error) {
 	}
 	q := &query{}
 	q.add("congestion_control", fstr(f, "congestion_control"))
+	q.add("security", "tls")
 	if tls := fmap(f, "tls"); tls != nil {
 		q.add("sni", fstr(tls, "server_name"))
 		q.add("alpn", strings.Join(flist(tls, "alpn"), ","))
@@ -289,7 +342,7 @@ func encodeTUIC(n Node, f map[string]any) (string, error) {
 			q.add("allow_insecure", "1")
 		}
 	}
-	return "tuic://" + esc(uuid) + ":" + esc(fstr(f, "password")) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
+	return "tuic://" + pathEsc(uuid) + ":" + pathEsc(fstr(f, "password")) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
 }
 
 func userinfo(f map[string]any) string {
@@ -298,23 +351,25 @@ func userinfo(f map[string]any) string {
 	case u == "" && p == "":
 		return ""
 	case p == "":
-		return esc(u) + "@"
+		return pathEsc(u) + ":@"
 	}
-	return esc(u) + ":" + esc(p) + "@"
+	return pathEsc(u) + ":" + pathEsc(p) + "@"
 }
 
 func encodeSocks(n Node, f map[string]any) (string, error) {
-	return "socks5://" + userinfo(f) + hostPort(n.Server, n.ServerPort) + fragment(n.Tag), nil
+	scheme := "socks5"
+	if v := fstr(f, "version"); v == "4" || v == "4a" {
+		scheme = "socks" + v
+	}
+	return scheme + "://" + userinfo(f) + hostPort(n.Server, n.ServerPort) + fragment(n.Tag), nil
 }
 
 func encodeHTTP(n Node, f map[string]any) (string, error) {
 	scheme := "http"
-	q := &query{}
 	if tls := fmap(f, "tls"); tls != nil && fbool(tls, "enabled") {
 		scheme = "https"
-		q.add("sni", fstr(tls, "server_name"))
 	}
-	return scheme + "://" + userinfo(f) + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
+	return scheme + "://" + userinfo(f) + hostPort(n.Server, n.ServerPort) + fragment(n.Tag), nil
 }
 
 func encodeSS(n Node, f map[string]any) (string, error) {
@@ -329,16 +384,13 @@ func encodeSS(n Node, f map[string]any) (string, error) {
 		if opts := fstr(f, "plugin_opts"); opts != "" {
 			v += ";" + opts
 		}
-		out += "/?plugin=" + esc(v)
+		out += "/?plugin=" + url.QueryEscape(strings.TrimSpace(v))
 	}
 	return out + fragment(n.Tag), nil
 }
 
 func encodeVMess(n Node, f map[string]any) (string, error) {
 	uuid := fstr(f, "uuid")
-	if uuid == "" {
-		return "", noLink("节点缺少 uuid")
-	}
 	typ, host, path, service, err := transportParts(fmap(f, "transport"))
 	if err != nil {
 		return "", err
@@ -346,20 +398,29 @@ func encodeVMess(n Node, f map[string]any) (string, error) {
 	if typ == "" {
 		typ = "tcp"
 	}
+	if typ == "h2" {
+		typ = "http"
+	}
 	if typ == "grpc" {
 		path = service // v2rayN 的 gRPC 把 serviceName 放在 path
 	}
-	aid := "0"
+	aid := 0
 	switch v := f["alter_id"].(type) {
 	case int:
-		aid = strconv.Itoa(v)
+		aid = v
 	case float64:
-		aid = strconv.Itoa(int(v))
+		aid = int(v)
 	}
 	m := map[string]any{
-		"v": "2", "ps": n.Tag, "add": n.Server, "port": strconv.Itoa(n.ServerPort),
+		"v": "2", "ps": n.Tag, "add": n.Server, "port": n.ServerPort,
 		"id": uuid, "aid": aid, "scy": firstNonEmpty(fstr(f, "security"), "auto"),
-		"net": typ, "type": "none", "host": host, "path": path,
+		"net": typ, "type": "none",
+	}
+	if host != "" {
+		m["host"] = host
+	}
+	if path != "" {
+		m["path"] = path
 	}
 	if tls := fmap(f, "tls"); tls != nil && fbool(tls, "enabled") {
 		m["tls"] = "tls"
@@ -382,4 +443,16 @@ func encodeVMess(n Node, f map[string]any) (string, error) {
 		return "", err
 	}
 	return "vmess://" + base64.StdEncoding.EncodeToString(b), nil
+}
+
+func encodeWireguard(n Node, f map[string]any) (string, error) {
+	priv := fstr(f, "private_key")
+	if priv == "" {
+		return "", noLink("节点缺少私钥")
+	}
+	q := &query{}
+	q.add("address", strings.Join(flist(f, "local_address"), ","))
+	q.add("presharedkey", fstr(f, "pre_shared_key"))
+	q.add("publickey", fstr(f, "peer_public_key"))
+	return "wireguard://" + url.PathEscape(priv) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil
 }

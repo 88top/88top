@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -72,25 +73,29 @@ type Deps struct {
 	// LiveSelections 问正在运行的内核要各组此刻的选择(Mihomo 的 GET /proxies);读不到返回 error,退到快照。
 	LiveSelections func(ctx context.Context) (map[string]string, error)
 	FS             mihomo.FS
+	// LookupHost 注入「装配时现查节点域名」的解析器(测试用);nil 且 FS 是真实文件系统时用默认实现
+	// (直接问直连侧上游 DNS,见 lookupDirectHosts)。假 FS 的测试不联网,不会隐式开解析。
+	LookupHost func(ctx context.Context, hosts []string, servers []any) ([]string, error)
 }
 
 // selections 取装配用的选中项(对齐上游:实时选择优先,读不到用上次切换存下的快照,都没有就是空)。
 // Mihomo 的实时选择里内置出站叫 DIRECT / REJECT,要换成我们自己配置里的内置组名字。
 func (g *Generator) selections(ctx context.Context, groups []any) map[string]any {
+	builtin := mihomo.BuiltinNames{}
+	if g.d.Compiler != nil {
+		if b, err := g.d.Compiler.BuiltinTags(ctx, groups); err == nil {
+			builtin = b
+		}
+	}
 	if g.d.LiveSelections != nil {
 		if now, err := g.d.LiveSelections(ctx); err == nil && len(now) > 0 {
-			builtin := mihomo.BuiltinNames{}
-			if g.d.Compiler != nil {
-				if b, err := g.d.Compiler.BuiltinTags(ctx, groups); err == nil {
-					builtin = b
-				}
-			}
 			return mihomo.SelectionsToTags(now, builtin)
 		}
 	}
 	if g.d.Selections != nil {
 		if sel := g.d.Selections(ctx); len(sel) > 0 {
-			return sel
+			// 快照可能是 mihomo 时代的写法(DIRECT / REJECT),换成配置里的内置组名再用
+			return mihomo.SelectionsAnyToTags(sel, builtin)
 		}
 	}
 	return map[string]any{}
@@ -124,6 +129,7 @@ func New(d Deps) *Generator {
 			RulesDir:  filepath.Join(mihomoDir, "rules"),
 			SrsPath:   srs,
 			Decompile: mihomo.SingBoxDecompiler(d.SingBox),
+			MRS:       mihomo.MihomoMRSEncoder(d.Mihomo),
 		}
 		g.deployed = mihomo.NewDeployedReader(d.FS, mihomoDir)
 		g.shapes = &mihomo.ShapeReader{
@@ -145,7 +151,15 @@ func (g *Generator) SingboxBuild(ctx context.Context, gen *singbox.Generator) (*
 	if gen == nil {
 		return nil, fmt.Errorf("没有 sing-box 配置生成器")
 	}
-	return gen.Build(ctx)
+	built, err := gen.Build(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// 部署时写进 config.meta.json 的 firstLayer(规则路由原样回传它,见 penetration.MetaFirstLayer)。
+	if err := g.fillSingboxFirstLayer(ctx, built); err != nil {
+		return nil, err
+	}
+	return built, nil
 }
 
 // SingboxRulesets 核对配置引用的本地规则集是否就位。不写文件(部署时才写):
@@ -216,6 +230,16 @@ func scanDeployedProviders(rulesDir string) map[string]mihomo.Provider {
 		if behavior == "" {
 			continue
 		}
+		// .yaml / .txt 是明文载荷,行为按内容判:我们自己写出来的 provider 可能是 classical
+		// (规则集里含 DOMAIN-REGEX / DOMAIN-KEYWORD 这类写法时就是),只按名字猜成 domain
+		// 会让内核拿 domain 的匹配法去比 classical 的条目,一条都对不上(真机实测:geosite-google
+		// 里的 `DOMAIN-SUFFIX,google.com` 永远不命中,www.google.com 落进了兜底规则)。
+		// .mrs 是编译后的二进制,看不到内容,只能按名字判(官方那批就是按域名 / IP 分两种行为)。
+		if format != "mrs" {
+			if b, ok := providerBehaviorOfPayload(filepath.Join(rulesDir, e.Name())); ok {
+				behavior = b
+			}
+		}
 		// 同名 tag 只留第一份(目录里同一个 tag 理论上只有一个哈希文件)
 		if _, dup := out[tag]; dup {
 			continue
@@ -226,6 +250,65 @@ func scanDeployedProviders(rulesDir string) map[string]mihomo.Provider {
 		return nil
 	}
 	return out
+}
+
+// providerBehaviorOfPayload 读 provider 载荷(或原样的文本规则),按条目判 mihomo 的 provider 行为:
+//
+//	一行一个网段(1.2.3.0/24、::/0)                → ipcidr
+//	出现带规则名的条目(DOMAIN-SUFFIX,xxx、IP-CIDR,...)→ classical
+//	其余(纯域名,+ .example.com)                    → domain
+//
+// 读不到或认不出时返回 false,调用方退回按规则集名猜。判法与 mihomo 自己加载载荷的口径一致。
+func providerBehaviorOfPayload(path string) (string, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	cidrOnly, plainDomain, classical := true, true, false
+	seen := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		item := strings.TrimSpace(line)
+		item = strings.TrimPrefix(item, "-")
+		item = strings.TrimSpace(item)
+		item = strings.Trim(item, `'"`)
+		if item == "" || item == "payload:" || item == "rules:" || strings.HasPrefix(item, "#") {
+			continue
+		}
+		seen++
+		if _, err := netip.ParsePrefix(item); err != nil {
+			cidrOnly = false
+		}
+		upper := strings.ToUpper(item)
+		if _, hasType := knownRuleTypes[strings.SplitN(upper, ",", 2)[0]]; hasType && strings.Contains(upper, ",") {
+			classical = true
+			plainDomain = false
+			continue
+		}
+		if strings.Contains(item, ",") || strings.ContainsAny(item, " \t") {
+			plainDomain = false
+		}
+	}
+	switch {
+	case seen == 0:
+		return "", false
+	case cidrOnly:
+		return "ipcidr", true
+	case classical:
+		return "classical", true
+	case plainDomain:
+		return "domain", true
+	}
+	return "", false
+}
+
+// knownRuleTypes 是 mihomo 载荷里会出现的规则名(大写)。出现任何一个就说明这是 classical 载荷。
+var knownRuleTypes = map[string]struct{}{
+	"DOMAIN": {}, "DOMAIN-SUFFIX": {}, "DOMAIN-KEYWORD": {}, "DOMAIN-REGEX": {}, "DOMAIN-WILDCARD": {},
+	"GEOIP": {}, "GEOSITE": {}, "IP-CIDR": {}, "IP-CIDR6": {}, "IP-SUFFIX": {}, "IP-ASN": {},
+	"SRC-IP-CIDR": {}, "SRC-IP-SUFFIX": {}, "SRC-GEOIP": {}, "SRC-IP-ASN": {},
+	"DST-PORT": {}, "SRC-PORT": {}, "PROCESS-NAME": {}, "PROCESS-PATH": {}, "PROCESS-NAME-REGEX": {},
+	"PROCESS-PATH-REGEX": {}, "RULE-SET": {}, "NETWORK": {}, "IN-TYPE": {}, "IN-USER": {}, "IN-NAME": {},
+	"UID": {}, "DSCP": {}, "MATCH": {}, "AND": {}, "OR": {}, "NOT": {}, "SUB-RULE": {},
 }
 
 // parseProviderFileName 把 <tag>[-<64 位十六进制>].<ext> 拆成 tag 与 format。
@@ -288,12 +371,35 @@ func providerBehaviorOf(tag string) string {
 // MihomoBuild 装配一份 mihomo.yaml。规则集链接先同步成 .srs(与 sing-box 共用目录);
 // 已部署的 provider 不在这里复用(每次全量转换),转换结果写进 <DataDir>/mihomo/rules。
 func (g *Generator) MihomoBuild(ctx context.Context) (*mihomo.BuildResult, error) {
+	return g.mihomoBuild(ctx, nil)
+}
+
+// MihomoBuildPatch 与 MihomoBuild 相同,只是把 profilePatch 逐层盖在档案上再装配。
+//
+// 用途和 sing-box 那条的 BuildPatch 一样:auto_redirect 在 nftables 那层起不来时,关掉它重新
+// 生成一份纯 tun 的配置再起一次(上游 system/deploy.mjs 的降级)。不能只删配置里的那个键 ——
+// 排除表、DNS 改写、入口旁路都跟着 auto_redirect 变,必须整份重新装配。
+func (g *Generator) MihomoBuildPatch(ctx context.Context, profilePatch map[string]any) (*mihomo.BuildResult, error) {
+	return g.mihomoBuild(ctx, profilePatch)
+}
+
+func (g *Generator) mihomoBuild(ctx context.Context, profilePatch map[string]any) (*mihomo.BuildResult, error) {
 	if g.d.Compiler == nil || g.converter == nil {
 		return nil, fmt.Errorf("mihomo 装配没有配置完整(缺少 core 编译或数据目录)")
 	}
 	prof, err := g.d.Profiles.Get(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if len(profilePatch) > 0 {
+		// 先拷一层再盖:Get 回来的可能是存储里那份,原地改会把降级用的 tun.autoRedirect=false
+		// 写回用户的档案(下次正常部署就没有 auto_redirect 了)。sing-box 那条同样先拷再盖。
+		p := make(map[string]any, len(prof))
+		for k, v := range prof {
+			p[k] = v
+		}
+		singbox.MergePatch(p, profilePatch)
+		prof = p
 	}
 	groups, err := g.d.Groups.Groups(ctx)
 	if err != nil {
@@ -400,6 +506,14 @@ func (g *Generator) MihomoBuild(ctx context.Context) (*mihomo.BuildResult, error
 			SrsPath:   mihomo.RuleSetPathFunc(g.d.GeoDir, g.d.RulesetDir),
 			FS:        g.d.FS,
 		},
+	}
+	// 解析直接问直连 DNS(和内核自己直连解析用的是同一批:档案里的直连 DNS,否则系统的上游 DNS),
+	// 不走路由器的系统 resolver(内核刚停掉时 dnsmasq 的上游已还原成原来的那台,经它解析会超时);
+	// 没有上游时才退回系统 resolver。单个域名解析失败 / 超时一律跳过,不能让部署失败。
+	deps.ResolveDirectHosts = true
+	deps.LookupHost = g.d.LookupHost
+	if deps.LookupHost == nil {
+		deps.LookupHost = lookupDirectHosts
 	}
 	return mihomo.BuildConfig(ctx, in, deps)
 }
@@ -526,6 +640,40 @@ func (g *Generator) MihomoFirewall(ctx context.Context, res *mihomo.BuildResult)
 	return []string{"入口防火墙规则已通过 nft 校验"}, true, nil
 }
 
+// SingboxFirewall 校验 sing-box 入口旁路 nft（nft -c -f）。没有入口 nft / 没有 nft 命令时不适用。
+func (g *Generator) SingboxFirewall(ctx context.Context, res *singbox.Built) ([]string, bool, error) {
+	if res == nil || strings.TrimSpace(res.Entry) == "" {
+		return nil, false, nil
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		return nil, false, nil
+	}
+	dir := filepath.Join(g.d.DataDir, "preflight")
+	if err := g.d.FS.MkdirAll(dir); err != nil {
+		return nil, true, err
+	}
+	path := filepath.Join(dir, "preflight-entry.nft")
+	wrapped := "table inet " + preflightNftTable + " {\n" + res.Entry + "\n}\n"
+	if err := g.d.FS.WriteFile(path, []byte(wrapped), 0o600); err != nil {
+		return nil, true, err
+	}
+	defer os.Remove(path)
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, "nft", "-c", "-f", path)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, true, fmt.Errorf("入口防火墙规则没通过校验:%s", msg)
+	}
+	return []string{"入口防火墙规则已通过 nft 校验"}, true, nil
+}
+
 // syncLists 把档案里引用的规则集链接同步成 .srs,并给出 BuildInput.RuleLists 要的形状。
 // 链接没处理好但没有旧文件可沿用时报错(原因与 sing-box 一侧同一句文案)。
 func (g *Generator) syncLists(ctx context.Context, prof map[string]any) (*singbox.ListReport, error) {
@@ -578,16 +726,17 @@ func chainNodes(profile map[string]any) []any {
 		}
 		name, _ := m["name"].(string)
 		link, _ := m["link"].(string)
+		link = strings.TrimSpace(link)
 		up, _ := m["upstream"].(string)
 		name = strings.TrimSpace(name)
 		if name == "" || strings.TrimSpace(link) == "" || up == "" {
 			continue
 		}
-		res, err := sub.Parse([]byte(link))
-		if err != nil || len(res.Nodes) == 0 {
+		n0, err := sub.ParseChainNode(link)
+		if err != nil || n0 == nil {
 			continue
 		}
-		n, err := toMap(res.Nodes[0])
+		n, err := toMap(*n0)
 		if err != nil {
 			continue
 		}
@@ -606,4 +755,10 @@ func toMap(v any) (map[string]any, error) {
 	}
 	var m map[string]any
 	return m, json.Unmarshal(b, &m)
+}
+
+// FillSingboxFirstLayer 给已经生成好的 sing-box 配置补上 firstLayer(部署流程在 DNS 接管之后写盘)。
+// 部署用的是 singbox.ListedBuilder(带规则集链接问题的版本),不经过 SingboxBuild,所以单独导出。
+func (g *Generator) FillSingboxFirstLayer(ctx context.Context, built *singbox.Built) error {
+	return g.fillSingboxFirstLayer(ctx, built)
 }

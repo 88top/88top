@@ -41,7 +41,10 @@ func TestEndpoints(t *testing.T) {
 	rec := do(mux, "GET", "/api/openbox/update/status", "")
 	var st map[string]any
 	json.Unmarshal(rec.Body.Bytes(), &st)
-	if rec.Code != 200 || rec.Header().Get("Cache-Control") == "" || st["version"] != "v0.1.1" || st["status"].(map[string]any)["running"] != false || st["logTail"] != "" {
+	prog := st["status"].(map[string]any)
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "" || st["version"] != "v0.1.1" || prog["running"] != false || st["logTail"] != "" ||
+		prog["pid"] != "" || prog["attempts"] != "" || prog["item"] != "" || prog["source"] != "" || prog["sourceLabel"] != "" || prog["speedBps"] != nil {
+		t.Errorf("status: %d %s", rec.Code, rec.Body)
 		t.Errorf("status: %d %s", rec.Code, rec.Body)
 	}
 	rec = do(mux, "GET", "/api/openbox/update/check", "")
@@ -58,15 +61,15 @@ func TestEndpoints(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"note":null`) || !strings.Contains(rec.Body.String(), `"error"`) {
 		t.Errorf("notes 取不到也回 200: %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(mux, "POST", "/api/openbox/update/cancel", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"result":"not-running"`) {
+	if rec := do(mux, "POST", "/api/openbox/update/cancel", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ok":true`) || !strings.Contains(rec.Body.String(), `"output":"none"`) || !strings.Contains(rec.Body.String(), `"result":"none"`) {
 		t.Errorf("cancel: %d %s", rec.Code, rec.Body)
 	}
 }
 
-func TestCheckFailureIs502WithReason(t *testing.T) {
+func TestCheckFailureIs503WithReason(t *testing.T) {
 	mux := newMux(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
 	rec := do(mux, "GET", "/api/openbox/update/check", "")
-	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "检查更新失败") {
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"message"`) {
 		t.Errorf("%d %s", rec.Code, rec.Body)
 	}
 }
@@ -81,14 +84,16 @@ func TestRun(t *testing.T) {
 	if rec := do(mux, "POST", "/api/openbox/update/run", `{"channel":"direct"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
 		t.Errorf("run direct: %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(mux, "POST", "/api/openbox/update/run", `{"channel":"x"}`); rec.Code != http.StatusBadRequest {
-		t.Errorf("通道不对回 400: %d", rec.Code)
+	// 511: 未知通道按 auto 处理(不是 400);已有任务在跑时可能是 409。
+	if rec := do(mux, "POST", "/api/openbox/update/run", `{"channel":"x"}`); rec.Code != http.StatusOK && rec.Code != http.StatusConflict {
+		t.Errorf("未知通道应按 auto 处理: %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(mux, "POST", "/api/openbox/update/run", `{`); rec.Code != http.StatusBadRequest {
-		t.Errorf("坏请求体回 400: %d", rec.Code)
+	// 511: 坏请求体也按 auto 处理(不返回 400)。
+	if rec := do(mux, "POST", "/api/openbox/update/run", `{`); rec.Code != http.StatusOK && rec.Code != http.StatusConflict {
+		t.Errorf("坏请求体应按 auto 处理: %d %s", rec.Code, rec.Body)
 	}
 	for _, c := range [][2]string{{"POST", "/api/openbox/update/status"}, {"GET", "/api/openbox/update/run"}, {"POST", "/api/openbox/update/check"}} {
-		if rec := do(mux, c[0], c[1], ""); rec.Code != http.StatusMethodNotAllowed {
+		if rec := do(mux, c[0], c[1], ""); rec.Code != http.StatusNotFound {
 			t.Errorf("%v: %d", c, rec.Code)
 		}
 	}

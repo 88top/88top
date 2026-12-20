@@ -1,0 +1,34 @@
+file	line	kind	symbol	status	main_location	v511_behavior	evidence	strength	exception
+name-guard.mjs	6	import	chainNodes	一致（Go 路径）	core/internal/config/chain.go；core/internal/routing；core/internal/groups	链式/站点集/节点组归一在 Go 各自包内	代码对照	代码对照	
+name-guard.mjs	7	import	normalizeRouting	一致（Go 路径）	core/internal/config/chain.go；core/internal/routing；core/internal/groups	链式/站点集/节点组归一在 Go 各自包内	代码对照	代码对照	
+name-guard.mjs	8	import	normalizeGroups	一致（Go 路径）	core/internal/config/chain.go；core/internal/routing；core/internal/groups	链式/站点集/节点组归一在 Go 各自包内	代码对照	代码对照	
+name-guard.mjs	12	export	outboundNameOwners	一致（部署查重，无分类文案）	core/internal/config/build.go FindDuplicateTag；groups/emit	节点/链式/组/站点集/兜底都在同一命名空间参与查重	代码对照	代码对照	
+name-guard.mjs	13	field	subName	一致（部署查重，无分类文案）	core/internal/config/build.go FindDuplicateTag；groups/emit	节点/链式/组/站点集/兜底都在同一命名空间参与查重	代码对照	代码对照	
+name-guard.mjs	15	branch	for (const n of nodes)	一致（部署查重，无分类文案）	core/internal/config/build.go FindDuplicateTag；groups/emit	节点/链式/组/站点集/兜底都在同一命名空间参与查重	代码对照	代码对照	
+name-guard.mjs	16	branch	if (!n || !n.tag) continue	一致（部署查重，无分类文案）	core/internal/config/build.go FindDuplicateTag；groups/emit	节点/链式/组/站点集/兜底都在同一命名空间参与查重	代码对照	代码对照	
+name-guard.mjs	20	branch	for (const n of chainNodes({ chainProxies }))	一致（部署查重，无分类文案）	core/internal/config/build.go FindDuplicateTag；groups/emit	节点/链式/组/站点集/兜底都在同一命名空间参与查重	代码对照	代码对照	
+name-guard.mjs	21	branch	for (const g of normalizeGroups(groups))	一致（部署查重，无分类文案）	core/internal/config/build.go FindDuplicateTag；groups/emit	节点/链式/组/站点集/兜底都在同一命名空间参与查重	代码对照	代码对照	
+name-guard.mjs	22	branch	const conf = normalizeRouting(routing)	一致（部署查重，无分类文案）	core/internal/config/build.go FindDuplicateTag；groups/emit	节点/链式/组/站点集/兜底都在同一命名空间参与查重	代码对照	代码对照	
+name-guard.mjs	23	branch	for (const p of conf.policies)	一致（部署查重，无分类文案）	core/internal/config/build.go FindDuplicateTag；groups/emit	节点/链式/组/站点集/兜底都在同一命名空间参与查重	代码对照	代码对照	
+name-guard.mjs	24	branch	owners.push(conf.fallback)	一致（部署查重，无分类文案）	core/internal/config/build.go FindDuplicateTag；groups/emit	节点/链式/组/站点集/兜底都在同一命名空间参与查重	代码对照	代码对照	
+name-guard.mjs	29	export	findNameConflicts	一致（部署时统一查重）	core/internal/config/build.go:235 FindDuplicateTag	节点/组/站点集/内置出口同名时整份配置报错，提示改名	代码对照	代码对照	
+name-guard.mjs	32	branch	if (!byName.has(o.name)) byName.set(o.name, [])	一致（部署时统一查重）	core/internal/config/build.go:235 FindDuplicateTag	节点/组/站点集/内置出口同名时整份配置报错，提示改名	代码对照	代码对照	
+name-guard.mjs	37	branch	if (list.length < 2) continue	一致（部署时统一查重）	core/internal/config/build.go:235 FindDuplicateTag	节点/组/站点集/内置出口同名时整份配置报错，提示改名	代码对照	代码对照	
+name-guard.mjs	38	branch	if (list.every((o) => o.kind === 'node')) continue	一致（部署时统一查重）	core/internal/config/build.go:235 FindDuplicateTag	节点/组/站点集/内置出口同名时整份配置报错，提示改名	代码对照	代码对照	
+name-guard.mjs	45	export	describeNameConflict	一致（部署时统一查重）	core/internal/config/build.go:235 FindDuplicateTag	节点/组/站点集/内置出口同名时整份配置报错，提示改名	代码对照	代码对照	
+name-guard.mjs	46	branch	[...new Set(owners.map(o => o.label))]	一致（部署时统一查重）	core/internal/config/build.go:235 FindDuplicateTag	节点/组/站点集/内置出口同名时整份配置报错，提示改名	代码对照	代码对照	
+name-guard.mjs	47	branch	labels.length > 1 ? ... : '两个${labels[0]}同名'	一致（部署时统一查重）	core/internal/config/build.go:235 FindDuplicateTag	节点/组/站点集/内置出口同名时整份配置报错，提示改名	代码对照	代码对照	
+name-guard.mjs	53	export	subscriptionNameError	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	54	constant	ids	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	55	branch	findNameConflicts(outboundNameOwners(...))	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	57	branch	const mine = nodes.find(...)	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	58	branch	if (!mine) continue	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	59	branch	const others = ...filter(o => o.kind !== 'node')	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	60	branch	if (!others.length) continue	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	62	branch	const subLabel = ...	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	64	branch	action === 'save' ? ... : ...	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	68	default	return null	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	72	export	refreshNameError	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	76	export	saveNameError	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	77	branch	findNameConflicts(...).find(c => c.owners.some(o => kinds.includes(o.kind)))	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	
+name-guard.mjs	78	branch	conflict ? `...不能保存。请换一个名字` : null	一致（本轮补齐）	backend/internal/subs/nameguard.go	保存/刷新前检查节点名与链式代理、节点组、站点集撞名	测试通过	行为测试	

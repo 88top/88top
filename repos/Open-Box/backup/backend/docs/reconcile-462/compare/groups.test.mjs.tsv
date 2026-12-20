@@ -1,0 +1,12 @@
+file	line	kind	symbol	status	main_location	v511_behavior	evidence	strength	exception
+groups.test.mjs	1	import	node:assert/strict	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	2	import	node:test	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	3	import	groupNodesByRegion, buildProxyGroupModel	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	4	import	createNode	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	6	function	mk	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	8	test	groupNodesByRegion 按区域首段聚合,默认 urltest	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	16	test	groupNodesByRegion 支持 select 组类型	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	21	test	buildProxyGroupModel 汇总所有区域组名	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	27	test	空输入	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	31	test	带订阅名前缀的节点仍按地区分组	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	
+groups.test.mjs	42	test	认不出国别的节点分到「其他地区」组	一致（本轮补齐）	backend/internal/subs/groups.go；Preview.Groups	按地区首段聚合、保序、其他→其他地区、默认 urltest	测试通过	行为测试	

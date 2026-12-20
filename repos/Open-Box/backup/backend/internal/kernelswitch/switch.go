@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/dnsdecide"
 	"github.com/timeflysoon/Open-Box/backend/internal/dnssync"
 	"github.com/timeflysoon/Open-Box/backend/internal/kernelgen"
 	"github.com/timeflysoon/Open-Box/backend/internal/mihomo"
@@ -30,13 +31,17 @@ type SwitchDeps struct {
 
 	KernelFile    string
 	SingBoxConfig string // <ConfigDir>/config.json
+	EntryBypass   string // <ConfigDir>/entry-bypass.nft
 	MihomoPaths   mihomo.ArtifactPaths
 	FS            mihomo.FS
 	Platform      string
 	GeoDir        string
 	// SaveSelections 在切到 Mihomo 成功之后存下这次装配出的选中项(下次内核没在跑时照它装配);可为 nil。
 	SaveSelections func(map[string]any) error
-	Now            func() time.Time
+	// OnSwitched 在切换成功(DNS 对齐也做完)之后调用,给后端重写 config.meta.json 用
+	// (上游切换内核会写一份目标内核 schema 的新元数据,generatedAt 也刷新)。
+	OnSwitched func(ctx context.Context, kernel string, sbBuilt *singbox.Built, mhRes *mihomo.BuildResult)
+	Now        func() time.Time
 }
 
 // Service 是内核服务控制(*system.Services 满足)。
@@ -79,7 +84,11 @@ func (d SwitchDeps) Switch(ctx context.Context, kernel string) Result {
 		if err != nil {
 			return Result{Code: 1, Stderr: "生成 sing-box 配置失败: " + err.Error()}
 		}
-		rep, err := (singbox.Files{SingBox: d.SbxBin, GeoDir: d.GeoDir}).WriteLocalSetsFlip(ctx, pre.Config, pre.DirectHosts, pre.FlipFlags)
+		files, ferr := singboxFiles(ctx, d, pre)
+		if ferr != nil {
+			return Result{Code: 1, Stderr: "核对入口旁路集合失败: " + ferr.Error()}
+		}
+		rep, err := files.WriteLocalSetsFlip(ctx, pre.Config, pre.DirectHosts, pre.FlipFlags)
 		if err != nil {
 			return Result{Code: 1, Stderr: "准备规则集文件被中断: " + err.Error()}
 		}
@@ -233,16 +242,29 @@ func (d SwitchDeps) stage(ctx context.Context, kernel string) (apply func() erro
 		if d.SaveSelections != nil {
 			save = func() error { return d.SaveSelections(res.SelectionsAny()) }
 		}
+		after := func() error {
+			if d.OnSwitched != nil {
+				d.OnSwitched(ctx, system.KernelMihomo, nil, res)
+			}
+			if save != nil {
+				return save()
+			}
+			return nil
+		}
 		return func() error {
 			return mihomo.WriteArtifacts(fs, d.MihomoPaths, res, meta)
-		}, paths, save, nil
+		}, paths, after, nil
 	}
 	// 切到 sing-box:生成 → 写本地规则集 → 写 config.json。
 	built, err := d.Gen.SingboxBuild(ctx, d.Sbx)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("生成 sing-box 配置失败: %w", err)
 	}
-	if rep, err := (singbox.Files{SingBox: d.SbxBin, GeoDir: d.GeoDir}).WriteLocalSetsFlip(ctx, built.Config, built.DirectHosts, built.FlipFlags); err != nil {
+	files, ferr := singboxFiles(ctx, d, built)
+	if ferr != nil {
+		return nil, nil, nil, fmt.Errorf("核对入口旁路集合失败: %w", ferr)
+	}
+	if rep, err := files.WriteLocalSetsFlip(ctx, built.Config, built.DirectHosts, built.FlipFlags); err != nil {
 		return nil, nil, nil, err
 	} else if !rep.OK() {
 		var why []string
@@ -251,11 +273,35 @@ func (d SwitchDeps) stage(ctx context.Context, kernel string) (apply func() erro
 		}
 		return nil, nil, nil, fmt.Errorf("规则集还没准备好,未切换: %s", strings.Join(why, "、"))
 	}
+	// 与部署路径一样,按目标分流给 dns-proxy 写 detour(上游 511 的 applyProxyUpstreamRoutes)。
+	// 切换内核不走 Deployer,所以这里必须自己做一次,否则 dns-proxy 会停在 core 的兜底“其他”。
+	sets := (&dnsdecide.FileSets{SingBox: d.SbxBin, TmpDir: filepath.Dir(d.SingBoxConfig)}).Bind(dnsdecide.SetDefsFromConfig(built.Config))
+	_ = singbox.FixProxyDetour(ctx, built.Config, sets)
+	built.InvalidateRaw() // 否则 JSON() 仍返回 core 的原始字节,detour 改动静默丢失
 	data, err := built.JSON()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return func() error { return d.fs().WriteFile(d.SingBoxConfig, data, 0o600) }, []string{d.SingBoxConfig}, nil, nil
+	outPaths := []string{d.SingBoxConfig}
+	if d.EntryBypass != "" {
+		outPaths = append(outPaths, d.EntryBypass)
+	}
+	after := func() error {
+		if d.OnSwitched != nil {
+			d.OnSwitched(ctx, system.KernelSingBox, built, nil)
+		}
+		return nil
+	}
+	return func() error {
+		if err := d.fs().WriteFile(d.SingBoxConfig, data, 0o600); err != nil {
+			return err
+		}
+		if d.EntryBypass != "" {
+			// 入口 nft 随配置一起换;端口白名单/黑名单就写在这份里。
+			return d.fs().WriteFile(d.EntryBypass, []byte(built.Entry), 0o644)
+		}
+		return nil
+	}, outPaths, after, nil
 }
 
 func (d SwitchDeps) fs() mihomo.FS {
@@ -360,4 +406,16 @@ func nestedString(m map[string]any, keys ...string) (string, bool) {
 	}
 	s, ok := cur.(string)
 	return s, ok
+}
+
+// singboxFiles 准备落盘规则集要用的 Files,并先把入口旁路计划核对成结论(FakeIP 池、前面规则重叠的段都扣掉)。
+// 两条路径(预检前写产物、真正切换时写配置)都要用同一份结论,否则 obflip-byp-* 的内容会跟着流程不同。
+func singboxFiles(ctx context.Context, d SwitchDeps, built *singbox.Built) (singbox.Files, error) {
+	files := singbox.Files{SingBox: d.SbxBin, GeoDir: d.GeoDir}
+	bypass, err := files.ResolveBypass(ctx, built.BypassPlan, built.FakeIPPools)
+	if err != nil {
+		return files, err
+	}
+	files.Bypass = bypass
+	return files, nil
 }

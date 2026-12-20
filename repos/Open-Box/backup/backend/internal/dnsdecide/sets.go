@@ -16,11 +16,18 @@ import (
 	"time"
 )
 
+// setCacheTTL 是解码结果在进程内缓存的时长:对齐 462 ruleset-index.mjs 的 TTL_MS = 10 分钟,
+// 过期就重新解一次(462 的 Map 不设条数上限,过期由 sweep 定时清)。var 是为了单测能调短。
+var setCacheTTL = 10 * time.Minute
+
 const (
 	maxSetFile    = 64 << 20 // 规则集文件(.srs 或 .json)的大小上限
 	maxSetJSON    = 128 << 20
 	decodeTimeout = 60 * time.Second
-	cacheSize     = 6
+	// defaultCacheBytes 是解码缓存的内存保险上限。实测 40 个规则集解出来的源码总量 3,270,945 字节
+	// (约 3.12 MiB,最大一份 geosite-cn 2,605,266 字节),这里给 32 MiB 余量;超过时丢最久没用的。
+	// 不是条数上限:缓存按「path+size+mtime」认,条数跟着配置里的规则集数走(通常 40 上下)。
+	defaultCacheBytes = 32 << 20
 )
 
 // FileSets 按配置里 route.rule_set 登记的本地规则集(local,source / binary 两种格式)和内联规则集(inline)
@@ -33,8 +40,26 @@ type FileSets struct {
 	SingBox string // sing-box 可执行文件;空 = 从 PATH 找
 	TmpDir  string
 
-	mu    sync.Mutex
-	cache []cacheItem // 最近用到的在末尾
+	// CacheBytes 是解码源码的内存保险上限(<=0 用 defaultCacheBytes)。测试里可以调小。
+	CacheBytes int64
+}
+
+// 解码缓存是进程内共享的(对齐 462 ruleset-index.mjs 的模块级 Map):penetration、DNS 预测、AfterBuild 等
+// 各自 new 的 FileSets 看同一份缓存,同一个 .srs 在 10 分钟 TTL 内只解一次。
+var (
+	setCacheMu    sync.Mutex
+	setCacheItems []cacheItem // 最近用到的在末尾
+	setCacheBytes int64       // 已缓存条目的解码源码总字节
+	setSweepTimer *time.Timer // TTL 到点清过期条目的定时器(有缓存才挂)
+	setSweepGen   uint64      // 定时器代次:resetSetCache 让已触发/排队中的旧回调失效
+	setInflight   map[string]*inflightCall
+)
+
+// inflightCall 是同一份规则集文件正在解码时,其它查询等结果的把手(singleflight)。
+type inflightCall struct {
+	done chan struct{}
+	m    *setMatcher
+	err  error
 }
 
 // SetDef 是 route.rule_set 里的一项。
@@ -46,10 +71,13 @@ type SetDef struct {
 }
 
 type cacheItem struct {
-	path string
-	size int64
-	mod  int64
-	m    *setMatcher
+	path  string
+	size  int64
+	mod   int64
+	at    time.Time
+	bytes int64 // 解码出来的源码字节数(算内存上限)
+	m     *setMatcher
+	err   error // 解码 / 解析失败也缓存(462 ruleset-index.mjs:203 连 index===null 也记下)
 }
 
 // SetDefsFromConfig 取出 route.rule_set。
@@ -91,6 +119,30 @@ type Bound struct {
 // Match 回答「这个规则集包含不包含这个域名」,见 FileSets。
 func (b *Bound) Match(ctx context.Context, tag, domain string) (bool, error) {
 	return b.f.match(ctx, b.defs, tag, domain)
+}
+
+// FlipFlagOn 回答热切换开关规则集(obflip-<id> / obflip-fallback)此刻是开还是关:开时文件里只有一条
+// network [tcp, udp](flipFlagOnSource),关时只有一条永不命中的域名(flipFlagOffSource)。读不出来、配置里没有
+// 这个集合、或者文件内容不是这两种形状,都回 ok=false(调用方按「不知道」处理,不猜)。
+//
+// 为什么要从文件判断而不是从档案判断:内核按文件走,翻面(api/deploy-runner.mjs 的 applyHotFlip 同位物)只改文件。
+// 文件内容和内核此刻的实际行为是同一份事实。
+func (b *Bound) FlipFlagOn(ctx context.Context, tag string) (on, ok bool) {
+	def, has := b.defs[tag]
+	if !has {
+		return false, false
+	}
+	m, err := b.f.load(ctx, tag, def)
+	if err != nil {
+		return false, false
+	}
+	switch {
+	case m.all:
+		return true, true
+	case m.off:
+		return false, true
+	}
+	return false, false
 }
 
 // MatchIP 回答「这个规则集包含不包含这个 IP」。规则集里只含域名条件的规则对 IP(没有域名的连接)恒不命中;
@@ -150,27 +202,58 @@ func (f *FileSets) load(ctx context.Context, tag string, def SetDef) (*setMatche
 	if fi.Size() > maxSetFile {
 		return nil, fmt.Errorf("%w: 规则集 %s 的文件太大", ErrUnknownSet, tag)
 	}
-	if m := f.cacheGet(def.Path, fi.Size(), fi.ModTime().UnixNano()); m != nil {
-		return m, nil
+	size, mod := fi.Size(), fi.ModTime().UnixNano()
+	// 缓存按「路径 + 大小 + 修改时间」认,并受 10 分钟 TTL 约束(过期当没有);失败结果同样缓存。
+	if m, cerr, ok := cacheGet(def.Path, size, mod); ok {
+		return m, cerr
 	}
+	// 同一个文件被多个查询同时要:只解一次,其余等它的结果(singleflight)。462 是单线程隐式串行,Go 里要自己做。
+	key := def.Path
+	setCacheMu.Lock()
+	if c := setInflight[key]; c != nil {
+		setCacheMu.Unlock()
+		<-c.done
+		return c.m, c.err
+	}
+	if setInflight == nil {
+		setInflight = map[string]*inflightCall{}
+	}
+	c := &inflightCall{done: make(chan struct{})}
+	setInflight[key] = c
+	setCacheMu.Unlock()
+
+	m, cerr := f.decodeAndCompile(ctx, tag, def, size, mod)
+
+	setCacheMu.Lock()
+	delete(setInflight, key)
+	setCacheMu.Unlock()
+	c.m, c.err = m, cerr
+	close(c.done)
+	return m, cerr
+}
+
+// decodeAndCompile 读 / 解码规则集并编译成匹配器,结果(含失败)写进缓存。
+func (f *FileSets) decodeAndCompile(ctx context.Context, tag string, def SetDef, size, mod int64) (*setMatcher, error) {
 	var src []byte
+	var err error
 	if def.Format == "binary" || (def.Format == "" && strings.HasSuffix(def.Path, ".srs")) {
 		src, err = f.decompile(ctx, tag, def.Path)
 	} else {
 		src, err = readLimited(def.Path, maxSetJSON)
 	}
-	if err != nil {
-		return nil, err
+	var m *setMatcher
+	if err == nil {
+		var doc struct {
+			Rules []any `json:"rules"`
+		}
+		if uerr := json.Unmarshal(src, &doc); uerr != nil {
+			err = fmt.Errorf("%w: 规则集 %s 不是有效的规则集 JSON", ErrUnknownSet, tag)
+		} else {
+			m = compile(doc.Rules)
+		}
 	}
-	var doc struct {
-		Rules []any `json:"rules"`
-	}
-	if err := json.Unmarshal(src, &doc); err != nil {
-		return nil, fmt.Errorf("%w: 规则集 %s 不是有效的规则集 JSON", ErrUnknownSet, tag)
-	}
-	m := compile(doc.Rules)
-	f.cachePut(def.Path, fi.Size(), fi.ModTime().UnixNano(), m)
-	return m, nil
+	cachePut(def.Path, size, mod, int64(len(src)), m, err, f.cacheLimit())
+	return m, err
 }
 
 func (f *FileSets) decompile(ctx context.Context, tag, path string) ([]byte, error) {
@@ -231,35 +314,118 @@ func readLimited(path string, max int64) ([]byte, error) {
 	return b, nil
 }
 
-func (f *FileSets) cacheGet(path string, size, mod int64) *setMatcher {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for i, c := range f.cache {
+func cacheGet(path string, size, mod int64) (*setMatcher, error, bool) {
+	setCacheMu.Lock()
+	defer setCacheMu.Unlock()
+	for i, c := range setCacheItems {
 		if c.path == path && c.size == size && c.mod == mod {
-			f.cache = append(append(f.cache[:i:i], f.cache[i+1:]...), c) // 挪到末尾
-			return c.m
+			if time.Since(c.at) >= setCacheTTL {
+				dropCacheLocked(i)
+				return nil, nil, false
+			}
+			// 挪到末尾(最久没用的在前,内存封顶时先丢它)
+			copy(setCacheItems[i:], setCacheItems[i+1:])
+			setCacheItems[len(setCacheItems)-1] = c
+			return c.m, c.err, true
 		}
 	}
-	return nil
+	return nil, nil, false
 }
 
-func (f *FileSets) cachePut(path string, size, mod int64, m *setMatcher) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for i, c := range f.cache {
-		if c.path == path {
-			f.cache = append(f.cache[:i:i], f.cache[i+1:]...)
+func dropCacheLocked(i int) {
+	setCacheBytes -= setCacheItems[i].bytes
+	setCacheItems = append(setCacheItems[:i], setCacheItems[i+1:]...)
+}
+
+func (f *FileSets) cacheLimit() int64 {
+	if f.CacheBytes > 0 {
+		return f.CacheBytes
+	}
+	return defaultCacheBytes
+}
+
+func cachePut(path string, size, mod, bytes int64, m *setMatcher, cerr error, limit int64) {
+	setCacheMu.Lock()
+	defer setCacheMu.Unlock()
+	for i := range setCacheItems {
+		if setCacheItems[i].path == path {
+			dropCacheLocked(i)
 			break
 		}
 	}
-	f.cache = append(f.cache, cacheItem{path, size, mod, m})
-	if len(f.cache) > cacheSize {
-		f.cache = f.cache[len(f.cache)-cacheSize:]
+	setCacheItems = append(setCacheItems, cacheItem{path: path, size: size, mod: mod, at: time.Now(), bytes: bytes, m: m, err: cerr})
+	setCacheBytes += bytes
+	// 内存保险:超过封顶就丢最久没用到的(不是条数上限)
+	for setCacheBytes > limit && len(setCacheItems) > 0 {
+		dropCacheLocked(0)
 	}
+	scheduleSweepLocked()
+}
+
+// sweepExpired 清掉过期条目(462 的 sweepExpired):到点就放掉,只被查过一次的规则集不会一直占内存。
+func (f *FileSets) sweepExpired() int {
+	setCacheMu.Lock()
+	defer setCacheMu.Unlock()
+	sweepCacheLocked()
+	return len(setCacheItems)
+}
+
+func sweepCacheLocked() {
+	now := time.Now()
+	out := setCacheItems[:0]
+	for _, c := range setCacheItems {
+		if now.Sub(c.at) < setCacheTTL {
+			out = append(out, c)
+		} else {
+			setCacheBytes -= c.bytes
+		}
+	}
+	setCacheItems = out
+}
+
+// scheduleSweepLocked 在有缓存且没挂定时器时挂一个 TTL+1s 的清理(462 的 scheduleSweep)。
+func scheduleSweepLocked() {
+	if setSweepTimer != nil || len(setCacheItems) == 0 {
+		return
+	}
+	gen := setSweepGen
+	setSweepTimer = time.AfterFunc(setCacheTTL+time.Second, func() {
+		setCacheMu.Lock()
+		defer setCacheMu.Unlock()
+		if gen != setSweepGen {
+			return
+		}
+		setSweepTimer = nil
+		sweepCacheLocked()
+		if len(setCacheItems) > 0 {
+			scheduleSweepLocked()
+		}
+	})
+}
+
+// 下面是给单测看的只读视图(都加锁)。
+func (f *FileSets) cacheLen() int {
+	setCacheMu.Lock()
+	defer setCacheMu.Unlock()
+	return len(setCacheItems)
+}
+
+func (f *FileSets) cacheBytesUsed() int64 {
+	setCacheMu.Lock()
+	defer setCacheMu.Unlock()
+	return setCacheBytes
+}
+
+func (f *FileSets) sweepTimerActive() bool {
+	setCacheMu.Lock()
+	defer setCacheMu.Unlock()
+	return setSweepTimer != nil
 }
 
 // setMatcher 是一个规则集里「只含域名类条件」的规则合在一起的匹配器;partial 为真表示还有判断不了的规则。
 type setMatcher struct {
+	// raw 是规则集源码里的规则原文(内联规则集就是配置里写的那几条),ListEntries 拿它列全部条目。
+	raw     []any
 	exact   map[string]struct{}
 	suffix  []string
 	keyword []string
@@ -268,6 +434,11 @@ type setMatcher struct {
 	// all 为真表示有一条规则对任何 TCP / UDP 连接都成立(只写了 network: [tcp, udp]):热切换开关「开」时落盘的内容就是这个,
 	// 见 singbox 的 flipFlagOnSource。命中它的规则集对任何域名、任何 IP 都算包含。
 	all bool
+	// off 为真表示规则集只有「永不命中的那条占位域名」(热切换开关「关」时落盘的内容,见 singbox 的 flipFlagOffSource)。
+	// 只有 FlipFlagOn 用它:开关文件的内容和常量对不上时不猜(ok=false)。
+	off bool
+	// private 为真表示包含全部私有 / 回环 / 链路本地 / 组播地址(ip_is_private: true 的规则)
+	private bool
 	// 按 IP 判断用:只含 ip_cidr 的规则合在一起;ipPartial 为真表示还有对 IP 判断不了的规则
 	cidrs     []netip.Prefix
 	ipPartial bool
@@ -280,7 +451,8 @@ type Entry struct {
 	Value string `json:"value"`
 }
 
-// Entries 返回规则集里命中这个目标的具体条目(域名目标比域名条目,IP 目标比 ip_cidr 条目),按「精确、后缀、关键词、正则、网段」排。
+// Entries 返回规则集里命中这个目标的具体条目:域名非空时比域名条目,ip 有效时比 ip_cidr 条目,两个都给就都列
+// (上游 v0.1.511 按「域名、解析出的地址」两个目标逐个列)。
 // 读不出规则集返回 error;只返回确实命中的条目,判断不了的规则不影响这里(是否命中由 Match / MatchIP 说了算)。
 func (b *Bound) Entries(ctx context.Context, tag, domain string, ip netip.Addr) ([]Entry, error) {
 	def, ok := b.defs[tag]
@@ -294,32 +466,83 @@ func (b *Bound) Entries(ctx context.Context, tag, domain string, ip netip.Addr) 
 	return m.entries(domain, ip), nil
 }
 
+// ListEntries 列出规则集里的全部地址条目(按规则在文件里的顺序、规则内按 domain / domain_suffix /
+// domain_keyword / domain_regex / ip_cidr 的顺序)。给 InlineNodeDirect 把节点直连规则集内联成规则条件用。
+// 规则集读不出来、或里面有不是纯地址条件的规则(logical、取反、带端口等)时返回 error:调用方原样保留规则集引用,不猜。
+func (b *Bound) ListEntries(ctx context.Context, tag string) ([]Entry, error) {
+	def, ok := b.defs[tag]
+	if !ok {
+		return nil, fmt.Errorf("%w: 配置里没有规则集 %s", ErrUnknownSet, tag)
+	}
+	m, err := b.f.load(ctx, tag, def)
+	if err != nil {
+		return nil, err
+	}
+	return m.listEntries()
+}
+
+func (m *setMatcher) listEntries() ([]Entry, error) {
+	var out []Entry
+	for _, r := range m.raw {
+		rule, _ := r.(map[string]any)
+		if rule == nil {
+			continue
+		}
+		if t, _ := rule["type"].(string); t == "logical" {
+			return nil, fmt.Errorf("规则集里有 logical 规则")
+		}
+		if inv, _ := rule["invert"].(bool); inv {
+			return nil, fmt.Errorf("规则集里有取反的规则")
+		}
+		for k, v := range rule {
+			if k == "type" || empty(v) {
+				continue
+			}
+			switch k {
+			case "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr":
+			default:
+				return nil, fmt.Errorf("规则集里有 %s 条件", k)
+			}
+		}
+		for _, k := range []string{"domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr"} {
+			for _, s := range strs(rule[k]) {
+				out = append(out, Entry{Type: k, Value: s})
+			}
+		}
+	}
+	return out, nil
+}
+
+// entries 列出命中的条目:域名非空时比域名条目,ip 有效时比网段条目,两个都给就都列
+// (上游 v0.1.511 的 entries 按「域名、解析出的地址」两个目标逐个列)。
+// 顺序:精确、后缀、关键词、正则,最后网段。
 func (m *setMatcher) entries(d string, ip netip.Addr) []Entry {
 	var out []Entry
+	if d != "" {
+		if _, ok := m.exact[d]; ok {
+			out = append(out, Entry{"domain", d})
+		}
+		for _, s := range m.suffix {
+			if SuffixMatch(s, d) {
+				out = append(out, Entry{"domain_suffix", s})
+			}
+		}
+		for _, k := range m.keyword {
+			if strings.Contains(d, k) {
+				out = append(out, Entry{"domain_keyword", k})
+			}
+		}
+		for _, re := range m.regex {
+			if re.MatchString(d) {
+				out = append(out, Entry{"domain_regex", re.String()})
+			}
+		}
+	}
 	if ip.IsValid() {
 		for _, p := range m.cidrs {
 			if p.Contains(ip.Unmap()) {
 				out = append(out, Entry{"ip_cidr", p.String()})
 			}
-		}
-		return out
-	}
-	if _, ok := m.exact[d]; ok {
-		out = append(out, Entry{"domain", d})
-	}
-	for _, s := range m.suffix {
-		if SuffixMatch(s, d) {
-			out = append(out, Entry{"domain_suffix", s})
-		}
-	}
-	for _, k := range m.keyword {
-		if strings.Contains(d, k) {
-			out = append(out, Entry{"domain_keyword", k})
-		}
-	}
-	for _, re := range m.regex {
-		if re.MatchString(d) {
-			out = append(out, Entry{"domain_regex", re.String()})
 		}
 	}
 	return out
@@ -327,12 +550,20 @@ func (m *setMatcher) entries(d string, ip netip.Addr) []Entry {
 
 // RuleEntries 返回一条规则自己写的条件里命中这个目标的条目(只看 domain / domain_suffix / domain_keyword / domain_regex / ip_cidr,
 // 不展开规则集)。
+//
+// 域名条件按域名比、ip_cidr 按目的地址比,两边都列(上游 v0.1.511 的 entries 就是把「域名」和「解析出的地址」
+// 两个目标各自对上的条件都列出来):真机上查节点域名,内联的节点直连规则同时列出 domain 和 ip_cidr 两条。
+// 顺序与上游一致:domain / domain_suffix / domain_keyword / domain_regex 在前,ip_cidr 在后。
 func RuleEntries(rule map[string]any, domain string, ip netip.Addr) []Entry {
-	m := compile([]any{
+	byDomain := compile([]any{
 		map[string]any{"domain": rule["domain"], "domain_suffix": rule["domain_suffix"], "domain_keyword": rule["domain_keyword"], "domain_regex": rule["domain_regex"]},
-		map[string]any{"ip_cidr": rule["ip_cidr"]},
 	})
-	return m.entries(domain, ip)
+	out := byDomain.entries(domain, netip.Addr{})
+	if ip.IsValid() {
+		byIP := compile([]any{map[string]any{"ip_cidr": rule["ip_cidr"]}})
+		out = append(out, byIP.entries("", ip)...)
+	}
+	return out
 }
 
 // 规则集规则里属于「域名这一组」的键;其余键(ip_cidr、port、process_name 等)出现就判断不了。
@@ -366,8 +597,52 @@ func isMatchAll(rule map[string]any) bool {
 	return tcp && udp
 }
 
+// flipOffDomain 是热切换开关「关」时落盘的那条域名(永不命中,见 singbox 的 flipFlagOffSource)。
+const flipOffDomain = "obflip-off.invalid"
+
+// isMatchOff:规则只有 domain: ["obflip-off.invalid"] 一个条件——热切换开关「关」时那份开关文件的内容。
+// 和 isMatchAll 对称:只有 FlipFlagOn(判断开关此刻开还是关)用它,不参与「规则集包含不包含这个域名」的判断
+// (那条域名仍然按普通精确条目记,虽然不会有谁去查它)。
+func isMatchOff(rule map[string]any) bool {
+	n := 0
+	for k, v := range rule {
+		if k == "type" || empty(v) {
+			continue
+		}
+		if k != "domain" {
+			return false
+		}
+		n++
+	}
+	if n != 1 {
+		return false
+	}
+	list := strs(rule["domain"])
+	return len(list) == 1 && strings.EqualFold(list[0], flipOffDomain)
+}
+
+// isPrivateOnly:规则只有 ip_is_private: true 一个条件。
+func isPrivateOnly(rule map[string]any) bool {
+	n := 0
+	for k, v := range rule {
+		if k == "type" || empty(v) {
+			continue
+		}
+		if k != "ip_is_private" || v != true {
+			return false
+		}
+		n++
+	}
+	return n == 1
+}
+
+// nonPublic 与 routedecide 对 ip_is_private 的判法一致:私有、回环、链路本地、组播、未指定地址都算。
+func nonPublic(ip netip.Addr) bool {
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
 func compile(rules []any) *setMatcher {
-	m := &setMatcher{exact: map[string]struct{}{}}
+	m := &setMatcher{raw: rules, exact: map[string]struct{}{}}
 	for _, r := range rules {
 		rule, _ := r.(map[string]any)
 		if rule == nil {
@@ -383,6 +658,10 @@ func compile(rules []any) *setMatcher {
 		}
 		if isMatchAll(rule) {
 			m.all = true
+			continue
+		}
+		if isMatchOff(rule) {
+			m.off = true
 			continue
 		}
 		pure, hasAddr, ipOnly, hasKey := true, false, true, false
@@ -401,6 +680,12 @@ func compile(rules []any) *setMatcher {
 			}
 		}
 		// 对 IP(没有域名的连接)判断:只含 ip_cidr 的按网段;只含域名条件的恒不命中;其余形状判断不了
+		// 只写了 ip_is_private: true(mihomo 内建的 GEOIP,private / GEOIP,LAN,见 mihomo.nativeSet):按私有地址判,不需要名单
+		if isPrivateOnly(rule) {
+			m.private = true
+			m.partial = true // 对只有域名的查询判断不了(缺目的地址)
+			continue
+		}
 		switch {
 		case hasKey && ipOnly:
 			for _, c := range strs(rule["ip_cidr"]) {
@@ -461,6 +746,9 @@ func (m *setMatcher) hasIP(ip netip.Addr) bool {
 		return true
 	}
 	ip = ip.Unmap()
+	if m.private && nonPublic(ip) {
+		return true
+	}
 	for _, p := range m.cidrs {
 		if p.Contains(ip) {
 			return true

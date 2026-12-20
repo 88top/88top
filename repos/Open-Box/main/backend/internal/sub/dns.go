@@ -73,14 +73,53 @@ func clashDNSHints(text string) []string {
 	if dns == nil {
 		return nil
 	}
+	if v, ok := cbool(dns, "enable"); ok && !v {
+		return nil
+	}
 	var out []string
 	seen := map[string]bool{}
-	for _, key := range []string{"proxy-server-nameserver", "default-nameserver", "nameserver"} {
-		for _, addr := range clist(dns, key) {
+	// 511:URL 候选只取 proxy-server-nameserver;default-nameserver 只在有 proxy-server-nameserver 时作为 bootstrap 候选。
+	// 标量字符串不按逗号拆(整串交给 normalize 校验)。
+	for _, addr := range dnsHintList(dns, "proxy-server-nameserver") {
+		if !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
+		}
+	}
+	if len(out) > 0 {
+		for _, addr := range dnsHintList(dns, "default-nameserver") {
 			if !seen[addr] {
 				seen[addr] = true
 				out = append(out, addr)
 			}
+		}
+	}
+	return out
+}
+
+func dnsHintList(m map[string]any, key string) []string {
+	var out []string
+	switch v := m[key].(type) {
+	case []any:
+		for _, e := range v {
+			switch x := e.(type) {
+			case string:
+				if s := strings.TrimSpace(x); s != "" {
+					out = append(out, s)
+				}
+			case yamlNumber:
+				if s := strings.TrimSpace(string(x)); s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+	case string:
+		if s := strings.TrimSpace(v); s != "" {
+			out = append(out, s)
+		}
+	case yamlNumber:
+		if s := strings.TrimSpace(string(v)); s != "" {
+			out = append(out, s)
 		}
 	}
 	return out

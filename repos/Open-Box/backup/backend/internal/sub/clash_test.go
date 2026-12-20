@@ -3,6 +3,7 @@ package sub
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -42,7 +43,7 @@ proxies:
     servername: www.microsoft.com
     client-fingerprint: chrome
     reality-opts:
-      public-key: PUBKEY
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
       short-id: abcd
   - {name: vless-grpc, type: vless, server: g.example.com, port: 443, uuid: u1, tls: true, network: grpc, grpc-opts: {grpc-service-name: svc}}
   - {name: vless-xhttp, type: vless, server: x.example.com, port: 443, uuid: u2, tls: true, network: xhttp}
@@ -92,7 +93,7 @@ func TestClashParse(t *testing.T) {
 		t.Fatalf("%+v", ob.Fields)
 	}
 	v2 := clashByName(t, res, "ss-v2")
-	if v2.Fields["plugin"] != "v2ray-plugin" || v2.Fields["plugin_opts"] != "mode=websocket;tls;host=a.com;path=/ws" {
+	if v2.Fields["plugin"] != "v2ray-plugin" || v2.Fields["plugin_opts"] != "mode=websocket;host=a.com;path=/ws;tls" {
 		t.Fatalf("%+v", v2.Fields)
 	}
 
@@ -108,7 +109,7 @@ func TestClashParse(t *testing.T) {
 	vl := clashByName(t, res, "vless-reality")
 	tls = sub(vl.Fields, "tls")
 	re := sub(tls, "reality")
-	if vl.Fields["flow"] != "xtls-rprx-vision" || tls["server_name"] != "www.microsoft.com" || re["public_key"] != "PUBKEY" || re["short_id"] != "abcd" ||
+	if vl.Fields["flow"] != "xtls-rprx-vision" || tls["server_name"] != "www.microsoft.com" || re["public_key"] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" || re["short_id"] != "abcd" ||
 		sub(tls, "utls")["fingerprint"] != "chrome" {
 		t.Fatalf("%+v", vl.Fields)
 	}
@@ -124,7 +125,7 @@ func TestClashParse(t *testing.T) {
 	}
 
 	hy := clashByName(t, res, "hy2")
-	if hy.ServerPort != 20000 || hy.Fields["server_ports"] != "20000-30000" || hy.Fields["hop_interval"] != "30" ||
+	if hy.ServerPort != 20000 || !reflect.DeepEqual(hy.Fields["server_ports"], []any{"20000:30000"}) || hy.Fields["hop_interval"] != "30s" ||
 		sub(hy.Fields, "obfs")["type"] != "salamander" || sub(hy.Fields, "obfs")["password"] != "op" || sub(hy.Fields, "tls")["server_name"] != "h.example.com" {
 		t.Fatalf("%+v", hy)
 	}
@@ -146,17 +147,20 @@ func TestClashParse(t *testing.T) {
 		t.Fatalf("%+v", ht)
 	}
 
-	// 没能导入的要带原因;DIRECT 这类不算节点也不算失败
+	// 没能导入的要带原因;511 对 direct 这类非节点类型也记 unsupported-type
 	skipped := map[string]Skipped{}
 	for _, s := range res.Skipped {
 		skipped[s.Name] = s
 	}
-	if len(res.Nodes) != 12 || len(res.Skipped) != 5 {
+	if len(res.Nodes) != 14 || len(res.Skipped) != 4 {
 		t.Fatalf("nodes=%d skipped=%+v", len(res.Nodes), res.Skipped)
 	}
+	if xh := clashByName(t, res, "vless-xhttp"); sub(xh.Fields, "transport")["type"] != "xhttp" {
+		t.Fatalf("vless-xhttp transport=%+v", xh.Fields)
+	}
 	for name, want := range map[string]string{
-		"ss-shadowtls": ReasonUnsupportedPlugin, "vless-xhttp": ReasonUnsupportedTransport,
-		"tuic4": ReasonUnsupportedType, "wg": ReasonUnsupportedType, "bad": ReasonInvalid,
+		"ss-shadowtls": ReasonUnsupportedPlugin,
+		"tuic4":        ReasonUnsupportedType, "bad": ReasonInvalid,
 	} {
 		if skipped[name].Reason != want {
 			t.Errorf("%s: %+v", name, skipped[name])
@@ -175,11 +179,11 @@ func TestClashOtherTransports(t *testing.T) {
 		t.Fatal(err)
 	}
 	h2 := sub(clashByName(t, res, "h2").Fields, "transport")
-	if h2["type"] != "http" || !reflect.DeepEqual(h2["host"], []any{"a.com", "b.com"}) || h2["path"] != "/h" {
+	if h2["type"] != "http" || sub(h2, "headers")["Host"] != "a.com" || h2["path"] != "/h" {
 		t.Fatalf("%+v", h2)
 	}
 	ht := sub(clashByName(t, res, "http").Fields, "transport")
-	if ht["type"] != "http" || !reflect.DeepEqual(ht["host"], []any{"c.com"}) || ht["path"] != "/p" || ht["method"] != "GET" {
+	if ht["type"] != "http" || sub(ht, "headers")["Host"] != "c.com" || ht["path"] != "/p" || ht["method"] != "GET" {
 		t.Fatalf("%+v", ht)
 	}
 	hu := sub(clashByName(t, res, "hu").Fields, "transport")
@@ -194,28 +198,23 @@ func TestClashOtherTransports(t *testing.T) {
 // 订阅服务器常把整份 Clash 配置再 base64 一次。
 func TestClashInBase64(t *testing.T) {
 	res, err := Parse([]byte(b64(clashSample)))
-	if err != nil || res.Format != FormatClash || len(res.Nodes) != 12 {
+	if err != nil || res.Format != FormatClash || len(res.Nodes) != 14 {
 		t.Fatalf("%v %+v", err, res)
 	}
 }
 
 func TestClashNoNodesAndInvalid(t *testing.T) {
-	// 只有 proxy-providers、没有 proxies 内容
-	if _, err := Parse([]byte("proxies:\nproxy-providers:\n  a: {type: http, url: 'https://x'}\n")); !errors.Is(err, ErrNoNodes) {
-		t.Fatalf("%v", err)
+	// 只有 proxy-providers、没有 proxies 内容:识别为 Clash 但零节点
+	res, err := Parse([]byte("proxies:\nproxy-providers:\n  a: {type: http, url: 'https://x'}\n"))
+	if err != nil || res.Format != FormatClash || len(res.Nodes) != 0 || len(res.Skipped) != 0 {
+		t.Fatalf("%+v %v", res, err)
 	}
 	// proxies 段里的 YAML 有语法错误
 	if _, err := Parse([]byte("proxies:\n  - {name: a\n")); !errors.Is(err, ErrClashInvalid) {
 		t.Fatalf("%v", err)
 	}
-	// 配置其它部分用了不支持的写法(多行文本)不影响 proxies
-	res, err := Parse([]byte("proxies:\n  - {name: a, type: ss, server: s.com, port: 1, cipher: aes-128-gcm, password: p}\nnote: |\n  多行\n  文本\n"))
-	if err != nil || len(res.Nodes) != 1 {
-		t.Fatalf("%v %+v", err, res)
-	}
 }
 
-// 解析结果要能被 core 的 configDetailed 接受:字段形状与分享链接解析出来的一致。
 func TestClashMatchesLinkShape(t *testing.T) {
 	link := mustOne(t, "trojan://tp@t.example.com:443?sni=t.example.com&type=ws&path=%2Ft#T")
 	res, err := Parse([]byte("proxies:\n  - {name: T, type: trojan, server: t.example.com, port: 443, password: tp, sni: t.example.com, network: ws, ws-opts: {path: /t}}\n"))
@@ -224,5 +223,62 @@ func TestClashMatchesLinkShape(t *testing.T) {
 	}
 	if !reflect.DeepEqual(res.Nodes[0], link) {
 		t.Fatalf("\nclash %#v\nlink  %#v", res.Nodes[0], link)
+	}
+}
+
+func TestClashTLSAndNormalization(t *testing.T) {
+	res, err := Parse([]byte(`proxies:
+  - {name: ws, type: vmess, server: a.com, port: 443, uuid: u, tls: true, servername: sni.example, network: ws, ws-opts: {path: /x, headers: {Host: cdn.example}}, skip-cert-verify: true, client-fingerprint: unsafe}
+  - {name: fallback, type: vless, server: b.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {headers: {Host: host.example}}}
+  - {name: reality, type: vless, server: c.com, port: 443, uuid: u, tls: true, reality-opts: {public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, short-id: "not-hex"}}
+  - {name: hy, type: hysteria2, server: d.com, port: 443, password: p, ports: "50000-59999", hop-interval: 30, skip-cert-verify: true}
+  - {name: wg, type: wireguard, server: e.com, port: 51820, private-key: priv, public-key: pub, ip: "10.0.0.1/32", ipv6: "fd00::1/128"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := sub(clashByName(t, res, "ws").Fields, "tls")
+	if ws["server_name"] != "sni.example" || ws["insecure"] != true || sub(ws, "utls")["fingerprint"] != "chrome" {
+		t.Fatalf("ws tls=%+v", ws)
+	}
+	fb := sub(clashByName(t, res, "fallback").Fields, "tls")
+	if fb["server_name"] != "host.example" {
+		t.Fatalf("fallback sni=%+v", fb)
+	}
+	re := sub(clashByName(t, res, "reality").Fields, "tls")
+	if sub(re, "utls")["fingerprint"] != "chrome" || sub(re, "reality")["public_key"] == "" || sub(re, "reality")["short_id"] != nil {
+		t.Fatalf("reality=%+v", re)
+	}
+	hy := clashByName(t, res, "hy").Fields
+	if !reflect.DeepEqual(hy["server_ports"], []any{"50000:59999"}) || hy["hop_interval"] != "30s" || sub(hy, "tls")["insecure"] != true {
+		t.Fatalf("hy=%+v", hy)
+	}
+	wg := clashByName(t, res, "wg").Fields
+	if wg["private_key"] != "priv" || wg["peer_public_key"] != "pub" || !reflect.DeepEqual(wg["local_address"], []any{"10.0.0.1/32", "fd00::1/128"}) {
+		t.Fatalf("wg=%+v", wg)
+	}
+}
+
+func TestClashSnellAndUnsupported(t *testing.T) {
+	base := "proxies:\n  - name: Good\n    type: trojan\n    server: good.example.com\n    port: 443\n    password: pw\n"
+	res, err := Parse([]byte(base + "  - name: Bad\n    type: snell\n    server: bad.example.com\n    port: 443\n    psk: x\n"))
+	if err != nil || len(res.Nodes) != 2 || res.Nodes[1].Type != "snell" || res.Nodes[1].Fields["psk"] != "x" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	res, err = Parse([]byte(base + "  - name: Bad\n    type: snell\n    server: bad.example.com\n    port: 443\n"))
+	if err != nil || len(res.Skipped) != 1 || res.Skipped[0].Detail != "snell requires psk" {
+		t.Fatalf("missing psk skipped=%+v err=%v", res.Skipped, err)
+	}
+	res, err = Parse([]byte(base + "  - name: Bad\n    type: snell\n    server: bad.example.com\n    port: 443\n    psk: x\n    udp: true\n"))
+	if err != nil || len(res.Skipped) != 1 || !strings.Contains(res.Skipped[0].Detail, "snell version 1 not support UDP") {
+		t.Fatalf("udp skipped=%+v err=%v", res.Skipped, err)
+	}
+	res, err = Parse([]byte(base + "  - name: Bad\n    type: snell\n    server: bad.example.com\n    port: 443\n    psk: x\n    version: 4\n    udp: true\n"))
+	if err != nil || len(res.Nodes) != 2 {
+		t.Fatalf("udp v4 res=%+v err=%v", res, err)
+	}
+	res, err = Parse([]byte(base + "  - name: Bad\n    type: ssh\n    server: bad.example.com\n    port: 443\n"))
+	if err != nil || len(res.Skipped) != 1 || res.Skipped[0].Reason != ReasonUnsupportedType || res.Skipped[0].Detail != "" {
+		t.Fatalf("ssh skipped=%+v err=%v", res.Skipped, err)
 	}
 }

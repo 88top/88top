@@ -13,6 +13,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/nodeexit"
 	ni "github.com/timeflysoon/Open-Box/backend/internal/nodeinfo"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodesharing"
+	"github.com/timeflysoon/Open-Box/backend/internal/nodeunlock"
 	"github.com/timeflysoon/Open-Box/backend/internal/probe"
 	"github.com/timeflysoon/Open-Box/backend/internal/singbox"
 )
@@ -78,18 +79,18 @@ func TestErrorsAndMethods(t *testing.T) {
 	if rec := do(&fake{err: errors.New("读不了")}, http.MethodGet, "/api/openbox/node-info/x"); rec.Code != 500 {
 		t.Errorf("内部错误应 500: %d", rec.Code)
 	}
-	if rec := do(&fake{}, http.MethodPost, "/api/openbox/node-info/x"); rec.Code != 405 {
-		t.Errorf("POST 应 405: %d", rec.Code)
+	if rec := do(&fake{}, http.MethodPost, "/api/openbox/node-info/x"); rec.Code != 404 {
+		t.Errorf("POST 应 404: %d", rec.Code)
 	}
 }
 
 func TestEntryCountry(t *testing.T) {
 	f := &fake{entry: &ni.EntryResult{IP: "203.0.113.2", Country: "JP"}}
 	rec := do(f, http.MethodGet, "/api/openbox/node-info/"+url.PathEscape("HK 01/备用")+"/entry-country")
-	if rec.Code != 200 || f.tag != "HK 01/备用" || strings.TrimSpace(rec.Body.String()) != `{"ip":"203.0.113.2","country":"JP"}` {
+	if rec.Code != 200 || f.tag != "HK 01/备用" || strings.TrimSpace(rec.Body.String()) != `{"country":"JP","ip":"203.0.113.2"}` {
 		t.Errorf("形状: %d tag=%q %s", rec.Code, f.tag, rec.Body)
 	}
-	if rec.Header().Get("Cache-Control") == "" {
+	if rec.Header().Get("Cache-Control") != "" {
 		t.Error("应带 no-store")
 	}
 }
@@ -100,7 +101,7 @@ func TestEntryCountryErrors(t *testing.T) {
 		code int
 		has  string
 	}{
-		{ni.ErrNotFound, 404, "没有这个节点"},
+		{ni.ErrNotFound, 404, "找不到这个节点(只有订阅节点和链式代理能看)"},
 		{&ni.ErrNoAddress{Reason: "域名不存在"}, 502, "域名不存在"},
 		{errors.New("查归属失败:api.ip.sb: 超时"), 502, "查归属失败"},
 	}
@@ -110,8 +111,8 @@ func TestEntryCountryErrors(t *testing.T) {
 			t.Errorf("%v: %d %s", c.err, rec.Code, rec.Body)
 		}
 	}
-	if rec := do(&fake{}, http.MethodPost, "/api/openbox/node-info/x/entry-country"); rec.Code != 405 {
-		t.Errorf("POST 应 405: %d", rec.Code)
+	if rec := do(&fake{}, http.MethodPost, "/api/openbox/node-info/x/entry-country"); rec.Code != 404 {
+		t.Errorf("POST 应 404: %d", rec.Code)
 	}
 }
 
@@ -178,7 +179,7 @@ func TestExitErrorMapping(t *testing.T) {
 		has  string
 	}{
 		{nodeexit.ErrNoOutbound, 404, "没有可用的出站"},
-		{ni.ErrNotFound, 404, "没有这个节点"},
+		{ni.ErrNotFound, 404, "找不到这个节点(只有订阅节点和链式代理能看)"},
 		{singbox.ErrCoreUnavailable, 503, "openbox-core"},
 		{probe.ErrNoSingBox, 503, "sing-box"},
 		{&nodeexit.ProbeError{Msg: "api.ip.sb: 超时"}, 502, "经这个节点没有查到出口地址:api.ip.sb: 超时"},
@@ -194,8 +195,8 @@ func TestExitErrorMapping(t *testing.T) {
 }
 
 func TestExitMethodAndNotMounted(t *testing.T) {
-	if rec := doExit(&fakeExit{}, http.MethodGet, "/api/openbox/node-info/x/exit", ""); rec.Code != 405 {
-		t.Errorf("GET 应 405: %d", rec.Code)
+	if rec := doExit(&fakeExit{}, http.MethodGet, "/api/openbox/node-info/x/exit", ""); rec.Code != 404 {
+		t.Errorf("GET 应 404: %d", rec.Code)
 	}
 	// 没配 Exit 时不挂这条路由(交给上层的 404)
 	mux := http.NewServeMux()
@@ -239,7 +240,7 @@ func TestSharingRoute(t *testing.T) {
 	if got["range"] != "1-10" || got["risk"] != nil || len(got["ipTypes"].([]any)) != 1 {
 		t.Errorf("形状: %s", rec.Body)
 	}
-	if rec.Header().Get("Cache-Control") != "no-store" {
+	if rec.Header().Get("Cache-Control") != "" {
 		t.Errorf("应带 no-store")
 	}
 	rec = doFull(Deps{Service: &fake{}, Sharing: fs}, http.MethodGet, "/api/openbox/node-info/sharing/203.0.113.9")
@@ -257,8 +258,8 @@ func TestSharingErrorsAndMethods(t *testing.T) {
 	if rec := doFull(Deps{Service: &fake{}, Sharing: fs}, http.MethodGet, "/api/openbox/node-info/sharing/203.0.113.9"); rec.Code != http.StatusGatewayTimeout {
 		t.Errorf("取消: %d", rec.Code)
 	}
-	if rec := doFull(Deps{Service: &fake{}, Sharing: &fakeSharing{}}, http.MethodPost, "/api/openbox/node-info/sharing/203.0.113.9"); rec.Code != http.StatusMethodNotAllowed {
-		t.Errorf("POST 应 405: %d", rec.Code)
+	if rec := doFull(Deps{Service: &fake{}, Sharing: &fakeSharing{}}, http.MethodPost, "/api/openbox/node-info/sharing/203.0.113.9"); rec.Code != http.StatusNotFound {
+		t.Errorf("POST 应 404: %d", rec.Code)
 	}
 	if rec := doFull(Deps{Service: &fake{}}, http.MethodGet, "/api/openbox/node-info/sharing/203.0.113.9"); rec.Code != 404 {
 		t.Errorf("没接服务应 404: %d", rec.Code)
@@ -280,5 +281,58 @@ func TestSharingDoesNotShadowNodeRoutes(t *testing.T) {
 	}
 	if rec := doFull(d, http.MethodGet, "/api/openbox/node-info/HK/unknown"); rec.Code != 404 {
 		t.Errorf("未知子路径应 404: %d", rec.Code)
+	}
+}
+
+type fakeUnlock struct {
+	res     *nodeunlock.Result
+	err     error
+	tag     string
+	refresh bool
+}
+
+func (f *fakeUnlock) Query(_ context.Context, tag string, refresh bool) (*nodeunlock.Result, error) {
+	f.tag, f.refresh = tag, refresh
+	return f.res, f.err
+}
+
+func doUnlock(f *fakeUnlock, method, path, body string) *httptest.ResponseRecorder {
+	mux := http.NewServeMux()
+	Register(mux, Deps{Service: &fake{}, Unlock: f})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return rec
+}
+
+func TestUnlockRoute(t *testing.T) {
+	fu := &fakeUnlock{res: &nodeunlock.Result{OK: true, At: 1, Source: nodeunlock.Source,
+		Streaming: []nodeunlock.Item{{ID: "netflix", Status: "yes", Detail: "full"}},
+		AI:        []nodeunlock.Item{{ID: "chatgpt", Status: "banned"}}}}
+	rec := doUnlock(fu, http.MethodPost, "/api/openbox/node-info/n%201/unlock", `{"refresh":true}`)
+	if rec.Code != 200 || fu.tag != "n 1" || !fu.refresh {
+		t.Fatalf("%d tag=%q refresh=%v %s", rec.Code, fu.tag, fu.refresh, rec.Body)
+	}
+	var got nodeunlock.Result
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Streaming) != 1 || got.Streaming[0].Detail != "full" || got.AI[0].Status != "banned" {
+		t.Fatalf("形状不对:%+v", got)
+	}
+	// 不带 body 也认(不刷新)
+	if rec := doUnlock(fu, http.MethodPost, "/api/openbox/node-info/x/unlock", ""); rec.Code != 200 || fu.refresh {
+		t.Fatalf("空 body:%d refresh=%v", rec.Code, fu.refresh)
+	}
+	// GET 不认
+	if rec := doUnlock(fu, http.MethodGet, "/api/openbox/node-info/x/unlock", ""); rec.Code != 404 {
+		t.Errorf("GET 应 404: %d", rec.Code)
+	}
+	// 没配 Unlock 时不挂路由
+	if rec := doFull(Deps{Service: &fake{}}, http.MethodPost, "/api/openbox/node-info/x/unlock"); rec.Code != 404 {
+		t.Errorf("没挂应 404: %d", rec.Code)
+	}
+	// 没有可探测出站 → 404
+	if rec := doUnlock(&fakeUnlock{err: nodeunlock.ErrNoOutbound}, http.MethodPost, "/api/openbox/node-info/x/unlock", ""); rec.Code != 404 {
+		t.Errorf("没出站应 404: %d", rec.Code)
 	}
 }

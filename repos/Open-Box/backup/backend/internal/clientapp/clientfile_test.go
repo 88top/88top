@@ -19,7 +19,27 @@ func fileSvc(t *testing.T) *Service {
 	s := newSvc(t, map[string]any{"serverInfo": map[string]any{"name": "客厅 & 书房"}})
 	s.KDFIter = testIter
 	s.Now = func() time.Time { return time.UnixMilli(1760000000000) }
+	s.Version = "0.1.500"
+	// 内核配置生成器换成固定的假实现:这里只验封包与 bundle 的外形,配置怎么算由 internal/clientbuild 的测试管
+	s.BuildClient = func(context.Context) (*ClientBuilt, error) { return fakeBuilt(), nil }
 	return s
+}
+
+// fakeBuilt 是一份最小的客户端配置,外形与真的一致。
+func fakeBuilt() *ClientBuilt {
+	return &ClientBuilt{
+		Config:    map[string]any{"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}}},
+		Flags:     []any{map[string]any{"tag": "obflip-0123456789ab", "selector": "国内", "on": true}},
+		RuleFiles: map[string]any{},
+		DirectTag: "direct",
+		Failover:  []any{},
+		Source:    map[string]any{"engineVersion": 2},
+		View: map[string]any{
+			"policies": []any{}, "groups": []any{}, "builtins": map[string]any{},
+			"subscriptions": []any{}, "icons": map[string]any{},
+		},
+		Kernel: "1.14.0-openbox",
+	}
 }
 
 func TestExportFileRoundTrip(t *testing.T) {
@@ -29,33 +49,70 @@ func TestExportFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	is, _ := s.ClientConfig(ctx)
-	info, _ := s.Info(ctx)
-	if b.Format != BundleFormat || b.Version != BundleVersion || b.Router.ID != is.RouterID || b.Router.Name != "客厅 & 书房" || b.ExportedAt != 1760000000000 {
+	is, _ := s.Issued(ctx)
+	if b.Format != BundleFormat || b.Version != BundleVersion || b.Router.ID != is.RouterID || b.Router.Name != hostname() {
 		t.Fatalf("文件头: %+v", b)
 	}
 	if b.KDF.Alg != SealKDF || b.KDF.Iterations != testIter || b.Data == "" {
 		t.Fatalf("封包头: %+v data=%q", b.KDF, b.Data)
 	}
+	// 外壳对齐上游 v0.1.462:只有 format / version / router / kdf / data 五个键
+	var shell map[string]any
+	raw, _ := json.Marshal(b)
+	if err := json.Unmarshal(raw, &shell); err != nil {
+		t.Fatal(err)
+	}
+	if len(shell) != 5 {
+		t.Fatalf("外壳应是 5 个键,得到 %d: %s", len(shell), raw)
+	}
+	for _, k := range []string{"format", "version", "router", "kdf", "data"} {
+		if _, ok := shell[k]; !ok {
+			t.Fatalf("外壳缺 %s: %s", k, raw)
+		}
+	}
+
 	plain, err := OpenEnvelope(b.Seal(), is.PairCode, testIter, testIter)
 	if err != nil {
 		t.Fatalf("配对码应能解开: %v", err)
 	}
-	var p payload
+	var p ClientBundle
 	if err := json.Unmarshal(plain, &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.Kind != "client-config" || p.GeneratedAt != b.ExportedAt || p.Router.ID != is.RouterID || p.Router.PanelPort != 3036 ||
-		len(p.Router.LanSubnets) != 1 || p.Router.LanSubnets[0] != "192.168.5.0/24" || p.Router.ServerInfo.Name != "客厅 & 书房" {
-		t.Fatalf("明文: %+v", p)
+	if p.Format != ClientBundleFormat || p.Version != ClientBundleVersion {
+		t.Fatalf("bundle 外形: %s v%d", p.Format, p.Version)
 	}
-	if len(p.ShareRegions) != len(info.ShareRegions) || len(p.ShareRegions) != 3 {
-		t.Fatalf("地区分流应是默认三组: %d", len(p.ShareRegions))
+	if p.GeneratedAt != "2025-10-09T08:53:20.000Z" {
+		t.Fatalf("generatedAt 应是 ISO 时间: %q", p.GeneratedAt)
 	}
-	// 配对码不出现在不封的部分
-	raw, _ := json.Marshal(b)
-	if bytes.Contains(raw, []byte(is.PairCode)) {
-		t.Fatal("配对码不能出现在导出文件里")
+	if p.Router.ID != is.RouterID || p.Router.LAN != "192.168.5.1" || p.Router.PanelPort != 3036 ||
+		p.Router.OpenboxVersion != "0.1.500" {
+		t.Fatalf("router: %+v", p.Router)
+	}
+	if p.Config == nil || p.DirectTag != "direct" || p.Kernel != "1.14.0-openbox" || len(p.Flags) != 1 {
+		t.Fatalf("config 段: %+v", p)
+	}
+	if p.Source["engineVersion"] != float64(2) {
+		t.Fatalf("source.engineVersion: %v", p.Source["engineVersion"])
+	}
+	if p.View["server"] == nil || p.View["background"] != nil {
+		t.Fatalf("view 应带 server、没背景时 background 是 null: %+v", p.View)
+	}
+	if p.Fingerprint == "" || len(p.Fingerprint) != 16 {
+		t.Fatalf("指纹: %q", p.Fingerprint)
+	}
+	// 导出文件里的导入码:v=2 + 配对用的 nonce,码里不带 token / 密钥(对齐上游 v0.1.509)
+	if !strings.HasPrefix(p.ImportCode, "openbox://import?v=2&") ||
+		!strings.Contains(p.ImportCode, "&p="+is.Nonce) ||
+		strings.Contains(p.ImportCode, "&t=") || strings.Contains(p.ImportCode, "&k=") {
+		t.Fatalf("导入码: %s", p.ImportCode)
+	}
+	// 凭据不出现在不封的部分(密文里当然可能有任意字符,所以只看外壳里除 data 以外的部分)
+	shellNoData, _ := json.Marshal(map[string]any{
+		"format": b.Format, "version": b.Version, "router": b.Router, "kdf": b.KDF,
+	})
+	if bytes.Contains(shellNoData, []byte(is.PairCode)) || bytes.Contains(shellNoData, []byte(is.Nonce)) {
+		t.Fatalf("配对码 / nonce 不能出现在导出文件外层: %s", shellNoData)
 	}
 }
 
@@ -169,16 +226,16 @@ func TestImportCodeMatchesFrontendFormat(t *testing.T) {
 		t.Fatalf("\n得到 %s\n想要 %s", got, want)
 	}
 	// 没有 pub 就不带;lan 为空仍带 lan=
-	got = ImportCode("r", "Open-Box", "", 80, "", "n")
-	if got != "openbox://import?v=2&r=r&n=Open-Box&lan=&port=80&p=n" {
+	got = ImportCode("r", "Open-Box", "", 80, "", "n0nce")
+	if got != "openbox://import?v=2&r=r&n=Open-Box&lan=&port=80&p=n0nce" {
 		t.Fatalf("没有 pub / lan: %s", got)
 	}
 	// 能被标准库还原
-	u, err := url.Parse(ImportCode("r", "a b+c/d", "10.0.0.1", 1, "http://h/", "n"))
+	u, err := url.Parse(ImportCode("r", "a b+c/d", "10.0.0.1", 1, "http://h/", "n0nce"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q := u.Query(); q.Get("n") != "a b+c/d" || q.Get("pub") != "http://h/" || q.Get("p") != "n" || u.Host != "import" {
+	if q := u.Query(); q.Get("n") != "a b+c/d" || q.Get("pub") != "http://h/" || q.Get("p") != "n0nce" || q.Get("v") != "2" || u.Host != "import" {
 		t.Fatalf("还原: %v %s", q, u.Host)
 	}
 	// encodeURIComponent 不转义的符号
@@ -187,40 +244,24 @@ func TestImportCodeMatchesFrontendFormat(t *testing.T) {
 	}
 }
 
-func TestExportFileValidatesInput(t *testing.T) {
+func TestExportFileAcceptsRawInput511(t *testing.T) {
 	s := fileSvc(t)
-	for name, c := range map[string][2]string{
-		"lan 带空格":     {"a b", ""},
-		"lan 带 &":     {"1.2.3.4&x=1", ""},
-		"lan 太长":      {strings.Repeat("a", 254), ""},
-		"pub 不是 http": {"", "ftp://h/"},
-		"pub 无主机":     {"", "https:///x"},
-		"pub 带账号":     {"", "https://u:p@h/"},
-		"pub 太长":      {"", "https://h/" + strings.Repeat("a", 2048)},
-		"pub 不是网址":    {"", "::::"},
+	// 511 实测:lan / publicBase 不校验、不 trim,原样进导入码。
+	for _, c := range [][2]string{
+		{"a b", ""}, {"1.2.3.4&x=1", ""}, {strings.Repeat("a", 254), ""},
+		{"", "ftp://h/"}, {"", "::::"}, {"fe80::1", "http://1.2.3.4:3036/"},
 	} {
-		_, err := s.ExportFile(context.Background(), c[0], c[1])
-		var ie *InputError
-		if !errors.As(err, &ie) {
-			t.Errorf("%s: 应是 InputError,得到 %v", name, err)
-		}
-	}
-	// 合法的:IPv6、主机名、带路径的 https
-	for _, c := range [][2]string{{"fe80::1", ""}, {"router.lan", "http://1.2.3.4:3036/"}, {" 10.0.0.1 ", " https://h.example/a/ "}} {
 		if _, err := s.ExportFile(context.Background(), c[0], c[1]); err != nil {
-			t.Errorf("%v 应合法: %v", c, err)
+			t.Errorf("%v 应被接受: %v", c, err)
 		}
 	}
 }
 
-func TestExportFileInputErrorWritesNothing(t *testing.T) {
+// 没有接生成器时导出报 ErrClientBuildUnavailable(接口据此回 503),不会写出半个文件。
+func TestExportFileWithoutBuilder(t *testing.T) {
 	s := fileSvc(t)
-	if _, err := s.ExportFile(context.Background(), "a b", ""); err == nil {
-		t.Fatal("应报错")
-	}
-	// 参数不合格时连配对码都没生成(先校验再碰存储)
-	var st state
-	if ok, err := s.Store.Load(stateFile, &st); err != nil || (ok && st.Config != nil) {
-		t.Fatalf("参数不合格不该写存储: %v %+v", err, st.Config)
+	s.BuildClient = nil
+	if _, err := s.ExportFile(context.Background(), "", ""); !errors.Is(err, ErrClientBuildUnavailable) {
+		t.Fatalf("应报 ErrClientBuildUnavailable,得到 %v", err)
 	}
 }

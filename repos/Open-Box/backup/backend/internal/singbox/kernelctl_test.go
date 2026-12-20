@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -59,9 +60,9 @@ func TestKernelDelayErrors(t *testing.T) {
 		to        time.Duration
 	}{
 		{"", u, time.Second},
-		{"a", "http://x.test/", time.Second},
 		{"a", "x.test", time.Second},
 		{"a", "https://", time.Second},
+		{"a", "ftp://x.test/", time.Second},
 		{"a", u, 0},
 		{"a", u, 2 * time.Minute},
 	} {
@@ -72,6 +73,14 @@ func TestKernelDelayErrors(t *testing.T) {
 	if hits != 0 {
 		t.Fatalf("被拒绝的参数不该发请求,发了 %d 次", hits)
 	}
+	// 上游默认测速地址就是 http:// 明文(不强制升 https),这里必须放行。
+	if _, err := KernelDelay(ctx, cfg, "a", "http://x.test/", time.Second); err != nil {
+		t.Errorf("http:// 的测速地址应该允许: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("http:// 的测速地址应该真的发了请求,发了 %d 次", hits)
+	}
+	hits = 0
 
 	status, body = 503, `{"message":"An error occurred in the delay test"}`
 	_, err := KernelDelay(ctx, cfg, "a", u, time.Second)
@@ -271,5 +280,47 @@ func TestRealSingBoxKernelCtl(t *testing.T) {
 	}
 	if err := KernelSelect(ctx, cfgFile, "没有的组", "a"); !IsNotFound(err) {
 		t.Errorf("组不存在应回 404: %v", err)
+	}
+}
+
+// 内核重启 / 切换内核后,连接池里旧进程的空闲连接已被关掉:下一次读请求和写请求都要能成功。
+func TestKernelRequestsAfterRestart(t *testing.T) {
+	var puts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			puts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case http.MethodGet:
+			if r.URL.Path == "/connections" {
+				_, _ = w.Write([]byte(`{"uploadTotal":0,"downloadTotal":0,"connections":[]}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	cfg := kernelConfig(t, srv, "s3")
+	ctx := context.Background()
+	if _, err := KernelConnectionsAt(ctx, addr, "s3"); err != nil {
+		t.Fatalf("重启前读连接表失败: %v", err)
+	}
+	if err := KernelSelect(ctx, cfg, "组", "节点"); err != nil {
+		t.Fatalf("重启前选节点失败: %v", err)
+	}
+	// 模拟内核退出/重启:旧进程把服务端这一侧连接全部断掉,池里留下的空闲连接变成死连接。
+	srv.CloseClientConnections()
+	if _, err := KernelConnectionsAt(ctx, addr, "s3"); err != nil {
+		t.Fatalf("内核重启后读连接表应成功: %v", err)
+	}
+	if err := KernelSelect(ctx, cfg, "组", "节点"); err != nil {
+		t.Fatalf("内核重启后写选择应安全重试并成功: %v", err)
+	}
+	if puts.Load() != 2 {
+		t.Fatalf("两次选节点请求都应到达服务端,实际收到 %d 次 PUT", puts.Load())
 	}
 }

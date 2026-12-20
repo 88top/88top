@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/dnsdecide"
 	"github.com/timeflysoon/Open-Box/backend/internal/dnsrewrite"
 	"github.com/timeflysoon/Open-Box/backend/internal/singbox"
 )
@@ -49,27 +50,44 @@ const maxChain = 8
 // Chain 把 chain 补全:从 detour 出发沿内核此刻的「当前选中」一路走到末尾。
 // Detour 为空时返回空;没有代理列表(读不到内核)时只回 detour,不猜。
 func (c *Config) Chain(detour string) []string {
+	return c.ChainDialed(detour, "")
+}
+
+// ChainDialed 在 Chain 的基础上按「日志里实际拨号的出站」收口:内核日志记的那个节点比按「当前选中」
+// 推算的叶子更准(刚切换过节点时两者会不一致),以日志为准——上游 api/terminal-test.mjs 的
+// kernelDnsFromTap 就是这么收的:拨号节点在推算链里就截到它为止;不在就把推算链的最后一节换成它。
+func (c *Config) ChainDialed(detour, dialed string) []string {
 	if detour == "" {
 		return []string{}
 	}
 	chain := []string{detour}
-	if c == nil || len(c.Proxies) == 0 {
+	if c != nil && len(c.Proxies) > 0 {
+		now := make(map[string]string, len(c.Proxies))
+		for _, p := range c.Proxies {
+			now[p.Name] = p.Now
+		}
+		cur := detour
+		for i := 0; i < maxChain; i++ {
+			next, ok := now[cur]
+			if !ok || next == "" {
+				break
+			}
+			chain = append(chain, next)
+			cur = next
+		}
+	}
+	if dialed == "" {
 		return chain
 	}
-	now := make(map[string]string, len(c.Proxies))
-	for _, p := range c.Proxies {
-		now[p.Name] = p.Now
-	}
-	cur := detour
-	for i := 0; i < maxChain; i++ {
-		next, ok := now[cur]
-		if !ok || next == "" {
-			break
+	for i, tag := range chain {
+		if tag == dialed {
+			return chain[:i+1]
 		}
-		chain = append(chain, next)
-		cur = next
 	}
-	return chain
+	if len(chain) > 1 {
+		return append(chain[:len(chain)-1:len(chain)-1], dialed)
+	}
+	return []string{dialed}
 }
 
 // ConfigFrom 从完整的 sing-box 配置(已解码成 map)里取出 DNS 部分。
@@ -150,6 +168,7 @@ var (
 	failedRe   = regexp.MustCompile(`^exchange failed for (\S+) IN (?:A|AAAA): (.*)$`)
 	rejectedRe = regexp.MustCompile(`^response rejected for `)
 	fromRe     = regexp.MustCompile(`^inbound (?:packet )?connection from (\S+)$`)
+	portTailRe = regexp.MustCompile(`:\d+$`)
 	dialRe     = regexp.MustCompile(`^outbound (?:packet )?connection to `)
 	outTagRe   = regexp.MustCompile(`^outbound/([^\[]+)\[(.*)\]$`)
 	routeRe    = regexp.MustCompile(`^route\(([^,)]*)`)
@@ -195,6 +214,19 @@ func durMS(s string) *int {
 }
 
 func normDomain(s string) string { return strings.ToLower(strings.TrimSuffix(s, ".")) }
+
+// hostOnly 把一个来源地址(内核日志里的 127.0.0.1:33763 / [::1]:33763)取成地址本身。
+// 上游 system/dns-trace.mjs 的 hostOf 就是去掉末尾的端口和 IPv6 的方括号——界面拿它和 DHCP 给终端的
+// 地址比,带端口永远比不上。裸地址(日志里没写端口)原样返回,免得把 `::1` 尾巴上的 `:1` 当成端口切掉。
+func hostOnly(addr string) string {
+	if i := strings.LastIndex(addr, "]"); i > 0 && strings.HasPrefix(addr, "[") {
+		return addr[1:i]
+	}
+	if _, err := netip.ParseAddr(addr); err == nil {
+		return addr
+	}
+	return portTailRe.ReplaceAllString(addr, "")
+}
 
 // Analyze 在 entries(订阅期间收到的日志行)里找域名 domain 的 A 查询(没有 A 就找 AAAA),整理出它的过程。
 // 同一个域名在订阅期间被问了几次(重试、别的终端)时取最后一次。cfg 为 nil 时不补服务器信息。
@@ -255,7 +287,7 @@ func summarize(lines []line, cfg *Config) (*Query, string) {
 		switch {
 		case strings.HasPrefix(l.tag, "inbound/"):
 			if m := fromRe.FindStringSubmatch(l.msg); m != nil && q.Source == "" {
-				q.Source = m[1]
+				q.Source = hostOnly(m[1])
 			}
 		case strings.HasPrefix(l.tag, "outbound/"):
 			if dialRe.MatchString(l.msg) {
@@ -351,16 +383,12 @@ func (r Result) Map() map[string]any {
 			fake = true
 		}
 	}
-	via := false
-	switch {
-	case q.Outbound != "": // 日志里真的拨了出站:以它为准
-		via = q.OutType != "direct"
-	case q.Server != nil && q.Server.Detour != "" && r.cfg != nil:
-		via = r.cfg.Outbounds[q.Server.Detour] != "direct"
-	}
+	// 代理侧解析器按 tag 认(上游 kernelDnsFromTap 的 viaProxy 就是 isProxyResolverTag(server.tag)):
+	// FakeIP 的解析器被目标分流到直连时没有 detour,按「有没有 detour / detour 是不是直连」判会把它说成直连 DNS
+	via := q.Server != nil && dnsdecide.IsProxyResolverTag(q.Server.Tag)
 	var chain []string
-	if via && q.Server != nil {
-		chain = r.cfg.Chain(q.Server.Detour) // 有内核代理列表时补全成实际线路,没有就只给 detour
+	if q.Server != nil {
+		chain = r.cfg.ChainDialed(q.Server.Detour, q.Outbound)
 	}
 	var ruleIdx any
 	if q.Matched {

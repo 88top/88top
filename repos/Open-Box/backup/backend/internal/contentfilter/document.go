@@ -12,7 +12,6 @@ package contentfilter
 // 脚本按内容 sha256 去重存放。上限:5000 条规则、2000 个主机名、正文 2 MiB,超了整份拒绝、不截断。
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -28,6 +27,9 @@ const (
 	MaxDocHostnames = 2000
 	MaxDocBytes     = 2 << 20
 )
+
+// DocVersion 是同步给 App 的文档版本(对齐上游 v0.1.509:文档与元数据都是 1)。
+const DocVersion = 1
 
 // ErrDocTooLarge 表示启用的规则合起来超过上限。
 var ErrDocTooLarge = errors.New("内容过滤规则过大,请减少启用的规则集(最多 2 MiB)")
@@ -93,10 +95,10 @@ func normHost(h string) string {
 
 // BuildDocument 把传进来的集合(调用方只传启用的、并按稳定顺序排好)合并成文档。
 func BuildDocument(sets []SetData) (*Built, error) {
-	doc := Document{Version: 1, Hostnames: []string{}, Rules: []Rule{}, Scripts: map[string]string{}}
+	doc := Document{Version: DocVersion, Hostnames: []string{}, Rules: []Rule{}, Scripts: map[string]string{}}
 	seenHost := map[string]bool{}
 	usedID := map[string]bool{}
-	meta := Metadata{Version: 1, Hostnames: []string{}, Sets: []SetMeta{}}
+	meta := Metadata{Version: DocVersion, Hostnames: []string{}, Sets: []SetMeta{}}
 	for _, s := range sets {
 		for _, h := range s.Hostnames {
 			if h = normHost(h); h != "" && !seenHost[h] {
@@ -128,7 +130,7 @@ func BuildDocument(sets []SetData) (*Built, error) {
 	if len(doc.Rules) > MaxDocRules || len(doc.Hostnames) > MaxDocHostnames {
 		return nil, ErrDocTooLarge
 	}
-	body, err := marshalNoEscape(doc)
+	body, err := marshalDocument(doc)
 	if err != nil {
 		return nil, fmt.Errorf("生成内容过滤快照失败: %w", err)
 	}
@@ -140,13 +142,9 @@ func BuildDocument(sets []SetData) (*Built, error) {
 	return &Built{Document: doc, Body: body, Metadata: meta}, nil
 }
 
-// marshalNoEscape 与 JSON.stringify 一样不把 < > & 转成 \u00xx。
-func marshalNoEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+// marshalDocument 按上游 v0.1.509 的口径序列化文档正文:就是 Go encoding/json 的默认行为,
+// < > & 转成 \u003c / \u003e / \u0026。别改成 SetEscapeHTML(false):上游没关,
+// 同一份规则集算出来的 sha256 / size 会和上游对不上(实测差 12415 字节,正好是 & 被转义的那些)。
+func marshalDocument(v any) ([]byte, error) {
+	return json.Marshal(v)
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 )
 
@@ -32,6 +33,11 @@ const (
 	localDNSRegex       = `(^[^.]+$|\.(lan|local|home|internal|home\.arpa)$)`
 	ruleTargetDelimiter = ","
 )
+
+// ghfastDirectHosts 是上游 v0.1.509 写死的订阅加速域名(真机 .5 的 mihomo.yaml:
+// `DOMAIN,ghfast.top,DIRECT` 三条路由规则 + fake-ip-filter 里同样的 real-ip 三条)。
+// v0.1.462 没有这三条,是 509 新增的,所以 main 按 509 补上。
+var ghfastDirectHosts = []string{"ghfast.top", "gh-proxy.com", "gh.llkk.cc"}
 
 // DNSUpstreamBoot 是上游 DNS 的 bootstrap 解析器(与 core 的 mihomoDnsUpstreams 同形)。
 type DNSUpstreamBoot struct {
@@ -285,13 +291,59 @@ type DNSBuildInput struct {
 	IPv6Mode string // node / ipv4 / bypass / off(上游 qt)
 	Platform string // openwrt / container / linux …
 
+	// ProxyHosts 是所有代理(节点 / 链式 / 共享)的服务器域名,按 proxies 里的出现顺序去重。
+	// 上游 v0.1.509 会把它们逐条写进 fake-ip-filter 的 real-ip 段:
+	// 代理服务器自己必须解析出真实 IP(见真机 .5 mihomo.yaml),否则连不上。
+	ProxyHosts []string
+
 	DeployedProviders map[string]Provider // 上次已经写过的 provider(tag → 条目),能复用就复用
+	// MRS 把 yaml 载荷转成 .mrs;nil = 退回 yaml(测试)。
+	MRS MRSEncoder
 }
 
 // DNSBuildResult 是 DNS 段的产物。
 type DNSBuildResult struct {
 	Providers map[string]Provider
 	Config    *OrderedMap
+	// Warnings 是装配时跳过了什么(例如「不进 FakeIP 的域名」里引用了没注册的规则集)。
+	// 跳过不能静默:会带进 BuildResult.Warnings,再写进 inputs 快照的 warning。
+	Warnings []string
+}
+
+// normalizeProxyHosts 去掉空值、IP 字面量与重复项,保留首次出现的顺序。
+// IP 字面量写进 fake-ip-filter 是噪音(fake-ip 只换域名),上游不会出现这种条目。
+func normalizeProxyHosts(hosts []string) []string {
+	seen := make(map[string]bool, len(hosts))
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" || seen[h] {
+			continue
+		}
+		if _, err := netip.ParseAddr(h); err == nil {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
+// mihomoFakeIPRange 是上游 internal/kernel.MihomoFakeIPRangeOption(真机 v0.1.509 反汇编):
+// 档案 dns.fakeIpRange 填了合法 IPv4 网段时取「网络地址 +1」当 mihomo 的 fake-ip-range
+// (198.20.0.0/16 → 198.20.0.1/16,和上游写死的 198.18.0.1/16 同一写法:占位地址从 +1 起);
+// 没填 / 不是 IPv4 CIDR 时用上游写死的 198.18.0.1/16。上游不校验 +1 之后是否还在网段内(/24 的 .255 会进到下一段),
+// 这里同样不校验,保持逐字节一致。
+func mihomoFakeIPRange(dns map[string]any) string {
+	s, _ := dns["fakeIpRange"].(string)
+	if s = strings.TrimSpace(s); s != "" {
+		if p, err := netip.ParsePrefix(s); err == nil && p.Addr().Is4() {
+			if next := p.Addr().Next(); next.Is4() {
+				return fmt.Sprintf("%s/%d", next, p.Bits())
+			}
+		}
+	}
+	return fakeIPRangeV4
 }
 
 // BuildDNSConfig 对应上游 EC:装配 dns 段与它要用的 rule-providers。
@@ -337,6 +389,11 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	providers := map[string]Provider{}
 	policy := NewOrdered()
 	var fakeIPFilter []string
+	// 集合模式(blacklist / whitelist)下,内核整张表只能有一份名单:
+	// DNS 重写、本地主机名这些 rule 写法的条目不能混进去(会被当域名,多字段直接报错)。
+	// 所以这两类先单独攒着,最后按模式决定要不要合流。
+	var rewriteFilter []string
+	var localNameFilter []string
 	var rewriteMatches []string
 
 	// DNS 重写:源域名 → 本地 7854
@@ -355,7 +412,7 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 			if strings.HasPrefix(name, ".") {
 				match = `DOMAIN-REGEX,^.+\.` + strings.ReplaceAll(name[1:], ".", `\.`) + "$"
 			}
-			fakeIPFilter = append(fakeIPFilter, match+",real-ip")
+			rewriteFilter = append(rewriteFilter, match+",real-ip")
 			rewriteMatches = append(rewriteMatches, match)
 		}
 	}
@@ -365,7 +422,7 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		if p, ok := in.DeployedProviders["ob-local-dns"]; ok {
 			providers["ob-local-dns"] = p
 		} else {
-			p, err := WriteProvider(fs, rulesDir, "ob-local-dns", NewSource(3, Rule{Strs("domain_regex", localDNSRegex)}), "domain")
+			p, err := WriteProviderEncoded(fs, rulesDir, "ob-local-dns", NewSource(3, Rule{Strs("domain_regex", localDNSRegex)}), "domain", in.MRS)
 			if err != nil {
 				return nil, err
 			}
@@ -376,7 +433,7 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 			local = "udp://127.0.0.1:53"
 		}
 		policy.Set("rule-set:ob-local-dns", local)
-		fakeIPFilter = append(fakeIPFilter, "RULE-SET,ob-local-dns,real-ip")
+		localNameFilter = append(localNameFilter, "RULE-SET,ob-local-dns,real-ip")
 	}
 
 	// 分流里能落到 DNS 的那几类规则:每条按它的出口分类选上游
@@ -439,14 +496,44 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		return directURLs
 	}
 
-	// FakeIP:同一条规则在 fake-ip-filter 里带 fake-ip / real-ip,决定哪些域名不进假 IP 池
+	// FakeIP:决定哪些域名进假 IP 池
+	var warnings []string
+	filterMode := ""
 	if fakeIP {
-		for _, r := range parsed {
-			suffix := "real-ip"
-			if r.class == "proxy" {
-				suffix = "fake-ip"
+		// 用户的「不进 FakeIP 的域名」。三种模式的语义不同,详见 userFakeIPFilter:
+		//   rule                → 用户条目 + 按分流推出的自动条目 + MATCH(先到先得)
+		//   blacklist/whitelist → 只有用户名单,交给内核按集合语义匹配
+		userMode, userLines, userWarnings := userFakeIPFilter(dns, in.Kinds, providers)
+		filterMode = userMode
+		fakeIPFilter = append(fakeIPFilter, rewriteFilter...)
+		// 上游 v0.1.509 写死的三条订阅加速域名:直连 + 不进假 IP(真机 .5 mihomo.yaml
+		// 的 fake-ip-filter 第 3~5 条,顺序也照它)。462 没有这三条,属于 509 新增。
+		for _, h := range ghfastDirectHosts {
+			fakeIPFilter = append(fakeIPFilter, "DOMAIN,"+h+",real-ip")
+		}
+		// 代理服务器域名:必须解析出真实 IP,否则 FakeIP 会把节点地址也换成占位地址。
+		// 上游把 proxies 里每个域名型 server 按出现顺序写在这里(真机 .5 第 6~18 条)。
+		for _, h := range normalizeProxyHosts(in.ProxyHosts) {
+			fakeIPFilter = append(fakeIPFilter, "DOMAIN,"+h+",real-ip")
+		}
+		fakeIPFilter = append(fakeIPFilter, localNameFilter...)
+		fakeIPFilter = append(fakeIPFilter, userLines...)
+		warnings = append(warnings, userWarnings...)
+		// 只有用户真的选了集合模式才走集合分支;功能没启用(空模式)必须按 rule,
+		// 否则自动条目会被一起跳过,等于把「按分流决定方向」这个能力弄丢。
+		if userMode == "blacklist" || userMode == "whitelist" {
+			// 集合模式:整张表只放用户名单。DNS 重写与本地主机名虽然是 real-ip 语义,
+			// 但它们是 rule 写法(带动作三段式),内核在集合模式里会把整串当域名,不能混进去。
+			fakeIPFilter = append([]string{}, userLines...)
+		} else {
+			filterMode = "rule"
+			for _, r := range parsed {
+				suffix := "real-ip"
+				if r.class == "proxy" {
+					suffix = "fake-ip"
+				}
+				fakeIPFilter = append(fakeIPFilter, r.typ+","+r.value+","+suffix)
 			}
-			fakeIPFilter = append(fakeIPFilter, r.typ+","+r.value+","+suffix)
 		}
 	}
 
@@ -454,17 +541,14 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		tag := r.value
 		if r.typ != "RULE-SET" {
 			tag = "ob-dns-" + ruleTagHash(r.typ, r.value)
-			if p, ok := in.DeployedProviders[tag]; ok {
-				providers[tag] = p
-			} else if !hasProvider(providers, tag) {
-				field := map[string]string{
-					"DOMAIN": "domain", "DOMAIN-SUFFIX": "domain_suffix", "DOMAIN-KEYWORD": "domain_keyword",
-				}[r.typ]
-				p, err := WriteProvider(fs, rulesDir, tag, NewSource(3, Rule{Strs(field, r.value)}), "domain")
-				if err != nil {
-					return nil, err
+			// 511 对这类单域名规则用 inline provider(behavior: domain, payload 一条),
+			// 不再落 .yaml 文件;DOMAIN-SUFFIX 的 payload 写 "+.<域名>"(真机 .5 一致)。
+			if !hasProvider(providers, tag) {
+				value := r.value
+				if r.typ == "DOMAIN-SUFFIX" {
+					value = "+." + value
 				}
-				providers[tag] = p
+				providers[tag] = Provider{Type: "inline", Behavior: "domain", Payload: []string{value}}
 			}
 		}
 		key := "rule-set:" + tag
@@ -479,12 +563,29 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		}
 	}
 
+	// 订阅加速域名与节点域名也要走直连 DNS(511 的 nameserver-policy 里同样是 rule-set:ob-dns-*,
+	// provider 为 inline 一条)。它们已经写进 fake-ip-filter 的 real-ip 段,这里补 DNS 方向。
+	directNS := serversFor("direct")
+	for _, h := range append(append([]string{}, ghfastDirectHosts...), normalizeProxyHosts(in.ProxyHosts)...) {
+		tag := "ob-dns-" + ruleTagHash("DOMAIN", h)
+		if !hasProvider(providers, tag) {
+			providers[tag] = Provider{Type: "inline", Behavior: "domain", Payload: []string{h}}
+		}
+		key := "rule-set:" + tag
+		if policy.Has(key) {
+			continue
+		}
+		if len(directNS) == 1 {
+			policy.Set(key, directNS[0])
+		} else {
+			policy.Set(key, directNS)
+		}
+	}
+
 	ipv6 := isTrue(profile["ipv6"])
 	listen := "0.0.0.0:7853"
-	listenHost := "0.0.0.0"
 	if ipv6 {
 		listen = "[::]:7853"
-		listenHost = "[::]"
 	}
 
 	cfg := NewOrdered()
@@ -496,7 +597,7 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	} else {
 		cfg.Set("enhanced-mode", "redir-host")
 	}
-	cfg.Set("fake-ip-range", fakeIPRangeV4)
+	cfg.Set("fake-ip-range", mihomoFakeIPRange(dns))
 	range6 := ""
 	if in.IPv6Mode == "node" {
 		range6 = fakeIPRangeV6
@@ -508,7 +609,10 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	}
 	cfg.Set("default-nameserver", []string{ServerURL(boot)})
 	cfg.Set("use-system-hosts", false)
-	cfg.Set("proxy-server-nameserver", proxyURLs)
+	// proxy-server-nameserver:解析代理服务器域名用的上游。上游 v0.1.509 写的是「直连 DNS」
+	// 原样(真机 .5 = ["udp://223.5.5.5:53"]),不带 #RULES —— 代理隧道还没起来时,
+	// 这个解析不能依赖规则分流。此前这里错用了代理 DNS(#RULES),等于让隧道自己解析自己。
+	cfg.Set("proxy-server-nameserver", directURLs)
 	cfg.Set("direct-nameserver", directURLs)
 	cfg.Set("nameserver", serversFor(fallback))
 	// v0.1.496:把「指定域名 DNS」(dns.domainUpstreams)并进策略。此前 mihomo 一侧完全不读它,
@@ -519,16 +623,11 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	// 容器部署一直监听 53;systemd 部署由档案 dns.listen53 === true 打开(上游 v0.1.485,DNS 页「监听 53 端口」)
 	cfg.SetIf(platform == "container" || (platform == "systemd" && dns["listen53"] == true), "openbox-lan-dns-listen", "0.0.0.0:53")
 	cfg.SetIf(in.IPv6Mode == "bypass", "openbox-real-ipv6", true)
-	// 上游这里是 `...admitDns?{...}:{}`,而 admitDns 就是 vt(dns) 的返回(永远是个对象),
-	// 所以这两个键在非 container 平台上一直在。照上游写,不改语义。
-	cfg.Set("openbox-admit-dns-listen", fmt.Sprintf("%s:%d", listenHost, DNSAdmitPort))
-	if platform == "openwrt" {
-		cfg.Set("openbox-admit-dns-local", true)
-	}
+	// 上游 v0.1.511 的 mihomo.yaml 没有 openbox-admit-dns-listen / -local 两个键;
+	// openbox-dns-policy.local 也是 false(真机 .5 逐键核对,2026-12-12)。
 	policyBlock := NewOrdered()
 	policyBlock.Set("rewrite", nonNilStrings(rewriteMatches))
-	// 第三个条件同样是那个恒真的 admitDns,所以等价于「不是 container 就是本地」
-	policyBlock.Set("local", platform != "container")
+	policyBlock.Set("local", false)
 	policyBlock.Set("suppress-https", split)
 	cfg.Set("openbox-dns-policy", policyBlock)
 
@@ -546,15 +645,31 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		}
 	}
 	if fakeIP {
-		tail := "real-ip"
-		if fallback == "proxy" {
-			tail = "fake-ip"
+		// rule 模式要补收尾 MATCH;集合模式(blacklist / whitelist)不收尾,
+		// 未命中时的方向由模式本身决定(blacklist → 发假 IP,whitelist → 拿真 IP)。
+		if filterMode == "rule" {
+			tail := "real-ip"
+			if fallback == "proxy" {
+				tail = "fake-ip"
+			}
+			cfg.Set("fake-ip-filter-mode", "rule")
+			cfg.Set("fake-ip-filter", append(append([]string{}, fakeIPFilter...), "MATCH,"+tail))
+		} else {
+			// 集合模式(blacklist / whitelist):不写 MATCH,也不掺系统自动条目。
+			// 语义与内核一致,两者都是「集合 + 单一方向」,与顺序无关:
+			//   blacklist —— 命中任何一行就返回真实 IP,没命中一律发 fake-ip
+			//   whitelist —— 命中才发 fake-ip,没命中返回真实 IP
+			// 注意这与本模块自己的 rule 模式结果不同:rule 末尾补 MATCH,<tail>,
+			// 按分流自动推出的条目也在里面,所以没命中的域名方向由 tail 决定。
+			// 用户选了集合模式,就是只要这一张名单,不再跟随分流。
+			cfg.Set("fake-ip-filter-mode", filterMode)
+			if len(fakeIPFilter) > 0 {
+				cfg.Set("fake-ip-filter", fakeIPFilter)
+			}
 		}
-		cfg.Set("fake-ip-filter-mode", "rule")
-		cfg.Set("fake-ip-filter", append(append([]string{}, fakeIPFilter...), "MATCH,"+tail))
 	}
 
-	return &DNSBuildResult{Providers: providers, Config: cfg}, nil
+	return &DNSBuildResult{Providers: providers, Config: cfg, Warnings: warnings}, nil
 }
 
 // ruleTagHash 对应上游 `ob-dns-` + sha256("<类型>,<值>") 的前 16 位十六进制。

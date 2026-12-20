@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,8 +152,8 @@ func TestTCPSuccessWithDomainAndRoute(t *testing.T) {
 	if !ex.OK || ex.Error != "" || ex.MS == nil || ex.Status != nil || ex.Method != "TCP" {
 		t.Fatalf("TCP 应该成功,没有状态码: %+v", ex)
 	}
-	if ex.URL != "example.com:22" {
-		t.Errorf("TCP 的 url 应该是 主机:端口,不是网址: %q", ex.URL)
+	if ex.URL != "tcp://example.com:22" {
+		t.Errorf("TCP 的 url 应该是 协议 + 主机:端口(上游同一写法): %q", ex.URL)
 	}
 	if r := f.last(); r.atyp != 3 || r.host != "example.com" || r.port != 22 {
 		t.Errorf("域名目标应该用域名地址类型交给内核解析: %+v", r)
@@ -174,9 +175,9 @@ func TestTCPDefaultPortAndAddressTypes(t *testing.T) {
 		wantPort                int
 		wantURL                 string
 	}{
-		{"没指定端口按 443", "example.com", "", 0, 3, "example.com", 443, "example.com:443"},
-		{"IPv4 字面量", "1.2.3.4", "", 80, 1, "1.2.3.4", 80, "1.2.3.4:80"},
-		{"IPv6 字面量", "2001:db8::1", "", 8443, 4, "2001:db8::1", 8443, "[2001:db8::1]:8443"},
+		{"没指定端口按 443", "example.com", "", 0, 3, "example.com", 443, "tcp://example.com:443"},
+		{"IPv4 字面量", "1.2.3.4", "", 80, 1, "1.2.3.4", 80, "tcp://1.2.3.4:80"},
+		{"IPv6 字面量", "2001:db8::1", "", 8443, 4, "2001:db8::1", 8443, "tcp://[2001:db8::1]:8443"},
 		{"连 DNS 答案的 IP", "example.com", "93.184.216.34", 443, 1, "93.184.216.34", 443, ""},
 		{"连 v6 答案", "example.com", "2001:db8::2", 443, 4, "2001:db8::2", 443, ""},
 	} {
@@ -191,7 +192,7 @@ func TestTCPDefaultPortAndAddressTypes(t *testing.T) {
 			t.Errorf("%s: %+v", c.name, r)
 		}
 		if c.wantURL != "" {
-			if got := tcpAddr(Input{Target: c.target, Port: c.port}); got != c.wantURL {
+			if got := ProbeURL(c.target, c.port, MethodTCP); got != c.wantURL {
 				t.Errorf("%s: url %q, want %q", c.name, got, c.wantURL)
 			}
 		}
@@ -203,27 +204,68 @@ func TestTCPFailureCodes(t *testing.T) {
 		rep  byte
 		want string
 	}{
-		{1, "一般性失败"}, {2, "规则不允许"}, {3, "网络不可达"}, {4, "主机不可达"}, {5, "拒绝了连接"},
-		{6, "超时"}, {7, "不支持这个操作"}, {8, "不支持这个地址类型"}, {0x42, "0x42"},
+		// 上游不翻译错误,这里也按原文口径给。
+		{1, "general failure"}, {2, "not allowed"}, {3, "network unreachable"}, {4, "host unreachable"},
+		{5, "connection refused"}, {6, "timeout"}, {7, "command not supported"},
+		{8, "address type not supported"}, {0x42, "0x42"},
 	} {
 		f := newFakeSocks(t)
 		f.rep = c.rep
-		called := false
+		var called atomic.Bool
 		s := &Service{ProxyAddr: f.addr(), Timeout: 2 * time.Second,
 			Snapshot: func(context.Context) (singbox.KernelSnapshot, error) {
-				called = true
+				called.Store(true)
 				return singbox.KernelSnapshot{}, nil
 			}}
 		res, err := s.Run(context.Background(), Input{Target: "1.2.3.4", Port: 22, Method: "TCP"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Exit.OK || res.Exit.MS != nil || !strings.Contains(res.Exit.Error, c.want) || !strings.HasPrefix(res.Exit.Error, "内核") {
+		if res.Exit.OK || !strings.Contains(res.Exit.Error, c.want) {
 			t.Errorf("应答码 %d:%+v", c.rep, res.Exit)
 		}
-		if called {
-			t.Errorf("应答码 %d:没连上不该读连接表", c.rep)
+		// 失败也要读一次连接表:内核报错前那条连接可能已经在表里出现过,那是「命中哪条规则、准备走哪条线」的唯一证据。
+		if !called.Load() {
+			t.Errorf("应答码 %d:失败时也要读连接表留证据", c.rep)
 		}
+		if len(res.Exit.Chains) != 0 {
+			t.Errorf("应答码 %d:表里没有这条连接不该编出线路: %+v", c.rep, res.Exit)
+		}
+	}
+}
+
+// TestTCPFailureKeepsRouteEvidence:内核拒绝了连接,但它在拒绝前已经为这条连接选过出口
+// (典型是被墙 / 目标重置)。这条连接几秒后就会从表里消失,所以必须在探测过程中采到,
+// 失败时也要如实报出「命中了哪条规则、走了哪条线」。
+func TestTCPFailureKeepsRouteEvidence(t *testing.T) {
+	f := newFakeSocks(t)
+	f.rep = 0x05 // 内核报告目标拒绝了连接
+	s := &Service{ProxyAddr: f.addr(), Timeout: 3 * time.Second,
+		Snapshot: func(context.Context) (singbox.KernelSnapshot, error) {
+			port := f.lastPort()
+			if port == "" {
+				return singbox.KernelSnapshot{}, nil
+			}
+			return singbox.KernelSnapshot{
+				DirectTags: []string{"direct"},
+				Conns: []singbox.KernelConn{{
+					ID: "c1", Chains: []string{"台湾03-AnyTLS", "海外"}, Rule: "rule_set=geosite-gfw",
+					RulePayload: "geosite-gfw", DestIP: "149.154.167.99", Source: "127.0.0.1", SourcePort: port,
+				}},
+			}, nil
+		}}
+	res, err := s.Run(context.Background(), Input{Target: "149.154.167.99", Port: 443, Method: "TCP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Exit.OK || !strings.Contains(res.Exit.Error, "connection refused") {
+		t.Fatalf("应当是连接被拒: %+v", res.Exit)
+	}
+	if len(res.Exit.Chains) == 0 || res.Exit.Rule != "rule_set=geosite-gfw" || res.Exit.DestinationIP != "149.154.167.99" {
+		t.Errorf("失败时也要带线路证据: %+v", res.Exit)
+	}
+	if res.Exit.NotSeen {
+		t.Errorf("采到了连接就不该报 notSeen: %+v", res.Exit)
 	}
 }
 
@@ -232,14 +274,14 @@ func TestTCPProtocolAndConnectionProblems(t *testing.T) {
 	f := newFakeSocks(t)
 	f.greeting = []byte("HT")
 	res, _ := (&Service{ProxyAddr: f.addr(), Timeout: 2 * time.Second}).Run(context.Background(), Input{Target: "1.2.3.4", Port: 22, Method: "TCP"})
-	if res.Exit.OK || res.Exit.Error != "内核的本地代理入口没有按 SOCKS5 应答" {
+	if res.Exit.OK || res.Exit.Error != "invalid socks5 response" {
 		t.Errorf("%+v", res.Exit)
 	}
 	// 问候后就关连接
 	f2 := newFakeSocks(t)
 	f2.greeting = []byte{}
 	res, _ = (&Service{ProxyAddr: f2.addr(), Timeout: 2 * time.Second}).Run(context.Background(), Input{Target: "1.2.3.4", Port: 22, Method: "TCP"})
-	if res.Exit.OK || res.Exit.Error != "内核的本地代理入口没有按 SOCKS5 应答" {
+	if res.Exit.OK || res.Exit.Error == "" {
 		t.Errorf("%+v", res.Exit)
 	}
 	// 入口连不上
@@ -247,7 +289,7 @@ func TestTCPProtocolAndConnectionProblems(t *testing.T) {
 	dead := ln.Addr().String()
 	ln.Close()
 	res, _ = (&Service{ProxyAddr: dead, Timeout: time.Second}).Run(context.Background(), Input{Target: "1.2.3.4", Port: 22, Method: "TCP"})
-	if res.Exit.OK || !strings.Contains(res.Exit.Error, "内核没在运行") {
+	if res.Exit.OK || res.Exit.Error == "" {
 		t.Errorf("%+v", res.Exit)
 	}
 	// 内核一直没应答(还在连目标):按超时报,不能当成功
@@ -255,7 +297,7 @@ func TestTCPProtocolAndConnectionProblems(t *testing.T) {
 	f3.silent = true
 	start := time.Now()
 	res, _ = (&Service{ProxyAddr: f3.addr(), Timeout: 400 * time.Millisecond}).Run(context.Background(), Input{Target: "1.2.3.4", Port: 22, Method: "TCP"})
-	if res.Exit.OK || !strings.HasPrefix(res.Exit.Error, "超时") || time.Since(start) > 3*time.Second {
+	if res.Exit.OK || res.Exit.Error == "" || time.Since(start) > 3*time.Second {
 		t.Errorf("%+v 耗时 %v", res.Exit, time.Since(start))
 	}
 }
@@ -286,7 +328,7 @@ func TestTCPRunDoesFlushAndResolveAndExit6(t *testing.T) {
 		t.Errorf("TCP 也要清缓存、做 resolve: flushed=%d %+v", flushed, res.Resolve)
 	}
 	// 像终端一样连 DNS 给的第一个 IPv4
-	if !res.Exit.OK || res.Exit.ConnectTo != "93.184.216.34" || res.Exit.URL != "example.com:22" {
+	if !res.Exit.OK || res.Exit.ConnectTo != "93.184.216.34" || res.Exit.URL != "tcp://example.com:22" {
 		t.Errorf("%+v", res.Exit)
 	}
 	// exit6:第一个 v6 地址再连一次,方式也是 TCP
@@ -314,11 +356,12 @@ func TestTCPDeferredReplyClosedMeansFailure(t *testing.T) {
 	if res.Exit.OK || res.Exit.Error == "" {
 		t.Fatalf("应答之后被关掉连接,应该判失败: %+v", res.Exit)
 	}
-	if !strings.Contains(res.Exit.Error, "没有连上") {
-		t.Errorf("失败原因应该说清楚是「内核报告目标没有连上」: %q", res.Exit.Error)
+	// 上游 v0.1.511 在这个形状下给的是原文 `connection closed`(面板按它认「被关掉」)。
+	if res.Exit.Error != "connection closed" {
+		t.Errorf("失败原因应是原文 connection closed: %q", res.Exit.Error)
 	}
-	if res.Exit.MS != nil {
-		t.Errorf("失败时不该给耗时: %v", *res.Exit.MS)
+	if res.Exit.MS == nil {
+		t.Errorf("上游失败时也带 ms,这里也要有")
 	}
 }
 

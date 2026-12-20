@@ -117,18 +117,24 @@ func TestQueryMatchedByDomainHasNoViaIP(t *testing.T) {
 	if res.Matched == nil || res.Matched.Index != 4 || res.Matched.ViaIP != "" {
 		t.Fatalf("%+v", res.Matched)
 	}
-	if len(is.asked) != 1 || !strings.HasSuffix(is.asked[0], "|invalid IP") {
-		t.Fatalf("按域名命中的,条目只按域名问: %v", is.asked)
+	// 条目要把「域名」和「解析出的地址」两个目标各自对上的条件都列出来(上游 v0.1.511 的 entries 就是这么列的):
+	// 靠域名命中时不带 viaIp,但规则集 / 规则自己写的 IP 条件照样按解析出的地址比一遍。
+	if len(is.asked) != 1 || is.asked[0] != "geosite-openai|chat.openai.com|104.18.1.1" {
+		t.Fatalf("按域名命中的,条目要把解析出的地址一起问: %v", is.asked)
 	}
 }
 
 func TestQueryFakeIPAddressesAreNotUsedAsDestination(t *testing.T) {
-	// 占位地址:连接进内核后按域名找回目标,没有真实的目的 IP,IP 条件仍是前提;fakeIp 要标出来
+	// 占位地址:连接进内核后按域名找回目标,没有真实的目的 IP。按 IP 判的条件因此「确认不命中」、
+	// 不记成前提(上游 destUnknown 只在「没解析到」时置位);fakeIp 要标出来
 	r := &fakeResolver{fake: true, addrs: []string{"198.19.0.7"}}
 	s, _ := withResolver(t, r)
 	res, _ := s.Query(context.Background(), "nas.example")
-	if res.Matched != nil || res.Resolved == nil || !res.Resolved.FakeIP || len(res.Assumed) == 0 {
-		t.Fatalf("%+v / %+v / %+v", res.Matched, res.Resolved, res.Assumed)
+	if res.Matched != nil || res.Resolved == nil || !res.Resolved.FakeIP {
+		t.Fatalf("%+v / %+v", res.Matched, res.Resolved)
+	}
+	if len(res.Assumed) != 0 {
+		t.Fatalf("占位地址下按 IP 判的条件是确认不命中,不该记前提: %+v", res.Assumed)
 	}
 }
 
@@ -139,7 +145,9 @@ func TestQueryResolveFailureBehavesLikeBefore(t *testing.T) {
 	if res.Resolved == nil || res.Resolved.Error == "" || res.Resolved.Addresses == nil || len(res.Resolved.Addresses) != 0 {
 		t.Fatalf("没有地址时 addresses 是空数组、error 写原因: %+v", res.Resolved)
 	}
-	if res.Matched != nil || len(res.Assumed) == 0 {
+	// 解析不出来 → 没有目的地址:手写的 ip_is_private 按「不命中」算、不记前提(上游 v0.1.511 真机:
+	// 查不出来的域名前提是 0 条),其余规则对 gone.example 都是确定不命中
+	if res.Matched != nil || len(res.Assumed) != 0 {
 		t.Fatalf("%+v %+v", res.Matched, res.Assumed)
 	}
 	b, _ := json.Marshal(res.Resolved)

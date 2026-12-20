@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"strings"
 	"sync"
 	"testing"
 
@@ -191,8 +190,8 @@ func TestRollbackNoInit(t *testing.T) {
 func TestRollbackMethods(t *testing.T) {
 	svc := &fakeSvc{}
 	for _, m := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
-		if code, _ := post(t, Deps{Services: svc, Kind: system.InitSystemd, CoreService: "x"}, m); code != http.StatusMethodNotAllowed {
-			t.Fatalf("%s 应 405,得到 %d", m, code)
+		if code, _ := post(t, Deps{Services: svc, Kind: system.InitSystemd, CoreService: "x"}, m); code != http.StatusNotFound {
+			t.Fatalf("%s 应 404,得到 %d", m, code)
 		}
 	}
 	if len(svc.calls) != 0 {
@@ -205,7 +204,7 @@ func TestRollbackNoStoreHeader(t *testing.T) {
 	Register(mux, Deps{Services: &fakeSvc{}, Kind: system.InitSystemd, CoreService: "x"})
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/openbox/rollback", nil))
-	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+	if cc := rec.Header().Get("Cache-Control"); cc != "" {
 		t.Fatalf("Cache-Control = %q", cc)
 	}
 }

@@ -167,7 +167,7 @@ export const saveServerInfo = (serverInfo: OpenboxServerInfo) => saveProfile({ s
 export interface OpenboxClientConfigIssue {
   // 同步开关(电源图标)。关着时 App 用的公开接口一律回 403 { error: 'disabled' }
   enabled: boolean
-  // 配对码:App 导入码时要输入,服务端用它派生密钥。属于凭据,不要写日志
+  // 配对码:导出文件用它派生密钥。属于凭据,不要写日志
   pairCode: string
   nonce: string
   // 最后一次被 App 同步的时刻(毫秒),从没同步过是 0
@@ -177,6 +177,10 @@ export interface OpenboxClientConfigIssue {
   lanAddresses: string[]
   panelPort: number
 }
+
+// 注意:这条接口只有上面 8 个键(对齐上游 v0.1.509 的 handleClientConfigGet)。
+// v0.1.462 还会回 token / key / device,509 改成配对码那套以后不再从这条接口给凭据 ——
+// token 与密钥是 App 用配对码 POST /client/v1/{routerId}/pair 配对成功时才发给它的。
 
 export const fetchClientConfig = () =>
   requestJson<OpenboxClientConfigIssue>('/api/openbox/client-config')
@@ -252,14 +256,21 @@ export interface OpenboxContentFilterSet {
   ruleCount: number
   scriptCount: number
   skipped?: number
+  hostnames?: string[]
   updatedAt: string
-  arguments?: { values?: Record<string, unknown> }
+  arguments?: {
+    values?: Record<string, unknown>
+    declared?: { key: string; defaultValue: string }[]
+  }
 }
 
+// 与 v0.1.509 官方返回一致:除 sets / sha256 / size 外,还带文档版本与合并后的主机名。
 export interface OpenboxContentFilterList {
   sets: OpenboxContentFilterSet[]
   sha256: string
   size: number
+  version: number
+  hostnames: string[]
 }
 
 export interface OpenboxContentFilterInput {

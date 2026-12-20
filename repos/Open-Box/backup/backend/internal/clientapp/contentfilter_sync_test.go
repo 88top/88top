@@ -46,11 +46,11 @@ func TestExportCarriesContentFilterSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var p payload
+	var p ClientBundle
 	if err := json.Unmarshal(plain, &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.V != 1 || p.Kind != "client-config" || len(p.ShareRegions) != 3 {
+	if p.Format != ClientBundleFormat || p.Version != ClientBundleVersion || p.Config == nil {
 		t.Fatalf("原有内容不该变: %+v", p)
 	}
 	cf := p.ContentFilter
@@ -59,20 +59,6 @@ func TestExportCarriesContentFilterSnapshot(t *testing.T) {
 	}
 	if got := cf.Sets[0]; got.ID != "cf1" || got.Name != "去广告" || got.Dialect != "surge" || got.RuleCount != 2 || got.ScriptCount != 1 {
 		t.Fatalf("第一份: %+v", got)
-	}
-}
-
-func TestSyncCarriesSameContentFilterSnapshot(t *testing.T) {
-	s, is, _ := syncSvc(t)
-	s.ContentFilter = func(context.Context) (contentfilter.Snapshot, error) { return fakeSnapshot(), nil }
-	res, err := s.Sync(context.Background(), is.Nonce, "10.0.0.2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := openPlain(t, res.Seal(), is)
-	var cf contentfilter.Snapshot
-	if err := json.Unmarshal(m["contentFilter"], &cf); err != nil || cf.SHA256 != "abc123" || len(cf.Sets) != 2 || cf.Sets[1].ID != "cf2" {
-		t.Fatalf("%v %+v", err, cf)
 	}
 }
 

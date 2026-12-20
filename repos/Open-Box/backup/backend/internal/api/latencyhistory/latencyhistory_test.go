@@ -70,7 +70,7 @@ func TestSamplesAndSync(t *testing.T) {
 }
 
 func TestErrorMapping(t *testing.T) {
-	if rec := do(&fake{err: &lh.InputError{Msg: "第 1 条的名字为空或太长"}}, http.MethodPost, "/api/openbox/latency-history/samples", `{"samples":[{}]}`); rec.Code != 400 || !strings.Contains(rec.Body.String(), "第 1 条") {
+	if rec := do(&fake{err: &lh.InputError{Msg: "第 1 条的名字为空或太长"}}, http.MethodPost, "/api/openbox/latency-history/samples", `{"samples":[{"name":"HK","time":"2026-10-28T10:00:00Z","delay":0}]}`); rec.Code != 400 || !strings.Contains(rec.Body.String(), "samples[] must be") {
 		t.Errorf("InputError 应 400: %d %s", rec.Code, rec.Body)
 	}
 	for _, c := range []struct{ m, p, b string }{
@@ -94,8 +94,19 @@ func TestErrorMapping(t *testing.T) {
 		{http.MethodPost, "/api/openbox/latency-history"}, {http.MethodGet, "/api/openbox/latency-history/samples"},
 		{http.MethodGet, "/api/openbox/latency-history/sync"}, {http.MethodPost, "/api/openbox/latency-history/version"},
 	} {
-		if rec := do(f, c.m, c.p, ""); rec.Code != 405 {
-			t.Errorf("%s %s 应 405: %d", c.m, c.p, rec.Code)
+		if rec := do(f, c.m, c.p, ""); rec.Code != 404 {
+			t.Errorf("%s %s 应 404: %d", c.m, c.p, rec.Code)
 		}
+	}
+}
+
+func TestParseSamplesTopLevelArrayMatches511(t *testing.T) {
+	_, msg := parseSamples([]byte("[]"))
+	if msg != "json: cannot unmarshal array into Go value of type map[string]interface {}" {
+		t.Fatalf("顶层数组文案: %q", msg)
+	}
+	items, msg := parseSamples([]byte(`{"samples":[]}`))
+	if msg != "" || len(items) != 0 {
+		t.Fatalf("空 samples: %v %q", items, msg)
 	}
 }

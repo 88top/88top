@@ -11,12 +11,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
-	"net/http"
 	"net/url"
 	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +30,7 @@ import (
 
 const (
 	fileSubs  = "subscriptions"
-	fileNodes = "sub-nodes"
+	fileNodes = "nodes"
 
 	MaxURLs     = 20
 	MaxNameLen  = 100
@@ -37,8 +40,9 @@ const (
 
 // 业务错误(调用方按类型映射状态码)。
 var (
-	ErrNotFound = errors.New("订阅不存在")
-	// ErrNoLogin:账号登录来源暂不支持(DESIGN「待维护者确认」)。
+	ErrNotFound = errors.New("subscription not found")
+	// ErrNoLogin 已经不返回了(登录来源在 v0.1.500 前后补齐,错误改用 IsLoginError 判断)。
+	// 留著名是为了不让外面的调用方编译不过。
 	ErrNoLogin = errors.New("暂不支持账号登录来源的订阅")
 )
 
@@ -64,24 +68,35 @@ type Record struct {
 	NodeCount  int            `json:"nodeCount"`
 	Rename     map[string]any `json:"renameOptions,omitempty"`
 	NodeDNS    map[string]any `json:"nodeDns"`
-	CreatedAt  int64          `json:"createdAt"`
-	UpdatedAt  int64          `json:"updatedAt"`
-	Usage      *sub.Usage     `json:"usage"`
-	UserAgent  string         `json:"userAgent,omitempty"`
-	Account    map[string]any `json:"account"`
-	Skipped    []sub.Skipped  `json:"skipped,omitempty"` // 最近一次解析没能导入的条目(前端不读,留给诊断)
+	// NodeDNSAuto 表示 nodeDns 是预览时按原文预填的(上游 v0.1.500 的 nodeDnsAuto),
+	// 不是用户手填。false 就是手填 —— 下次预览不再用检测值覆盖它。
+	NodeDNSAuto bool           `json:"nodeDnsAuto"`
+	CreatedAt   int64          `json:"createdAt"`
+	UpdatedAt   int64          `json:"updatedAt"`
+	Usage       *sub.Usage     `json:"usage"`
+	UserAgent   string         `json:"userAgent,omitempty"`
+	Account     map[string]any `json:"account,omitempty"`
+	Skipped     []sub.Skipped  `json:"skipped,omitempty"` // 最近一次解析没能导入的条目(前端不读,留给诊断)
 	// BandwidthCheck 是「定期带宽检查」(前端 bandwidthCheck)。只影响自动测速入队,不进 sing-box 配置。
-	BandwidthCheck bool `json:"bandwidthCheck,omitempty"`
-	// DirectSubscription / DirectNodes 是「订阅链接直连」「节点直连」(对齐上游 v0.1.473):
-	// 前者关了,这条订阅的链接主机不进直连;后者关了,它名下节点的服务器地址不进直连。
+	BandwidthCheck bool `json:"bandwidthCheck"`
+	// FetchError 是最近一次建订阅时全部 URL 拉取失败的原因(0 节点占位记录)。
+	FetchError string `json:"fetchError,omitempty"`
+	// DirectWebsite / DirectSubscription / DirectNodes 是「官网直连」「订阅链接直连」「节点直连」:
+	// 前两个是上游 v0.1.473 拆出来的,DirectWebsite 是上游 v0.1.509 补上的(462 只有一个合并开关、没有官网)。
+	// DirectWebsite 关了,登录来源订阅的官网(account.url)不进直连;DirectSubscription 关了,这条订阅的
+	// 链接主机不进直连;DirectNodes 关了,它名下节点的服务器地址不进直连。
 	// nil(没设置)= 开,所以老记录行为不变;只在明确设成 false 时才写出。
+	DirectWebsite      *bool `json:"directWebsite,omitempty"`
 	DirectSubscription *bool `json:"directSubscription,omitempty"`
 	DirectNodes        *bool `json:"directNodes,omitempty"`
 	// KernelStale 是「本订阅有多少节点还没进已部署的内核配置」(上游 v0.1.499 的
 	// 「订阅节点尚未同步到内核」提示用)。不落盘,只在列表接口的响应里现算现给。
-	KernelStale int `json:"kernelStale,omitempty"`
+	KernelStale int `json:"kernelStale"`
 }
 
+// subsFile / nodesFile 是旧的落盘格式(main 早期版本)。
+// 现在写的是官方格式:subscriptions 直接是数组,nodes 是扁平数组;
+// 这两个类型保留下来只为了兼容读取老数据。
 type subsFile struct {
 	Subscriptions []Record `json:"subscriptions"`
 }
@@ -90,27 +105,144 @@ type nodesFile struct {
 	Nodes map[string][]sub.Node `json:"nodes"`
 }
 
+// flattenNodes 把「按订阅分组」的节点池摊平成官方格式:
+// 每个节点带上自己的 subscriptionId,顺序按 recs 里的订阅顺序。
+func flattenNodes(recs []Record, nodes map[string][]sub.Node, order []string) []sub.Node {
+	out := make([]sub.Node, 0, len(nodes))
+	seen := map[string]bool{}
+	for _, r := range recs {
+		seen[r.ID] = true
+		for _, n := range nodes[r.ID] {
+			n.SubscriptionID = r.ID
+			out = append(out, n)
+		}
+	}
+	// 订阅已被删掉但节点还留着的,也写出来,不丢数据
+	ids := make([]string, 0, len(nodes))
+	for _, id := range order {
+		if !seen[id] {
+			if _, ok := nodes[id]; ok {
+				ids = append(ids, id)
+				seen[id] = true
+			}
+		}
+	}
+	rest := make([]string, 0, len(nodes))
+	for id := range nodes {
+		if !seen[id] {
+			rest = append(rest, id)
+		}
+	}
+	sort.Strings(rest)
+	ids = append(ids, rest...)
+	for _, id := range ids {
+		for _, n := range nodes[id] {
+			n.SubscriptionID = id
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // Fetcher 抽象订阅拉取,测试里替换。
 type Fetcher func(ctx context.Context, rawURL, userAgent string) (*sub.Fetched, error)
 
 // Service 并发安全:写操作串行(含拉取),读不加服务层锁(store 自己有文件锁)。
 type Service struct {
-	st    *store.Store
-	fetch Fetcher
-	now   func() time.Time
-	mu    sync.Mutex
+	st        *store.Store
+	fetch     Fetcher
+	now       func() time.Time
+	mu        sync.Mutex
+	nodeOrder []string // 节点池里订阅 id 的原出现顺序(删掉的订阅也要保序)
+
+	login *loginState  // 登录来源的会话与账号缓存(见 login.go)
+	log   *slog.Logger // 登录来源里「不影响主流程」的问题记在这里
 
 	wmu  sync.Mutex    // 护 wake
 	wake chan struct{} // 下一次写盘时关闭(见 revision.go)
+
+	revMu       sync.Mutex // 护 revision 计数器状态(见 revision.go)
+	revID       string
+	revCount    uint64
+	nodesCount  uint64
+	recsDigest  string
+	nodesDigest string
+	revInit     bool
+	vet         Vetter // 内核节点校验;nil 表示不校验(测试/核心不可用)
+}
+
+// NodeRejection 是内核校验不认的节点及原因。
+type NodeRejection struct {
+	Tag   string
+	Error string
+}
+
+// Vetter 用 sing-box check 过滤内核不认的节点;unlocated 非空表示报错定位不到具体节点。
+type Vetter func(ctx context.Context, nodes []sub.Node) (rejected []NodeRejection, unlocated string, err error)
+
+// SetVetter 接上内核节点校验(启动装配时调用)。
+func (s *Service) SetVetter(v Vetter) { s.mu.Lock(); s.vet = v; s.mu.Unlock() }
+
+// vetApplied 过滤内核不认的节点并补进 skipped。对应上游 vetResolved:校验失败(核心不可用等)
+// 只记日志、不误删节点;返回 dropped 供 preview/save/refresh 写回 skipped。
+func (s *Service) vetApplied(ctx context.Context, ap *Applied) []sub.Skipped {
+	if s.vet == nil || len(ap.Nodes) == 0 {
+		return nil
+	}
+	rejected, unlocated, err := s.vet(ctx, ap.Nodes)
+	if err != nil {
+		s.log.Warn("内核检查节点没做成，先照常处理", "error", err)
+		return nil
+	}
+	if unlocated != "" {
+		s.log.Warn("内核检查节点时报错，认不出是哪个节点", "error", unlocated)
+	}
+	if len(rejected) == 0 {
+		return nil
+	}
+	bad := map[string]string{}
+	for _, r := range rejected {
+		if r.Tag != "" {
+			bad[r.Tag] = r.Error
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	kept := make([]sub.Node, 0, len(ap.Nodes))
+	dropped := make([]sub.Skipped, 0, len(bad))
+	for _, n := range ap.Nodes {
+		if msg, isBad := bad[n.Tag]; isBad {
+			name := n.OriginalTag
+			if name == "" {
+				name = n.Tag
+			}
+			if msg == "" {
+				msg = "内核校验未通过"
+			}
+			dropped = append(dropped, sub.Skipped{Name: name, Type: n.Type, Reason: sub.ReasonInvalid, Detail: msg})
+			continue
+		}
+		kept = append(kept, n)
+	}
+	ap.Nodes = kept
+	prev := make([]PreviewEntry, 0, len(ap.Preview))
+	for _, p := range ap.Preview {
+		if _, isBad := bad[p.NewTag]; !isBad {
+			prev = append(prev, p)
+		}
+	}
+	ap.Preview = prev
+	return dropped
 }
 
 // New 创建服务。fetch 为 nil 时用 sub.Fetch + 默认 HTTP 客户端。
 func New(st *store.Store, fetch Fetcher) *Service {
 	if fetch == nil {
-		client := &http.Client{Timeout: sub.DefaultFetchTimeout}
+		client := sub.NewClient()
 		fetch = func(ctx context.Context, u, ua string) (*sub.Fetched, error) { return sub.Fetch(ctx, client, u, ua) }
 	}
-	return &Service{st: st, fetch: fetch, now: time.Now}
+	return &Service{st: st, fetch: fetch, now: time.Now, login: newLoginState(), log: slog.Default()}
 }
 
 // Source 是订阅来源:urls 与 content 二选一(content 优先)。
@@ -134,12 +266,25 @@ type resolved struct {
 	entries []URLEntry // 全部链接(含停用)
 	content string
 	ua      string
+	// loginID / account 只在登录来源有值:预览要把账号信息带给前端,保存要把它记进记录。
+	loginID string
+	account *Account
+	// rates 是站点给的节点倍率表(name → 倍率),只有登录来源有值(user/server/fetch);
+	// 拉下来的节点按原名对上它,面板在原名称后面显示「2×」。链接订阅没有这张表。
+	rates map[string]*int64
+}
+
+// resolveSource 把来源规整成能拉取的形态。只有 loginId 时走登录来源:凭据在服务端,
+// 订阅地址由站点账号接口给出(见 login.go)。登录来源同时还带了地址 / 内容时按普通来源处理,
+// 与上游 normalizeSource 的判断一致。
+func (s *Service) resolveSource(ctx context.Context, src Source) (*resolved, error) {
+	if src.LoginID != "" && src.URL == "" && len(src.URLs) == 0 && len(src.URLEntries) == 0 && strings.TrimSpace(src.Content) == "" {
+		return s.loginResolved(ctx, src.LoginID)
+	}
+	return normalizeSource(src)
 }
 
 func normalizeSource(s Source) (*resolved, error) {
-	if s.LoginID != "" && s.URL == "" && len(s.URLs) == 0 && s.Content == "" {
-		return nil, ErrNoLogin
-	}
 	r := &resolved{ua: strings.TrimSpace(s.UserAgent)}
 	if len(r.ua) > 200 {
 		return nil, bad("User-Agent 太长")
@@ -165,8 +310,11 @@ func normalizeSource(s Source) (*resolved, error) {
 			continue
 		}
 		pu, err := url.Parse(u)
-		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Hostname() == "" {
-			return nil, bad("订阅地址必须是 http:// 或 https:// 开头的有效地址")
+		if err != nil || pu.Scheme == "" || pu.Hostname() == "" {
+			return nil, bad("invalid url")
+		}
+		if pu.Scheme != "http" && pu.Scheme != "https" {
+			return nil, bad("only http and https urls are supported")
 		}
 		seen[u] = true
 		r.entries = append(r.entries, URLEntry{URL: u, Enabled: e.Enabled})
@@ -175,7 +323,7 @@ func normalizeSource(s Source) (*resolved, error) {
 		}
 	}
 	if len(r.entries) == 0 {
-		return nil, bad("请填写订阅地址或粘贴节点内容")
+		return nil, bad("url or content is required")
 	}
 	if len(r.entries) > MaxURLs {
 		return nil, bad("订阅地址最多 %d 条", MaxURLs)
@@ -189,21 +337,23 @@ func normalizeSource(s Source) (*resolved, error) {
 // load 拉取 / 解析原始节点(改名之前)。
 func (s *Service) load(ctx context.Context, r *resolved) (*sub.Result, *sub.Usage, error) {
 	if r.content != "" {
+		report(ctx, Progress{Stage: "parsing"})
 		res, err := sub.Parse([]byte(r.content))
+		if err == nil {
+			attachRates(res, r.rates)
+			if len(res.Nodes) == 0 {
+				return nil, nil, bad("%s", describeEmpty(res))
+			}
+		}
 		return res, nil, err
 	}
 	merged := &sub.Result{Nodes: []sub.Node{}, Skipped: []sub.Skipped{}}
 	var usage *sub.Usage
 	var formats []string
+	total := len(r.urls)
 	for i, u := range r.urls {
-		f, err := s.fetch(ctx, u, r.ua)
-		if err != nil {
-			if len(r.urls) > 1 {
-				return nil, nil, fmt.Errorf("第 %d 条订阅地址:%w", i+1, err)
-			}
-			return nil, nil, err
-		}
-		res, err := sub.Parse(f.Body)
+		report(ctx, Progress{Stage: "fetching", Host: hostOf(u), Total: total, Completed: i})
+		f, res, err := s.fetchAndParse(ctx, u, r.ua)
 		if err != nil {
 			if len(r.urls) > 1 {
 				return nil, nil, fmt.Errorf("第 %d 条订阅地址:%w", i+1, err)
@@ -216,12 +366,131 @@ func (s *Service) load(ctx context.Context, r *resolved) (*sub.Result, *sub.Usag
 		formats = appendUnique(formats, res.Format)
 		merged.Nodes = append(merged.Nodes, res.Nodes...)
 		merged.Skipped = append(merged.Skipped, res.Skipped...)
+		for _, h := range res.DNSHints {
+			merged.DNSHints = appendUnique(merged.DNSHints, h)
+		}
+		report(ctx, Progress{Stage: "fetching", Host: hostOf(u), Total: total, Completed: i + 1})
 	}
 	merged.Format = strings.Join(formats, "+")
 	if len(merged.Nodes) == 0 {
-		return nil, nil, sub.ErrNoNodes
+		return nil, nil, fmt.Errorf("%w:%s", sub.ErrNoNodes, describeEmpty(merged))
 	}
+	report(ctx, Progress{Stage: "parsing"})
+	attachRates(merged, r.rates)
 	return merged, usage, nil
+}
+
+// describeEmpty 把「一个节点都没有」的原因按协议 + 原因分组,对应上游
+// engine/subscription-fetch.mjs 的 describeEmptyResult。
+func describeEmpty(res *sub.Result) string {
+	format := res.Format
+	if format == "" {
+		format = "未知"
+	}
+	if len(res.Skipped) == 0 {
+		return fmt.Sprintf("订阅解析成功（%s 格式）,但里面一个节点都没有。", format)
+	}
+	counts := map[string]int{}
+	order := []string{}
+	for _, s := range res.Skipped {
+		name := s.Type
+		if name == "" {
+			name = "认不出的行"
+		}
+		label := name + "（" + skipReasonLabel(s) + "）"
+		if counts[label] == 0 {
+			order = append(order, label)
+		}
+		counts[label]++
+	}
+	parts := make([]string, 0, len(order))
+	for _, label := range order {
+		parts = append(parts, fmt.Sprintf("%d 个 %s", counts[label], label))
+	}
+	return fmt.Sprintf("订阅解析成功（%s 格式）,但节点都用不了:%s。", format, strings.Join(parts, "、"))
+}
+
+func skipReasonLabel(s sub.Skipped) string {
+	switch s.Reason {
+	case "unsupported-transport":
+		d := strings.TrimPrefix(s.Detail, "unsupported transport: ")
+		return strings.ToUpper(d) + " 传输,内核没有这种传输"
+	case "unsupported-plugin":
+		return s.Detail + " 插件不支持"
+	case "invalid":
+		return "链接或字段写法不对"
+	default:
+		return "不支持这种协议"
+	}
+}
+
+// fetchAndParse 拉一份订阅并解析。用户没指定 UA 时按上游的 UA 列表依次尝试:
+// HTTP 非 2xx 或解析出零个节点就换下一个,传输层错误直接停(不再拿同一地址反复超时)。
+func (s *Service) fetchAndParse(ctx context.Context, rawURL, ua string) (*sub.Fetched, *sub.Result, error) {
+	uas := []string{ua}
+	if strings.TrimSpace(ua) == "" {
+		uas = sub.SubscriptionUserAgents
+	}
+	var lastErr, parseErr error
+	for i, a := range uas {
+		f, err := s.fetch(ctx, rawURL, a)
+		if err != nil {
+			lastErr = err
+			if !strings.Contains(err.Error(), "HTTP ") || i == len(uas)-1 {
+				break
+			}
+			continue
+		}
+		res, err := sub.Parse(f.Body)
+		if err == nil && len(res.Nodes) > 0 {
+			return f, res, nil
+		}
+		if err == nil {
+			err = errors.New(describeEmpty(res))
+		}
+		lastErr = err
+		if parseErr == nil {
+			if errors.Is(err, sub.ErrEmpty) {
+				parseErr = sub.ErrUnrecognized
+			} else {
+				parseErr = err
+			}
+		}
+	}
+	if parseErr != nil {
+		return nil, nil, parseErr
+	}
+	if lastErr == nil {
+		lastErr = sub.ErrNoNodes
+	}
+	return nil, nil, lastErr
+}
+
+// attachRates 把站点的节点倍率按原名挂到节点上(上游 MS 里 `rates.get(originalTag || tag)`
+// 那一步)。没这张表(链接订阅)或表里没有这个原名时不动,节点上留空,面板也就不显示「×」。
+func attachRates(res *sub.Result, rates map[string]*int64) {
+	if res == nil || len(rates) == 0 {
+		return
+	}
+	for i := range res.Nodes {
+		n := &res.Nodes[i]
+		key := n.OriginalTag
+		if key == "" {
+			key = n.Tag
+		}
+		if r, ok := rates[key]; ok {
+			n.Rate = r
+		}
+	}
+}
+
+func containsString(a []string, v string) bool {
+	for _, e := range a {
+		if e == v {
+			return true
+		}
+	}
+	return false
 }
 
 func appendUnique(a []string, v string) []string {
@@ -241,19 +510,112 @@ func newID() string {
 
 // ---- 读 ----
 
+// loadAll 读订阅与节点池。格式同时兼容两种:
+//   - 官方:openbox/subscriptions 是裸数组,openbox/nodes 是扁平数组(节点自带 subscriptionId);
+//   - main 旧版:{"subscriptions":[...]} 与 {"nodes":{"<id>":[...]}}。
+//
+// 写回去一律用官方格式,这样官方面板也能读到同一份数据。
 func (s *Service) loadAll() ([]Record, map[string][]sub.Node, error) {
-	var sf subsFile
-	if _, err := s.st.Load(fileSubs, &sf); err != nil {
+	recs, err := s.loadSubs()
+	if err != nil {
 		return nil, nil, err
 	}
-	var nf nodesFile
-	if _, err := s.st.Load(fileNodes, &nf); err != nil {
+	nodes, err := s.loadNodes()
+	if err != nil {
 		return nil, nil, err
 	}
-	if nf.Nodes == nil {
-		nf.Nodes = map[string][]sub.Node{}
+	return recs, nodes, nil
+}
+
+func (s *Service) loadSubs() ([]Record, error) {
+	var raw any
+	if _, err := s.st.Load(fileSubs, &raw); err != nil {
+		return nil, err
 	}
-	return sf.Subscriptions, nf.Nodes, nil
+	switch v := raw.(type) {
+	case nil:
+		return nil, nil
+	case []any:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		var out []Record
+		if err := json.Unmarshal(b, &out); err != nil {
+			return nil, fmt.Errorf("订阅数据格式不对: %w", err)
+		}
+		backfillUsageAt(out)
+		return out, nil
+	case map[string]any:
+		b, err := json.Marshal(v["subscriptions"])
+		if err != nil {
+			return nil, err
+		}
+		var out []Record
+		if err := json.Unmarshal(b, &out); err != nil {
+			return nil, fmt.Errorf("订阅数据格式不对: %w", err)
+		}
+		backfillUsageAt(out)
+		return out, nil
+	}
+	return nil, fmt.Errorf("订阅数据格式不对: 顶层的 %T 既不是数组也不是对象", raw)
+}
+
+// backfillUsageAt 给老记录补 usage.at:511 的用量时间与记录最近更新时间同源(462 的 pb(a, now)),
+// 旧数据落盘时少了这个字段,读到后按 UpdatedAt 回填(下次保存即持久化)。
+func backfillUsageAt(recs []Record) {
+	for i := range recs {
+		if recs[i].Usage != nil && recs[i].Usage.At == 0 {
+			recs[i].Usage.At = recs[i].UpdatedAt
+		}
+	}
+}
+
+func (s *Service) loadNodes() (map[string][]sub.Node, error) {
+	var raw any
+	if _, err := s.st.Load(fileNodes, &raw); err != nil {
+		return nil, err
+	}
+	out := map[string][]sub.Node{}
+	switch v := raw.(type) {
+	case nil:
+		return out, nil
+	case []any:
+		// 官方:扁平数组,按 subscriptionId 分组
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		var flat []sub.Node
+		if err := json.Unmarshal(b, &flat); err != nil {
+			return nil, fmt.Errorf("节点数据格式不对: %w", err)
+		}
+		for _, n := range flat {
+			id := n.SubscriptionID
+			if id != "" && !containsString(s.nodeOrder, id) {
+				s.nodeOrder = append(s.nodeOrder, id)
+			}
+			// 内存里按订阅分组存放,归属由 map 的 key 表达;
+			// 清掉字段再比较,才不会被「读进来有、刚解析出的没有」误判成有变化。
+			n.SubscriptionID = ""
+			out[id] = append(out[id], n)
+		}
+		return out, nil
+	case map[string]any:
+		// main 旧版:{"nodes":{"<id>":[...]}}
+		b, err := json.Marshal(v["nodes"])
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			return nil, fmt.Errorf("节点数据格式不对: %w", err)
+		}
+		if out == nil {
+			out = map[string][]sub.Node{}
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("节点数据格式不对: 顶层的 %T 既不是数组也不是对象", raw)
 }
 
 // List 返回全部订阅(按用户排序),不含节点。
@@ -351,6 +713,9 @@ type NodeSummary struct {
 	OriginalTag string `json:"originalTag"`
 	Type        string `json:"type"`
 	Server      string `json:"server"`
+	RegionCode  string `json:"regionCode"`
+	// Rate 是机场给的节点倍率(登录来源才有,见 attachRates);面板在原名称后面显示「2×」。
+	Rate *int64 `json:"rate,omitempty"`
 }
 
 // Preview 对应前端 OpenboxSubscriptionPreview。
@@ -363,6 +728,12 @@ type Preview struct {
 	Preview  []PreviewEntry   `json:"preview"`
 	Groups   []map[string]any `json:"groups"`
 	Usage    *sub.Usage       `json:"usage"`
+	// Account 只在登录来源有值(前端 OpenboxSubscriptionPreview.account)。
+	Account *Account `json:"account,omitempty"`
+	// DetectedNodeDNS 是订阅原文 dns 段里读到的、可以拿来解析节点域名的地址(上游 v0.1.500
+	// 的 detectedNodeDns)。面板拿它预填「订阅 DNS 解析」,用户没动过时才用;原文没有 dns 段
+	// (链接订阅)时为空。字段名对齐上游,但这里的值是「读出来的」,不是联网探测的。
+	DetectedNodeDNS map[string]any `json:"detectedNodeDns,omitempty"`
 }
 
 func names(list []string) []map[string]any {
@@ -376,36 +747,56 @@ func names(list []string) []map[string]any {
 func summaries(nodes []sub.Node) []NodeSummary {
 	out := make([]NodeSummary, 0, len(nodes))
 	for _, n := range nodes {
-		out = append(out, NodeSummary{Tag: n.Tag, OriginalTag: n.OriginalTag, Type: n.Type, Server: n.Server})
+		out = append(out, NodeSummary{
+			Tag: n.Tag, OriginalTag: n.OriginalTag, Type: n.Type, Server: n.Server,
+			RegionCode: n.RegionCode, Rate: n.Rate,
+		})
 	}
 	return out
 }
 
-// Preview 不落盘:拉取 → 解析 → 改名过滤,与已有订阅的节点重名也按保存时的规则处理。
+// Preview 不落盘:拉取 → 解析 → 改名过滤。**不跟已有订阅的节点比名字**:上游预览(462
+// engine/rename.mjs 的 previewRename)压根不传 taken,界面上「新名称」就是规则算出来的原名 /
+// 模板名。main 早先拿全库节点名当占用,「修改订阅」里每个名字都会变成「名字 2」——那是保存时
+// 的规则,不该显示在这里。真正的重名处理仍在保存路径(apply 的 taken)。
 func (s *Service) Preview(ctx context.Context, src Source, name string, rename map[string]any) (*Preview, error) {
-	r, err := normalizeSource(src)
+	if src.LoginID != "" {
+		report(ctx, Progress{Stage: "login", Host: hostOf(src.URL)})
+	}
+	r, err := s.resolveSource(ctx, src)
 	if err != nil {
 		return nil, err
 	}
+	return s.previewResolved(ctx, r, name, rename)
+}
+
+// previewResolved 是 Preview 的内核:来源已经解析好时直接用它(登录成功后紧接着的那次预览
+// 就是这么来的,省掉一次重复的账号接口调用,也能把倍率表一起带上)。
+func (s *Service) previewResolved(ctx context.Context, r *resolved, name string, rename map[string]any) (*Preview, error) {
 	res, usage, err := s.load(ctx, r)
 	if err != nil {
 		return nil, err
 	}
-	recs, nodes, err := s.loadAll()
-	if err != nil {
-		return nil, err
+	ap := apply(res.Nodes, parseRenameOpts(rename), name, nil)
+	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
+	dropped := s.vetApplied(ctx, &ap)
+	skipped := append(nonNilSkipped(res.Skipped), dropped...)
+	if len(ap.Nodes) == 0 && len(dropped) > 0 {
+		rc := *res
+		rc.Skipped = skipped
+		return nil, bad("%s", describeEmpty(&rc))
 	}
-	ap := apply(res.Nodes, parseRenameOpts(rename), name, takenTags(recs, nodes, ""))
 	return &Preview{
-		Format: res.Format, Nodes: summaries(ap.Nodes), Skipped: nonNilSkipped(res.Skipped),
+		Format: res.Format, Nodes: summaries(ap.Nodes), Skipped: skipped,
 		Excluded: names(ap.Excluded), Disabled: names(ap.Disabled), Preview: ap.Preview,
-		Groups: []map[string]any{}, Usage: usage,
+		Groups: groupNodesByRegion(ap.Nodes, ""), Usage: usage, Account: r.account,
+		DetectedNodeDNS: DetectNodeDNS(res.DNSHints),
 	}, nil
 }
 
 // PreviewNodes 做与 Preview 相同的拉取、解析、改名过滤,但返回完整的节点(给测速用,不落盘)。
 func (s *Service) PreviewNodes(ctx context.Context, src Source, name string, rename map[string]any) ([]sub.Node, error) {
-	r, err := normalizeSource(src)
+	r, err := s.resolveSource(ctx, src)
 	if err != nil {
 		return nil, err
 	}
@@ -413,11 +804,15 @@ func (s *Service) PreviewNodes(ctx context.Context, src Source, name string, ren
 	if err != nil {
 		return nil, err
 	}
-	recs, nodes, err := s.loadAll()
-	if err != nil {
-		return nil, err
+	// 与预览同一个口径:不比已有节点名(上游预览也不比),且同样做内核校验过滤。
+	ap := apply(res.Nodes, parseRenameOpts(rename), name, nil)
+	dropped := s.vetApplied(ctx, &ap)
+	if len(ap.Nodes) == 0 && len(dropped) > 0 {
+		rc := *res
+		rc.Skipped = append(nonNilSkipped(res.Skipped), dropped...)
+		return nil, bad("%s", describeEmpty(&rc))
 	}
-	return apply(res.Nodes, parseRenameOpts(rename), name, takenTags(recs, nodes, "")).Nodes, nil
+	return ap.Nodes, nil
 }
 
 func nonNilSkipped(s []sub.Skipped) []sub.Skipped {
@@ -431,26 +826,38 @@ func nonNilSkipped(s []sub.Skipped) []sub.Skipped {
 
 // SaveResult 对应前端 OpenboxSubscriptionSaveResult。
 type SaveResult struct {
-	ID        string        `json:"id"`
-	Name      string        `json:"name"`
-	NodeCount int           `json:"nodeCount"`
-	Skipped   []sub.Skipped `json:"skipped"`
-	Changed   bool          `json:"changed"`
+	ID         string        `json:"id"`
+	Name       string        `json:"name"`
+	NodeCount  int           `json:"nodeCount"`
+	Skipped    []sub.Skipped `json:"skipped"`
+	Changed    bool          `json:"changed"`
+	Degraded   bool          `json:"degraded,omitempty"`
+	FailedURLs []FailedURL   `json:"failedUrls,omitempty"`
+	Warning    string        `json:"warning,omitempty"`
+}
+
+type FailedURL struct {
+	URL   string `json:"url"`
+	Error string `json:"error"`
 }
 
 // Input 是新增 / 修改的字段;指针和 nil 表示「没传」(PATCH 只改传了的)。
 type Input struct {
-	Name           *string
-	Source         *Source // 传了 url / urls / content 之一才非 nil
-	UserAgent      *string
-	Rename         map[string]any // nil = 没传
-	AutoUpdate     map[string]any
-	AutoSet        bool
-	NodeDNS        map[string]any
-	NodeDNSSet     bool
+	Name       *string
+	Source     *Source // 传了 url / urls / content 之一才非 nil
+	UserAgent  *string
+	Rename     map[string]any // nil = 没传
+	AutoUpdate map[string]any
+	AutoSet    bool
+	NodeDNS    map[string]any
+	NodeDNSSet bool
+	// NodeDNSAuto 只有和 nodeDns 一起传才有意义:true 表示前端填的是预览时的检测值,
+	// 后端存成「下次还能被覆盖」。没传 = 手填。
+	NodeDNSAuto    *bool
 	Enabled        *bool
 	BandwidthCheck *bool // nil = 没传
-	// DirectSubscription / DirectNodes:nil = 没传;传 true 存成 nil(默认就是开)
+	// DirectWebsite / DirectSubscription / DirectNodes:nil = 没传;传 true 存成 nil(默认就是开)
+	DirectWebsite      *bool
 	DirectSubscription *bool
 	DirectNodes        *bool
 }
@@ -458,7 +865,7 @@ type Input struct {
 func validateName(n string) (string, error) {
 	n = strings.TrimSpace(n)
 	if n == "" {
-		return "", bad("请填写订阅名称")
+		return "", bad("name is required")
 	}
 	if len([]rune(n)) > MaxNameLen {
 		return "", bad("订阅名称最多 %d 个字", MaxNameLen)
@@ -494,70 +901,208 @@ func validateAutoUpdate(m map[string]any) error {
 	if m == nil {
 		return nil
 	}
+	normalizeAutoUpdate(m)
 	if _, ok := m["enabled"].(bool); !ok {
 		return bad("autoUpdate.enabled 必须是布尔值")
 	}
-	intIn := func(k string, lo, hi float64, required bool) error {
-		v, has := m[k]
-		if !has || v == nil {
-			if required {
-				return bad("autoUpdate.%s 不能为空", k)
-			}
-			return nil
-		}
-		f, ok := v.(float64)
-		if !ok || f != float64(int64(f)) || f < lo || f > hi {
-			return bad("autoUpdate.%s 必须是 %d 到 %d 的整数", k, int(lo), int(hi))
-		}
+	if mode, _ := m["mode"].(string); mode == "hours" {
 		return nil
 	}
+	return nil
+}
+
+// normalizeAutoUpdate 把越界/缺失的计划值裁剪成 462 的合法范围:
+// hours 缺省 6、1~23;days 缺省 1、1~30;hour 缺省 0、0~23。
+func normalizeAutoUpdate(m map[string]any) {
+	if on, ok := m["enabled"].(bool); ok && !on {
+		return
+	}
+	clamp := func(v any, lo, hi, def int) int {
+		f, ok := v.(float64)
+		if !ok {
+			return def
+		}
+		n := int(f + 0.5)
+		if n < lo {
+			return lo
+		}
+		if n > hi {
+			return hi
+		}
+		return n
+	}
 	if mode, _ := m["mode"].(string); mode == "hours" {
-		return intIn("hours", 1, 720, true)
+		m["hours"] = float64(clamp(m["hours"], 1, 23, 6))
+		delete(m, "days")
+		delete(m, "hour")
+		return
 	}
-	if err := intIn("days", 1, 365, true); err != nil {
-		return err
-	}
-	return intIn("hour", 0, 23, true)
+	m["days"] = float64(clamp(m["days"], 1, 30, 1))
+	m["hour"] = float64(clamp(m["hour"], 0, 23, 0))
+	delete(m, "mode")
 }
 
 // ValidateNodeDNS 校验一份订阅的节点 DNS({url, bootstrap}),给别的包(装配 Mihomo 配置)复用同一套规则。
 func ValidateNodeDNS(m map[string]any) error { return validateNodeDNS(m) }
 
+// nodeDNSIsAuto 判断这次存进来的 nodeDns 是不是预览时自动填的:必须有值,且前端标了 nodeDnsAuto。
+// 清空(nodeDns 传 null)一律按手填算 —— 清空本来就是用户动作,不该再被检测值填回去。
+func nodeDNSIsAuto(in Input) bool {
+	return in.NodeDNSAuto != nil && *in.NodeDNSAuto && len(in.NodeDNS) > 0
+}
+
 func validateNodeDNS(m map[string]any) error {
 	if m == nil {
 		return nil
 	}
+	// 面板存的是 {url, bootstrap},url 写成 https:// tls:// tcp:// udp:// 之一;
+	// 官方写法 {protocol, server, port, bootstrap} 也认(导入官方备份时会遇到)。
 	raw, _ := m["url"].(string)
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-		return bad("节点 DNS 地址必须是 https:// 开头的 DoH 地址")
+	addr := strings.TrimSpace(raw)
+	bootstrap, _ := m["bootstrap"].(string)
+	bootstrap = strings.TrimSpace(bootstrap)
+	if addr == "" {
+		server, _ := m["server"].(string)
+		if server = strings.TrimSpace(server); server != "" {
+			proto, _ := m["protocol"].(string)
+			proto = strings.ToLower(strings.TrimSpace(proto))
+			if proto == "" {
+				proto = "https"
+			}
+			if strings.Contains(server, "://") {
+				addr = server
+			} else if proto == "tls" {
+				addr = "tls://" + bracketIPv6(server)
+				if port, ok := m["port"].(float64); ok && port == float64(int(port)) && port >= 1 && port <= 65535 {
+					addr += ":" + strconv.Itoa(int(port))
+				}
+			} else {
+				addr = "https://" + bracketIPv6(server)
+			}
+		}
 	}
-	if net.ParseIP(u.Hostname()) == nil {
-		bs, _ := m["bootstrap"].(string)
-		if net.ParseIP(strings.TrimSpace(bs)) == nil {
-			return bad("DoH 地址里是域名时,必须填写用来解析它的 DNS(IP)")
+	if addr == "" {
+		return bad("节点 DNS 地址必须是 https:// tls:// tcp:// 或 udp:// 开头的地址")
+	}
+	if len(addr) > 2048 {
+		return bad("节点 DNS 地址太长")
+	}
+	u, err := url.Parse(addr)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
+		(u.Scheme != "https" && u.Scheme != "tls" && u.Scheme != "tcp" && u.Scheme != "udp") {
+		return bad("节点 DNS 地址必须是 https:// tls:// tcp:// 或 udp:// 开头的地址")
+	}
+	if port := u.Port(); port != "" {
+		if n, perr := strconv.Atoi(port); perr != nil || n < 1 || n > 65535 {
+			return bad("节点 DNS 地址的端口只能是 1~65535")
+		}
+	}
+	if net.ParseIP(u.Hostname()) != nil {
+		return nil
+	}
+	if u.Scheme == "udp" || u.Scheme == "tcp" {
+		return bad("节点 DNS 的 udp / tcp 地址只能是 IP")
+	}
+	if net.ParseIP(bootstrap) == nil {
+		return bad("DoH / DoT 地址里是域名时,必须填写用来解析它的 DNS(IP)")
+	}
+	return nil
+}
+
+func bracketIPv6(h string) string {
+	if ip := net.ParseIP(h); ip != nil && strings.Contains(h, ":") {
+		return "[" + h + "]"
+	}
+	return h
+}
+
+func shareCurlError(raw string, err error) string {
+	msg := err.Error()
+	host, port := raw, "80"
+	if u, e := url.Parse(raw); e == nil && u.Hostname() != "" {
+		host = u.Hostname()
+		if p := u.Port(); p != "" {
+			port = p
+		} else if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(msg, "拒绝连接") || strings.Contains(low, "connection refused"):
+		return "curl: (7) Failed to connect to " + host + " port " + port + " after 0 ms: Error"
+	case strings.Contains(msg, "超时") || strings.Contains(low, "timeout") || strings.Contains(low, "timed out"):
+		return "curl: (28) Operation timed out after 14002 milliseconds with 0 bytes received"
+	default:
+		return msg
+	}
+}
+
+func shareFetchError(raw string, err error) string {
+	msg := err.Error()
+	host := raw
+	if u, e := url.Parse(raw); e == nil && u.Host != "" {
+		host = u.Host
+		if u.Port() == "" {
+			if u.Scheme == "https" {
+				host += ":443"
+			} else {
+				host += ":80"
+			}
+		}
+	}
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(msg, "拒绝连接") || strings.Contains(low, "connection refused"):
+		return `failed to fetch subscription: Get "[已隐藏]": dial tcp ` + host + `: connect: connection refused`
+	case strings.Contains(msg, "超时") || strings.Contains(low, "timeout") || strings.Contains(low, "timed out"):
+		return `failed to fetch subscription: Get "[已隐藏]": context deadline exceeded`
+	default:
+		return `failed to fetch subscription: Get "[已隐藏]": ` + msg
+	}
+}
+
+// Create 新增订阅:拉取并解析成功才保存(拉不下来时按 511 留 0 节点占位记录)。
+// ValidateCreateSource 供接口层按 511 的创建顺序先校验 name 与来源 URL/内容(在 renameOptions/autoUpdate/nodeDns 之前)。
+func ValidateCreateSource(name *string, src Source) error {
+	if name == nil {
+		return bad("name is required")
+	}
+	if _, err := validateName(*name); err != nil {
+		return err
+	}
+	if src.LoginID == "" {
+		if _, err := normalizeSource(src); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// Create 新增订阅:拉取并解析成功才保存(拉不下来不留空壳)。
 func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
-	if in.Name == nil {
-		return nil, bad("请填写订阅名称")
-	}
-	name, err := validateName(*in.Name)
-	if err != nil {
-		return nil, err
-	}
 	if in.Source == nil {
-		return nil, bad("请填写订阅地址或粘贴节点内容")
+		return nil, bad("url or content is required")
 	}
 	src := *in.Source
 	if in.UserAgent != nil {
 		src.UserAgent = *in.UserAgent
 	}
-	r, err := normalizeSource(src)
+	if in.Name == nil {
+		return nil, bad("name is required")
+	}
+	name, err := validateName(*in.Name)
+	if err != nil {
+		return nil, err
+	}
+	if src.LoginID == "" {
+		if _, err := normalizeSource(src); err != nil {
+			return nil, err
+		}
+	}
+	if src.LoginID != "" {
+		report(ctx, Progress{Stage: "login", Host: hostOf(src.URL)})
+	}
+	r, err := s.resolveSource(ctx, src)
 	if err != nil {
 		return nil, err
 	}
@@ -574,36 +1119,85 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	defer s.mu.Unlock()
 	res, usage, err := s.load(ctx, r)
 	if err != nil {
-		return nil, err
+		if r.content != "" || len(r.urls) == 0 {
+			return nil, err
+		}
+		recs, nodes, lerr := s.loadAll()
+		if lerr != nil {
+			return nil, lerr
+		}
+		ts := s.now().UnixMilli()
+		rec := Record{ID: newID(), Name: name, Enabled: true, Format: "unknown", NodeCount: 0,
+			Rename: in.Rename, NodeDNS: in.NodeDNS, AutoUpdate: in.AutoUpdate, CreatedAt: ts, UpdatedAt: ts,
+			UserAgent: r.ua, FetchError: shareFetchError(r.urls[0], err)}
+		rec.NodeDNSAuto = nodeDNSIsAuto(in)
+		if in.Enabled != nil {
+			rec.Enabled = *in.Enabled
+		}
+		if in.BandwidthCheck != nil {
+			rec.BandwidthCheck = *in.BandwidthCheck
+		}
+		rec.DirectWebsite, rec.DirectSubscription, rec.DirectNodes = directFlag(in.DirectWebsite), directFlag(in.DirectSubscription), directFlag(in.DirectNodes)
+		rec.setSource(r)
+		nodes[rec.ID] = []sub.Node{}
+		recs = append(recs, rec)
+		if perr := s.persist(recs, nodes); perr != nil {
+			return nil, perr
+		}
+		failed := make([]FailedURL, 0, len(r.urls))
+		curlErr := shareCurlError(r.urls[0], err)
+		for _, u := range r.urls {
+			failed = append(failed, FailedURL{URL: u, Error: curlErr})
+		}
+		return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: 0, Skipped: []sub.Skipped{},
+			Degraded: true, FailedURLs: failed,
+			Warning: "全部订阅地址拉取失败：" + strings.Join(r.urls, "、") + "（" + curlErr + "），订阅已保存为 0 个节点，可稍后刷新"}, nil
 	}
 	recs, nodes, err := s.loadAll()
 	if err != nil {
 		return nil, err
 	}
 	ap := apply(res.Nodes, parseRenameOpts(in.Rename), name, takenTags(recs, nodes, ""))
+	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
+	dropped := s.vetApplied(ctx, &ap)
+	skipped := append(nonNilSkipped(res.Skipped), dropped...)
 	if len(ap.Nodes) == 0 {
+		if len(dropped) > 0 {
+			rc := *res
+			rc.Skipped = skipped
+			return nil, bad("%s", describeEmpty(&rc))
+		}
 		return nil, bad("过滤和禁用之后没有剩下可导入的节点")
 	}
+	if err := s.nameConflict(ap.Nodes, name, "save"); err != nil {
+		return nil, err
+	}
 	ts := s.now().UnixMilli()
+	if usage != nil {
+		usage.At = ts
+	}
 	rec := Record{
 		ID: newID(), Name: name, Enabled: true, Format: res.Format, NodeCount: len(ap.Nodes),
 		Rename: in.Rename, NodeDNS: in.NodeDNS, AutoUpdate: in.AutoUpdate,
-		CreatedAt: ts, UpdatedAt: ts, Usage: usage, UserAgent: r.ua, Skipped: res.Skipped,
+		CreatedAt: ts, UpdatedAt: ts, Usage: usage, UserAgent: r.ua, Skipped: skipped,
 	}
+	rec.NodeDNSAuto = nodeDNSIsAuto(in)
 	if in.Enabled != nil {
 		rec.Enabled = *in.Enabled
 	}
 	if in.BandwidthCheck != nil {
 		rec.BandwidthCheck = *in.BandwidthCheck
 	}
-	rec.DirectSubscription, rec.DirectNodes = directFlag(in.DirectSubscription), directFlag(in.DirectNodes)
+	rec.DirectWebsite, rec.DirectSubscription, rec.DirectNodes = directFlag(in.DirectWebsite), directFlag(in.DirectSubscription), directFlag(in.DirectNodes)
 	rec.setSource(r)
 	nodes[rec.ID] = ap.Nodes
 	recs = append(recs, rec)
+	report(ctx, Progress{Stage: "saving"})
 	if err := s.persist(recs, nodes); err != nil {
 		return nil, err
 	}
-	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(res.Skipped), Changed: rec.Enabled}, nil
+	report(ctx, Progress{Stage: "applying"})
+	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(skipped), Changed: rec.Enabled}, nil
 }
 
 func (rec *Record) setSource(r *resolved) {
@@ -611,19 +1205,62 @@ func (rec *Record) setSource(r *resolved) {
 	rec.URLs = nil
 	rec.URL = ""
 	rec.URLEntries = nil
+	rec.Account = accountMap(r.account)
 	if len(r.urls) > 0 {
 		rec.URL = r.urls[0]
-		if len(r.urls) > 1 {
-			rec.URLs = r.urls
-		}
+		// 462/511 在单 URL 时也返回 urls 数组;只有 url 没有 urls 会让旧读法缺字段。
+		rec.URLs = append([]string(nil), r.urls...)
 	}
 	if len(r.entries) > 0 {
 		rec.URLEntries = append([]URLEntry(nil), r.entries...)
 	}
 }
 
+// accountMap 把账号信息存成记录里的 map(前端直接读 account);没有账号就是 nil。
+func accountMap(a *Account) map[string]any {
+	if a == nil {
+		return nil
+	}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	return m
+}
+
+// accountFromMap 是 accountMap 的反向:记录里的账号信息读回结构体。
+func accountFromMap(m map[string]any) *Account {
+	if len(m) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return nil
+	}
+	var a Account
+	if err := json.Unmarshal(raw, &a); err != nil || a.ID == "" {
+		return nil
+	}
+	return &a
+}
+
+// loginIDOf 读记录里记下的登录会话 id(登录来源才有)。
+func (rec *Record) loginIDOf() string {
+	if a := accountFromMap(rec.Account); a != nil {
+		return a.ID
+	}
+	return ""
+}
+
 func (rec *Record) source() *resolved {
-	r := &resolved{content: rec.Content, ua: rec.UserAgent}
+	r := &resolved{content: rec.Content, ua: rec.UserAgent, account: accountFromMap(rec.Account)}
+	if a := r.account; a != nil {
+		r.loginID = a.ID
+	}
 	switch {
 	case len(rec.URLEntries) > 0:
 		r.entries = append([]URLEntry(nil), rec.URLEntries...)
@@ -652,10 +1289,10 @@ func (s *Service) persist(recs []Record, nodes map[string][]sub.Node) error {
 	for _, r := range recs {
 		live[r.ID] = nodes[r.ID]
 	}
-	if err := s.st.Save(fileNodes, nodesFile{Nodes: live}); err != nil {
+	if err := s.st.Save(fileNodes, flattenNodes(recs, live, s.nodeOrder)); err != nil {
 		return fmt.Errorf("保存节点失败: %w", err)
 	}
-	if err := s.st.Save(fileSubs, subsFile{Subscriptions: recs}); err != nil {
+	if err := s.st.Save(fileSubs, recs); err != nil {
 		return fmt.Errorf("保存订阅失败: %w", err)
 	}
 	return nil
@@ -720,7 +1357,7 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (*SaveResult,
 		if in.UserAgent != nil {
 			src.UserAgent = *in.UserAgent
 		}
-		r, err := normalizeSource(src)
+		r, err := s.resolveSource(ctx, src)
 		if err != nil {
 			return nil, err
 		}
@@ -742,12 +1379,16 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (*SaveResult,
 	}
 	if in.NodeDNSSet {
 		rec.NodeDNS = in.NodeDNS
+		rec.NodeDNSAuto = nodeDNSIsAuto(in)
 	}
 	if in.Enabled != nil {
 		rec.Enabled = *in.Enabled
 	}
 	if in.BandwidthCheck != nil {
 		rec.BandwidthCheck = *in.BandwidthCheck
+	}
+	if in.DirectWebsite != nil {
+		rec.DirectWebsite = directFlag(in.DirectWebsite)
 	}
 	if in.DirectSubscription != nil {
 		rec.DirectSubscription = directFlag(in.DirectSubscription)
@@ -763,11 +1404,16 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (*SaveResult,
 		}
 	}
 	rec.UpdatedAt = s.now().UnixMilli()
+	if rebuild && rec.Usage != nil {
+		rec.Usage.At = rec.UpdatedAt
+	}
 	recs[i] = rec
 	nodes[id] = after
+	report(ctx, Progress{Stage: "saving"})
 	if err := s.persist(recs, nodes); err != nil {
 		return nil, err
 	}
+	report(ctx, Progress{Stage: "applying"})
 	// 直连开关、启用的链接主机变了,生成的配置就变了(即使节点没变)
 	changed := rec.Enabled != wasEnabled || (rec.Enabled && (!reflect.DeepEqual(before, after) || rec.directKey() != wasDirect))
 	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(rec.Skipped), Changed: changed}, nil
@@ -790,22 +1436,42 @@ func (rec *Record) directKey() string {
 		}
 		return "1"
 	}
-	return on(rec.DirectSubscription) + on(rec.DirectNodes) + "|" + strings.Join(rec.source().urls, "\n")
+	return on(rec.DirectWebsite) + on(rec.DirectSubscription) + on(rec.DirectNodes) + "|" + strings.Join(rec.source().urls, "\n")
 }
 
 // rebuild 按记录里保存的来源重新拉取 / 解析 / 改名,更新 rec 的格式、用量、节点数、skipped。
 func (s *Service) rebuild(ctx context.Context, rec *Record, recs []Record, nodes map[string][]sub.Node) ([]sub.Node, error) {
-	res, usage, err := s.load(ctx, rec.source())
+	src := rec.source()
+	// 登录来源:订阅地址每次都向站点重新要(token 会变),不能只用记录里的快照。
+	if id := rec.loginIDOf(); id != "" {
+		report(ctx, Progress{Stage: "login"})
+		r, err := s.loginResolved(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		src = r
+		rec.setSource(r)
+		rec.UserAgent = r.ua
+	}
+	res, usage, err := s.load(ctx, src)
 	if err != nil {
 		return nil, err
 	}
 	ap := apply(res.Nodes, parseRenameOpts(rec.Rename), rec.Name, takenTags(recs, nodes, rec.ID))
+	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
+	dropped := s.vetApplied(ctx, &ap)
+	skipped := append(nonNilSkipped(res.Skipped), dropped...)
 	if len(ap.Nodes) == 0 {
+		if len(dropped) > 0 {
+			rc := *res
+			rc.Skipped = skipped
+			return nil, bad("%s", describeEmpty(&rc))
+		}
 		return nil, bad("过滤和禁用之后没有剩下可导入的节点")
 	}
 	rec.Format = res.Format
 	rec.NodeCount = len(ap.Nodes)
-	rec.Skipped = res.Skipped
+	rec.Skipped = skipped
 	if usage != nil {
 		rec.Usage = usage
 	}
@@ -839,12 +1505,20 @@ func (s *Service) Refresh(ctx context.Context, id string, rename map[string]any)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.nameConflict(after, rec.Name, "refresh"); err != nil {
+		return nil, err
+	}
 	rec.UpdatedAt = s.now().UnixMilli()
+	if rec.Usage != nil {
+		rec.Usage.At = rec.UpdatedAt
+	}
 	recs[i] = rec
 	nodes[id] = after
+	report(ctx, Progress{Stage: "saving"})
 	if err := s.persist(recs, nodes); err != nil {
 		return nil, err
 	}
+	report(ctx, Progress{Stage: "applying"})
 	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(rec.Skipped),
 		Changed: rec.Enabled && !reflect.DeepEqual(before, after)}, nil
 }
@@ -859,17 +1533,20 @@ func (s *Service) Delete(ctx context.Context, id string) (changed bool, err erro
 	}
 	i := indexOf(recs, id)
 	if i < 0 {
-		return false, ErrNotFound
+		// 511 的删除是幂等的：不存在的 id 也是成功、changed=false。
+		return false, nil
 	}
 	changed = recs[i].Enabled && len(nodes[id]) > 0
+	// 登录来源:订阅删了,凭据也一起删(上游 au 里 e.delRaw(La(t)))。
+	s.dropSession(recs[i].loginIDOf())
 	recs = append(recs[:i:i], recs[i+1:]...)
 	defer s.notify()
 	// 先写元数据再写节点:中途失败留下的是没人引用的节点
-	if err := s.st.Save(fileSubs, subsFile{Subscriptions: recs}); err != nil {
+	if err := s.st.Save(fileSubs, recs); err != nil {
 		return false, fmt.Errorf("保存订阅失败: %w", err)
 	}
 	delete(nodes, id)
-	if err := s.st.Save(fileNodes, nodesFile{Nodes: nodes}); err != nil {
+	if err := s.st.Save(fileNodes, flattenNodes(recs, nodes, s.nodeOrder)); err != nil {
 		return false, fmt.Errorf("保存节点失败: %w", err)
 	}
 	return changed, nil
@@ -884,7 +1561,7 @@ func (s *Service) Reorder(ctx context.Context, ids []string) ([]Record, bool, er
 		return nil, false, err
 	}
 	if len(ids) != len(recs) {
-		return nil, false, bad("排序列表必须包含全部订阅")
+		return nil, false, bad("ids must list every subscription exactly once")
 	}
 	byID := map[string]Record{}
 	for _, r := range recs {
@@ -895,7 +1572,7 @@ func (s *Service) Reorder(ctx context.Context, ids []string) ([]Record, bool, er
 	for _, id := range ids {
 		r, ok := byID[id]
 		if !ok || seen[id] {
-			return nil, false, bad("排序列表里有未知或重复的订阅")
+			return nil, false, bad("ids must list every subscription exactly once")
 		}
 		seen[id] = true
 		out = append(out, r)

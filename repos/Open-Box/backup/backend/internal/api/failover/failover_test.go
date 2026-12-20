@@ -37,7 +37,7 @@ func TestStatusEndpoint(t *testing.T) {
 		},
 	}
 	rec := do(t, d, http.MethodGet, "/api/openbox/failover/status", "")
-	if rec.Code != 200 || rec.Header().Get("Cache-Control") == "" {
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "" {
 		t.Fatal(rec.Code, rec.Header(), rec.Body)
 	}
 	var st struct {
@@ -82,7 +82,7 @@ func TestRefreshAndRecheckAreHonest(t *testing.T) {
 		t.Errorf("坏请求体回 400: %d", rec.Code)
 	}
 	for _, c := range [][2]string{{http.MethodPost, "/api/openbox/failover/status"}, {http.MethodGet, "/api/openbox/failover/refresh"}} {
-		if rec := do(t, d, c[0], c[1], ""); rec.Code != http.StatusMethodNotAllowed {
+		if rec := do(t, d, c[0], c[1], ""); rec.Code != http.StatusNotFound {
 			t.Errorf("%v: %d", c, rec.Code)
 		}
 	}

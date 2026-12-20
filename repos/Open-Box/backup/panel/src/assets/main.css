@@ -88,6 +88,45 @@ html.apple-mobile-ui {
   border-radius: var(--app-radius-field, 0.5rem) !important;
 }
 
+/* 按钮里的 loading(对齐上游 v0.1.510,逐条照抄它们的构建产物):
+   1) spinner 换成上游自带的「八段光芒」遮罩,配 steps(8) 旋转,而不是 daisyUI 默认那个缺口圆环;
+   2) .btn 里直接挂着 .loading 时,同一按钮内的其它内容(图标、文字)全部隐藏、loading 绝对居中——
+      这就是上游「测速中只剩一个转圈图标,闪电不再并排」的来源,不需要在模板里写 v-if。
+   .loading-inline 是例外(内联显示,不参与上面这套覆盖)。 */
+.loading.loading-spinner,
+.tippy-box .loading.loading-spinner {
+  animation: 0.8s steps(8, end) infinite ob-spinner;
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='2.4' stroke-linecap='round'%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='1'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.85' transform='rotate(-45 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.7' transform='rotate(-90 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.58' transform='rotate(-135 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.47' transform='rotate(-180 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.38' transform='rotate(-225 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.3' transform='rotate(-270 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.24' transform='rotate(-315 12 12)'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='black' stroke-width='2.4' stroke-linecap='round'%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='1'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.85' transform='rotate(-45 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.7' transform='rotate(-90 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.58' transform='rotate(-135 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.47' transform='rotate(-180 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.38' transform='rotate(-225 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.3' transform='rotate(-270 12 12)'/%3E%3Cline x1='12' y1='2.6' x2='12' y2='7' opacity='.24' transform='rotate(-315 12 12)'/%3E%3C/svg%3E");
+}
+
+@keyframes ob-spinner {
+  to {
+    rotate: 360deg;
+  }
+}
+
+#app-content .btn:has(> .loading:not(.loading-inline)) {
+  position: relative;
+  -webkit-text-fill-color: transparent;
+  text-shadow: none;
+}
+
+#app-content .btn:has(> .loading:not(.loading-inline)) > :not(.loading) {
+  visibility: hidden;
+}
+
+#app-content .btn > .loading:not(.loading-inline) {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+}
+
+#app-content .btn:disabled > .loading:not(.loading-inline) {
+  color: var(--color-base-content);
+}
+
 /* 开关改成「圆角滑块」(上游 v0.1.315 起整站统一):关着是浅灰底,开着是主题色底,白色滑块左右滑动。
    daisyUI 默认的开关是「深色底 + 同色滑块」,这里整个盖掉;圆角仍由上面那条 --app-radius-field 管。
    缓动曲线变量没定义时退回常规曲线,不会让整条 transition 失效 */
@@ -722,9 +761,41 @@ div::-webkit-scrollbar-track {
 div::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--color-base-content) 35%, transparent);
   border-radius: 9999px;
+  min-height: 40px;
 }
 
 div::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--color-base-content) 55%, transparent);
+}
+
+/* textarea 的滚动条要与 div 保持一致(穿梭框、「添加分组」弹窗用的都是 div)。
+   浏览器对 textarea 用默认滚动条,比 div 那条 12px 的更细、滑块也更短,
+   同一个页面里就会出现两种粗细,看着像坏了。这里把同一套值复制给 textarea,
+   让两处的滚动条粗细、滑块配色完全一致。 */
+textarea {
+  scrollbar-width: auto;
+  scrollbar-color: color-mix(in srgb, var(--color-base-content) 35%, transparent) transparent;
+}
+
+textarea::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+textarea::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+textarea::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--color-base-content) 35%, transparent);
+  border-radius: 9999px;
+  /* 滑块长度由内容比决定:这个框 180 行时可视区 176px、内容 3616px,
+     比例 4.9% → 滑块只有 9px,看着就是「拉点很短」。
+     给个下限,和其他弹窗的滚动条看起来一致。 */
+  min-height: 40px;
+}
+
+textarea::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--color-base-content) 55%, transparent);
 }
 
@@ -783,6 +854,31 @@ div::-webkit-scrollbar-thumb:hover {
   to {
     width: 0%;
   }
+}
+
+/* 右上角提示的进出场动画,取自上游 dist(.toast>.alert / ob-toast-in)。
+   这里原来完全没有 toast 的样式,靠 daisyUI 的默认值,于是入场是生硬的
+   "突然出现";上游是轻微下移 + 缩放进场,关闭时淡出上移。
+
+   注意动画写在 .toast > .alert 上而不是 .alert 上:页面里还有几处内联的
+   alert(内核冲突说明、节点端口提示),那些是常驻的,不该有入场动画。 */
+@keyframes ob-toast-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.98);
+  }
+}
+
+.toast > .alert {
+  animation: ob-toast-in 0.22s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  transition:
+    opacity 0.15s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 0.15s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.toast > .alert.toast-leaving {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
 }
 
 .ctrls-bar {

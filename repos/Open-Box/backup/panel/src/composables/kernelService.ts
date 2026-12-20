@@ -11,6 +11,8 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 export const serviceStatus = ref<OpenboxServiceStatus | null>(null)
+// 查询服务状态失败时的原因(后端给的可读文案)。为 null 表示最近一次查询是成功的。
+export const serviceStatusError = ref<string | null>(null)
 export const pendingAction = ref<OpenboxServiceAction | null>(null)
 
 const ACTION_LABEL_KEYS: Record<OpenboxServiceAction, string> = {
@@ -51,8 +53,11 @@ export const refreshServiceStatus = async () => {
     const next = await fetchServiceStatus()
     if (mine !== refreshSeq) return
     serviceStatus.value = next
-  } catch {
-    // 拿不到就保持上一次的值;按钮的可用性按已知状态算
+    serviceStatusError.value = null
+  } catch (e) {
+    // 不能静默吞掉:后端 500 时三处状态都显示「—」,用户看不出原因。
+    // 典型情形是 /etc/init.d/openbox 被卸载脚本删掉,后端会说清是哪个文件、怎么补。
+    if (mine === refreshSeq) serviceStatusError.value = e instanceof Error ? e.message : String(e)
   }
   return serviceStatus.value
 }
@@ -250,19 +255,18 @@ export const useKernelActions = () => {
   return { runKernelAction }
 }
 
-// 「1天2小时3分钟」:为 0 的高位不显示;不足一分钟单独说;没在跑显示 —
+// 「1天2小时」「1小时3分钟」「3分钟20秒」:与上游 v0.1.511 逐字一致——按天 / 小时 / 分钟三档,
+// 只显示当前档和下一档;不足一小时就带秒(unitSecond),所以不会有「0m」这种半句。
 export const formatUptime = (seconds: number | null | undefined, t: (key: string) => string) => {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '—'
   const total = Math.max(0, Math.floor(seconds))
   const days = Math.floor(total / 86400)
   const hours = Math.floor((total % 86400) / 3600)
   const minutes = Math.floor((total % 3600) / 60)
-  const parts: string[] = []
-  if (days) parts.push(`${days}${t('unitDay')}`)
-  if (days || hours) parts.push(`${hours}${t('unitHour')}`)
-  parts.push(`${minutes}${t('unitMinute')}`)
-  if (!days && !hours && !minutes) return t('uptimeUnderMinute')
-  return parts.join('')
+  const secs = total % 60
+  if (days) return `${days}${t('unitDay')}${hours}${t('unitHour')}`.trim()
+  if (hours) return `${hours}${t('unitHour')}${minutes}${t('unitMinute')}`.trim()
+  return `${minutes}${t('unitMinute')}${secs}${t('unitSecond')}`.trim()
 }
 export const kernelUptimeText = (t: (key: string) => string) =>
   serviceStatus.value?.core.running ? formatUptime(serviceStatus.value.core.uptimeSeconds, t) : '—'

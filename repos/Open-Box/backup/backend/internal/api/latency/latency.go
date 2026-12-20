@@ -9,8 +9,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,14 +23,16 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
 	"github.com/timeflysoon/Open-Box/backend/internal/latencyhistory"
 	"github.com/timeflysoon/Open-Box/backend/internal/probe"
+	"github.com/timeflysoon/Open-Box/backend/internal/profile"
 	"github.com/timeflysoon/Open-Box/backend/internal/singbox"
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
 )
 
 const (
-	maxBody        = 16 << 20
-	defaultTestURL = "https://www.gstatic.com/generate_204"
+	maxBody = 16 << 20
+	// 与档案默认值同源(上游 engine/test-url.mjs 的 DEFAULT_TEST_URL 是 HTTP,协议原样保留)。
+	defaultTestURL = profile.DefaultTestURL
 	chainProbeTag  = "ob-chain-probe"
 )
 
@@ -69,6 +74,8 @@ type storedJob struct {
 	Tag    string `json:"tag"`
 	URL    string `json:"url"`
 	Record *bool  `json:"record"`
+	// Expected 是该节点可接受的 HTTP 状态码(空 = 不校验),对齐上游 v0.1.5xx 的 jobs[].expected
+	Expected string `json:"expected"`
 }
 
 type nodesReq struct {
@@ -110,6 +117,37 @@ func (h *handlers) testURL(ctx context.Context) string {
 	return defaultTestURL
 }
 
+// testExpected 是档案里的「可接受状态码」(testExpectedStatus;空 = 不校验)。
+func (h *handlers) testExpected(ctx context.Context) string {
+	if p, err := h.Profiles.Get(ctx); err == nil {
+		if s, _ := p["testExpectedStatus"].(string); strings.TrimSpace(s) != "" {
+			return normalizeExpectedStatus(s)
+		}
+	}
+	return ""
+}
+
+// normalizeExpectedStatus 把档案里的写法收成内核认的一份(对齐上游 test-url.mjs 的 normalizeExpectedStatus):
+// 空 / `*` = 不校验;逗号也当分隔符;去掉空格。写法本身由档案校验保证,这里不做二次判错。
+func normalizeExpectedStatus(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), " ", "")
+	if s == "" || s == "*" {
+		return ""
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == ',' })
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if lo, hi, ok := strings.Cut(p, "-"); ok && lo == hi {
+			p = lo
+		}
+		out = append(out, p)
+	}
+	return strings.Join(out, "/")
+}
+
 // fail 把服务层错误转成响应。
 func fail(w http.ResponseWriter, err error, what string) {
 	var ce *core.CoreError
@@ -120,8 +158,9 @@ func fail(w http.ResponseWriter, err error, what string) {
 		httpx.Error(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, probe.ErrNoSingBox):
 		httpx.Error(w, http.StatusServiceUnavailable, "找不到 sing-box 可执行文件,无法测速")
-	case errors.Is(err, subs.ErrNoLogin):
-		httpx.Error(w, http.StatusNotImplemented, err.Error())
+	// 登录来源的错误(站点报错、凭据失效、loginId 不认)与订阅预览一样回 400
+	case subs.IsLoginError(err):
+		httpx.Error(w, http.StatusBadRequest, err.Error())
 	case errors.As(err, &ce):
 		httpx.Error(w, http.StatusBadRequest, ce.Message)
 	case errors.As(err, &ie):
@@ -135,10 +174,97 @@ func fail(w http.ResponseWriter, err error, what string) {
 	}
 }
 
+func validJobURL(s string) bool {
+	t := strings.TrimSpace(s)
+	if s == "" || len(s) > 2048 || t == "" {
+		return false
+	}
+	if strings.ContainsAny(t, " \t\r\n") {
+		return false
+	}
+	lower := strings.ToLower(t)
+	if strings.HasPrefix(lower, "http://") {
+		return len(t) > len("http://")
+	}
+	if strings.HasPrefix(lower, "https://") {
+		return len(t) > len("https://")
+	}
+	return false
+}
+
 func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if rerr != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(rerr, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
+		httpx.Error(w, http.StatusBadRequest, rerr.Error())
+		return
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		raw = []byte("{}")
+	}
+	// 511 先解成 map[string]interface{}:顶层数组/标量的 Go 类型错误文案要与上游逐字一致。
+	var env map[string]any
+	if err := json.Unmarshal(raw, &env); err != nil {
+		httpx.Error(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	previewBody := false
+	for _, k := range []string{"url", "urls", "content", "loginId", "urlEntries"} {
+		v, ok := env[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			if x != "" {
+				previewBody = true
+			}
+		case []any:
+			if len(x) > 0 {
+				previewBody = true
+			}
+		default:
+			previewBody = true
+		}
+	}
+	if !previewBody {
+		jv, has := env["jobs"]
+		arr, ok := jv.([]any)
+		if !has || !ok || len(arr) == 0 {
+			httpx.Error(w, http.StatusBadRequest, "jobs must be a non-empty array")
+			return
+		}
+		if len(arr) > 1000 {
+			httpx.Error(w, http.StatusBadRequest, "too many targets (max 1000)")
+			return
+		}
+		for _, it := range arr {
+			obj, ok := it.(map[string]any)
+			if !ok {
+				httpx.Error(w, http.StatusBadRequest, "jobs[] must be { tag, url?, record? }")
+				return
+			}
+			tag, ok := obj["tag"].(string)
+			if !ok || tag == "" || len([]rune(tag)) > 256 {
+				httpx.Error(w, http.StatusBadRequest, "jobs[] must be { tag, url?, record? }")
+				return
+			}
+			if uv, has := obj["url"]; has {
+				us, ok := uv.(string)
+				if !ok || !validJobURL(us) {
+					httpx.Error(w, http.StatusBadRequest, "bad url for "+tag)
+					return
+				}
+			}
+		}
+	}
 	var req nodesReq
-	if !httpx.DecodeJSON(w, r, &req, maxBody) {
+	if err := json.Unmarshal(raw, &req); err != nil {
+		httpx.Error(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	ctx := r.Context()
@@ -149,11 +275,11 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 	)
 	if req.isPreview() {
 		if len(req.Tags) == 0 {
-			httpx.Error(w, http.StatusBadRequest, "tags 不能为空")
+			httpx.Error(w, http.StatusBadRequest, "tags must be a non-empty array")
 			return
 		}
-		if len(req.Tags) > probe.MaxJobs {
-			httpx.Error(w, http.StatusBadRequest, "一次测的节点太多")
+		if len(req.Tags) > 100 {
+			httpx.Error(w, http.StatusBadRequest, "too many targets (max 100)")
 			return
 		}
 		src := subs.Source{URL: req.URL, URLs: req.URLs, URLEntries: req.URLEntries, Content: req.Content, UserAgent: req.UserAgent, LoginID: req.LoginID}
@@ -172,8 +298,9 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		u := h.testURL(ctx)
+		exp := h.testExpected(ctx) // 预览测的就是全局地址:可接受状态码与已保存节点同一套
 		for _, t := range req.Tags {
-			jobs = append(jobs, probe.Job{Tag: t, URL: u})
+			jobs = append(jobs, probe.Job{Tag: t, URL: u, Expected: exp})
 		}
 	} else {
 		if len(req.Jobs) == 0 {
@@ -185,49 +312,231 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		def := h.testURL(ctx)
+		// 可接受状态码只在「测的就是档案里的全局测速地址」时生效(与上游 expectedFor 一致):
+		// 组自己的测速地址不改判,否则一个只对 gstatic 有效的 204 / 403 规则会把别的站点也判错。
+		expected := ""
+		if u := strings.TrimSpace(h.testExpected(ctx)); u != "" {
+			expected = u
+		}
 		for _, j := range req.Jobs {
 			u := strings.TrimSpace(j.URL)
 			if u == "" {
 				u = def
 			}
-			jobs = append(jobs, probe.Job{Tag: j.Tag, URL: u})
+			exp := ""
+			if u == def {
+				exp = expected
+			}
+			jobs = append(jobs, probe.Job{Tag: j.Tag, URL: u, Expected: exp})
 		}
-		if built, err = h.Gen.Build(ctx); err != nil {
-			fail(w, err, "生成配置失败")
+		// 已保存的节点不在这里生成配置:内核测得了就不需要它,只有回退到临时实例时才生成(runStored)。
+	}
+
+	opt := probe.Options{Timeout: clampTestTimeout(timeoutOf(req.TimeoutMs))}
+
+	// 预览的节点还没保存,不进历史;测速走临时实例(上游同样只在预览 / 内核测不了时才自己起实例)。
+	if req.isPreview() {
+		tags := make([]string, len(jobs))
+		for i, j := range jobs {
+			tags[i] = j.Tag
+		}
+		m := probe.Subset(built.Config, tags)
+		res, err := h.Runner.Run(ctx, m, jobs, opt)
+		if err != nil {
+			fail(w, err, "测速失败")
 			return
 		}
-	}
-
-	tags := make([]string, len(jobs))
-	for i, j := range jobs {
-		tags[i] = j.Tag
-	}
-	m := probe.Subset(built.Config, tags)
-	opt := probe.Options{Timeout: timeoutOf(req.TimeoutMs)}
-
-	stored := req.Jobs
-	if req.isPreview() {
-		stored = nil // 预览的节点还没保存,不进历史
-	}
-	if req.Progress && !req.isPreview() {
-		h.stream(w, r, m, jobs, opt, stored)
+		httpx.JSON(w, http.StatusOK, map[string]any{"results": res})
 		return
 	}
-	res, err := h.Runner.Run(ctx, m, jobs, opt)
+
+	if req.Progress {
+		h.streamStored(w, r, jobs, opt, req.Jobs)
+		return
+	}
+	res, err := h.runStored(ctx, jobs, opt, nil)
 	if err != nil {
 		fail(w, err, "测速失败")
 		return
 	}
 	out := map[string]any{"results": res}
-	if hist := h.record(ctx, stored, res); hist != nil {
+	if hist := h.record(ctx, req.Jobs, res); hist != nil {
 		out["history"] = hist
 	}
 	httpx.JSON(w, http.StatusOK, out)
 }
 
+// 手动测速与上游一致:先交给正在运行的内核测(GET /proxies/<名>/delay),内核测不了才回退到临时实例。
+// 内核那边 15 秒内同一节点 / 同一地址的结果会复用(interval=15000、force=false),所以连点几次数值稳定,
+// 也不会像临时实例那样为每个节点重付一次冷启动的 DNS / 拨号开销。
+const (
+	// 与上游 engine 的 KERNEL_REUSE_MS 一致:15 秒内刚测过的同一节点直接复用内核结果。
+	kernelTestInterval = 15 * time.Second
+	// 同时交给内核几个(上游 KERNEL_REQUESTS):内核自己按 interactive 档排队,不用我们在外面堆并发。
+	kernelTestRequests = 6
+	kernelTestPriority = "interactive"
+)
+
+// runStored 测一批已保存的节点(与上游 v0.1.511 同一套):
+//  1. 内核里有的节点交给内核测(GET /proxies/<名>/delay,force=false、15 秒去重、interactive 档);
+//  2. 内核没在跑 / 内核里没有这个节点时,才回退到临时 sing-box 实例。
+//
+// 不能一律用临时实例:那是另一个进程,每个节点都要重付一次冷启动的 DNS / 拨号,数值会比内核高出一大截,
+// 也没有内核那份「刚测过就直接用」的缓存,连点几次结果乱跳。
+func (h *handlers) runStored(ctx context.Context, jobs []probe.Job, opt probe.Options, onDone func(int)) ([]probe.Result, error) {
+	res := make([]probe.Result, len(jobs))
+	timeout := clampTestTimeout(opt.Timeout)
+	done := func(i int) {
+		if onDone != nil {
+			onDone(i)
+		}
+	}
+
+	pending := make([]int, 0, len(jobs))
+	var target controllerproxy.Target
+	kernelOK := false
+	if h.Kernel != nil {
+		if t, err := h.Kernel(); err == nil {
+			target, kernelOK = t, true
+		}
+	}
+	if !kernelOK {
+		for i := range jobs {
+			pending = append(pending, i)
+		}
+	} else {
+		var mu sync.Mutex
+		sem := make(chan struct{}, kernelTestRequests)
+		var wg sync.WaitGroup
+		for i := range jobs {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				out, err := singbox.KernelDelayAt(ctx, target.Addr, target.Secret, jobs[i].Tag, singbox.DelayOptions{
+					URL:      jobs[i].URL,
+					Timeout:  timeout,
+					Interval: kernelTestInterval,
+					Priority: kernelTestPriority,
+					Expected: jobs[i].Expected,
+				})
+				if err != nil {
+					mu.Lock()
+					pending = append(pending, i)
+					mu.Unlock()
+					return
+				}
+				var r probe.Result
+				switch {
+				case out.Passed():
+					ms := int(out.Delay / time.Millisecond)
+					if ms < 1 {
+						ms = 1
+					}
+					r = probe.Result{OK: true, Ms: ms, Reused: out.Reused}
+				case out.Status == http.StatusGatewayTimeout:
+					r = probe.Result{Error: "超时", Reason: "timeout", Reused: out.Reused}
+				case out.Status == http.StatusServiceUnavailable:
+					// 内核只说「测速失败」,具体原因分不出来(与上游一致);状态码不符也走这里。
+					r = probe.Result{Error: kernelFailureText(out.ErrorText), Reason: "error", Reused: out.Reused}
+				default:
+					// 404(内核里没有 / 刚被删)和其它状态码都交给临时实例,和上游「内核里没有就走测速实例」一致。
+					mu.Lock()
+					pending = append(pending, i)
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				res[i] = r
+				mu.Unlock()
+				done(i)
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	if len(pending) == 0 {
+		return res, nil
+	}
+	sort.Ints(pending)
+	built, err := h.Gen.Build(ctx)
+	if err != nil {
+		// 内核已经测到的结果仍然有效;一条都没有才算整体失败。
+		if kernelOK && len(pending) < len(jobs) {
+			for _, i := range pending {
+				res[i] = probe.Result{Error: "无法回退到临时实例", Reason: "invalid"}
+				done(i)
+			}
+			return res, nil
+		}
+		return nil, err
+	}
+	subJobs := make([]probe.Job, len(pending))
+	tags := make([]string, len(pending))
+	for k, i := range pending {
+		subJobs[k], tags[k] = jobs[i], jobs[i].Tag
+	}
+	m := probe.Subset(built.Config, tags)
+	subOpt := opt
+	subOpt.OnDone = func(k int) { done(pending[k]) }
+	sub, err := h.Runner.Run(ctx, m, subJobs, subOpt)
+	if err != nil {
+		if kernelOK && len(pending) < len(jobs) {
+			for _, i := range pending {
+				res[i] = probe.Result{Error: "临时实例起不来", Reason: "invalid"}
+				done(i)
+			}
+			return res, nil
+		}
+		return nil, err
+	}
+	for k, i := range pending {
+		res[i] = sub[k]
+	}
+	return res, nil
+}
+
+// clampTestTimeout 把一次测速的超时夹到面板允许的范围(与上游一致:默认 5 秒、1 – 30 秒)。
+func clampTestTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		d = probe.DefaultTimeout
+	}
+	if d < time.Second {
+		d = time.Second
+	}
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d
+}
+
+// kernelFailureText 把内核 503 的说明收成一句能直接显示的短句;内核那句英文原文对用户没有信息量。
+func kernelFailureText(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" || strings.Contains(strings.ToLower(msg), "error occurred in the delay test") {
+		return "连接失败"
+	}
+	if len([]rune(msg)) > 200 {
+		msg = string([]rune(msg)[:200])
+	}
+	return msg
+}
+
+// isFailedReason 报告这个原因算「真测过但没通」,要记一笔 delay=0;not-found / invalid 这种没测的不记。
+func isFailedReason(reason string) bool {
+	switch reason {
+	case "timeout", "refused", "failed", "error", "closed", "dns", "ech-dns", "tls", "unreachable", "resource", "status", "forbidden", "rate_limited":
+		return true
+	}
+	return false
+}
+
 // record 把已保存节点的测速结果记进延迟历史,返回整份最新的历史;不记(没接历史 / 全都 record=false / 写盘失败)返回 nil。
 // 测速本身已经成功,记历史失败不该让它整体失败。
 // 只记真测过的:通了记耗时(至少 1),超时 / 被拒 / 失败记 0;invalid / not-found 这类「根本没测」的不记。
+// 内核 15 秒去重复用的结果(reused=true)同样要记:这个结果可能是内核后台健康检查刚测出来的,
+// 面板的延迟历史里还没有这一笔;跳过会让面板继续显示上一次的旧值(第一次手动测速后卡片残留旧成功数/旧延迟)。
 // 节点组经临时实例测出来的结果不知道当时选中了哪个节点,所以这里的样本不带 node(内核同步来的带)。
 func (h *handlers) record(ctx context.Context, jobs []storedJob, res []probe.Result) latencyhistory.History {
 	if h.History == nil || len(jobs) == 0 || len(res) != len(jobs) {
@@ -247,14 +556,33 @@ func (h *handlers) record(ctx context.Context, jobs []storedJob, res []probe.Res
 			if delay < 1 {
 				delay = 1
 			}
-		case r.Reason == "timeout" || r.Reason == "refused" || r.Reason == "failed":
+		case isFailedReason(r.Reason):
 		default:
 			continue
 		}
-		entries = append(entries, latencyhistory.Item{Name: j.Tag, Sample: latencyhistory.Sample{Time: now, Delay: delay}})
+		// 手动测速记的样本一律带 src=probe(上游 v0.1.511 的口径:内核定时测的同步进来时不带 src)。
+		entries = append(entries, latencyhistory.Item{Name: j.Tag, Sample: latencyhistory.Sample{Time: now, Delay: delay, Src: "probe"}})
 	}
 	if len(entries) == 0 {
-		return nil
+		// 511:有可记录任务(如全是 not-found)时仍回带整份 history;全部显式 record=false 时不带 history。
+		anyRecord := false
+		for _, j := range jobs {
+			if j.Record == nil || *j.Record {
+				anyRecord = true
+				break
+			}
+		}
+		if !anyRecord {
+			return nil
+		}
+		hist, err := h.History.Record(ctx, nil)
+		if err != nil {
+			return nil
+		}
+		if hist == nil {
+			hist = latencyhistory.History{}
+		}
+		return hist
 	}
 	hist, err := h.History.Record(ctx, entries)
 	if err != nil {
@@ -266,8 +594,8 @@ func (h *handlers) record(ctx context.Context, jobs []storedJob, res []probe.Res
 	return hist
 }
 
-// stream 回 NDJSON:每测完一个任务一行 {"done":[下标]},最后一行是 {"results":[...]}(出错则 {"error":"..."})。
-func (h *handlers) stream(w http.ResponseWriter, r *http.Request, m *probe.Material, jobs []probe.Job, opt probe.Options, stored []storedJob) {
+// streamStored 回 NDJSON:每测完一个任务一行 {"done":[下标]},最后一行是 {"results":[...]}(出错则 {"error":"..."})。
+func (h *handlers) streamStored(w http.ResponseWriter, r *http.Request, jobs []probe.Job, opt probe.Options, stored []storedJob) {
 	var mu sync.Mutex
 	wrote := false
 	fl, _ := w.(http.Flusher)
@@ -283,12 +611,12 @@ func (h *handlers) stream(w http.ResponseWriter, r *http.Request, m *probe.Mater
 			fl.Flush()
 		}
 	}
-	opt.OnDone = func(i int) {
+	onDone := func(i int) {
 		mu.Lock()
 		defer mu.Unlock()
 		line(map[string]any{"done": []int{i}})
 	}
-	res, err := h.Runner.Run(r.Context(), m, jobs, opt)
+	res, err := h.runStored(r.Context(), jobs, opt, onDone)
 	mu.Lock()
 	defer mu.Unlock()
 	if err != nil {
@@ -336,7 +664,7 @@ func normalizeIPURLs(list []string) ([]string, error) {
 		raw = strings.TrimSpace(raw)
 		u, err := url.Parse(raw)
 		if err != nil || u.Scheme != "https" || u.User != nil || !ipHosts[strings.ToLower(u.Hostname())] || (u.Port() != "" && u.Port() != "443") {
-			return nil, errors.New("ipUrls 里有不支持的地址:只认 https 的 ip.net.coffee")
+			return nil, errors.New("IP 信息接口仅支持 Net.Coffee")
 		}
 		u.Fragment = ""
 		u.Host = strings.ToLower(u.Hostname()) // 主机名不分大小写、默认端口 443 省掉,「同一个地址」才能去重
@@ -352,19 +680,86 @@ func normalizeIPURLs(list []string) ([]string, error) {
 	return out, nil
 }
 
-func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
+func decodeChainReq(raw []byte) (chainReq, string) {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		raw = []byte("{}")
+	}
+	// 511 解成 map[string]interface{}:顶层数组/标量的 Go 类型错误文案要与上游逐字一致。
+	var env map[string]any
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return chainReq{}, err.Error()
+	}
+	str := func(k string) string {
+		v, _ := env[k].(string)
+		return v
+	}
 	var req chainReq
-	if !httpx.DecodeJSON(w, r, &req, 1<<20) {
+	req.Link, req.Upstream, req.TestURL = str("link"), str("upstream"), str("testUrl")
+	if f, ok := env["timeoutMs"].(float64); ok {
+		req.TimeoutMs = int(f)
+	}
+	if arr, ok := env["ipUrls"].([]any); ok {
+		for _, x := range arr {
+			if s, ok := x.(string); ok {
+				req.IPURLs = append(req.IPURLs, s)
+			} else {
+				req.IPURLs = append(req.IPURLs, fmt.Sprint(x))
+			}
+		}
+	}
+	return req, ""
+}
+
+func probeableNode(cfg map[string]any, leaf string) bool {
+	for _, k := range []string{"outbounds", "endpoints"} {
+		list, _ := cfg[k].([]any)
+		for _, item := range list {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			tag, _ := m["tag"].(string)
+			if tag != leaf {
+				continue
+			}
+			typ, _ := m["type"].(string)
+			switch typ {
+			case "selector", "urltest", "fallback", "loadbalance", "direct", "block":
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if rerr != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(rerr, &tooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
+		httpx.Error(w, http.StatusBadRequest, rerr.Error())
+		return
+	}
+	req, derr := decodeChainReq(raw)
+	if derr != "" {
+		httpx.Error(w, http.StatusBadRequest, derr)
 		return
 	}
 	req.Link, req.Upstream = strings.TrimSpace(req.Link), strings.TrimSpace(req.Upstream)
-	if req.Link == "" {
-		httpx.Error(w, http.StatusBadRequest, "请填写链式代理的链接")
+	if _, err := sub.ParseChainNode(req.Link); err != nil {
+		msg := err.Error()
+		if strings.HasPrefix(msg, "没有解析出可用的节点") {
+			msg = sub.ErrUnrecognized.Error()
+		}
+		httpx.Error(w, http.StatusBadRequest, msg)
 		return
 	}
-	if req.Upstream == "" {
-		httpx.Error(w, http.StatusBadRequest, "请选择上游节点或节点组")
+	if req.Upstream == "" || len([]rune(req.Upstream)) > 64 {
+		httpx.Error(w, http.StatusBadRequest, "还没有选上游")
 		return
 	}
 	ipURLs, err := normalizeIPURLs(req.IPURLs)
@@ -373,6 +768,16 @@ func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	base, err := h.Gen.Build(ctx)
+	if err != nil {
+		fail(w, err, "生成配置失败")
+		return
+	}
+	leaf := ResolveVia(base.Config, req.Upstream)
+	if !probeableNode(base.Config, leaf) {
+		httpx.Error(w, http.StatusConflict, fmt.Sprintf("上游「%s」此刻落在「%s」,不是可以测的节点", req.Upstream, leaf))
+		return
+	}
 	ov, err := singbox.ChainOverride(chainProbeTag, req.Link, req.Upstream)
 	if err != nil {
 		httpx.Error(w, http.StatusBadRequest, err.Error())

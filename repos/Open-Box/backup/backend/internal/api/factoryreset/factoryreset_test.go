@@ -40,7 +40,7 @@ func TestSuccessShape(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 %d: %s", rec.Code, rec.Body)
 	}
-	if rec.Header().Get("Cache-Control") == "" {
+	if rec.Header().Get("Cache-Control") != "" {
 		t.Error("应带 no-store")
 	}
 	var got map[string]any
@@ -85,8 +85,8 @@ func TestOnlyPost(t *testing.T) {
 	for _, m := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
 		f := &fakeService{}
 		rec := do(t, f, m)
-		if rec.Code != http.StatusMethodNotAllowed || f.calls != 0 {
-			t.Errorf("%s 应 405 且不执行: %d calls=%d", m, rec.Code, f.calls)
+		if rec.Code != http.StatusNotFound || f.calls != 0 {
+			t.Errorf("%s 应 404 且不执行: %d calls=%d", m, rec.Code, f.calls)
 		}
 	}
 }

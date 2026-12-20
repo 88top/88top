@@ -36,6 +36,9 @@ const (
 
 	nftDirectAnswered4 = "direct_answered4"
 	nftDirectAnswered6 = "direct_answered6"
+
+	// nftLANdnsExclude 是 511 的 dnsmasq 兜底改道要排除的本机 / 私网段(顺序照 511 产物)。
+	nftLANdnsExclude = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3"
 )
 
 // TerminalSet 是一组终端(上游 {ips, macs, localIps, localMacs, ipv6Macs})。
@@ -81,6 +84,9 @@ type EntryNftInput struct {
 	DNSUpstreamIPs   []string // 路由器自己的上游 DNS(只取 IP)
 	TunDNSAddresses  TunDNS
 	ProtectTunDNS    bool
+	// LANRedirectDNS 是 511 在 dnsmasq 模式下的兜底:局域网终端发往非私网的 53 一律 redirect 到本机 53,
+	// 免得终端自带 DNS 绕过 dnsmasq。只 mihomo + dnsmasq 写;sing-box 与 hijack 模式不写(511 同样)。
+	LANRedirectDNS bool
 }
 
 // BuildEntryNft 对应上游 mu,返回 nft 片段(行之间 "\n",没有结尾换行)。
@@ -92,10 +98,10 @@ func BuildEntryNft(in EntryNftInput) string {
 	if auto {
 		v4, v6 := splitFamily(upstreamIPList(in.DNSUpstreamIPs))
 		if len(v4) > 0 {
-			s = append(s, "meta skuid 0 ip daddr "+braceList(v4)+" "+nftDNSProto+" "+nftMarkRule)
+			s = append(s, "meta skuid 0 ip daddr "+addrList(v4)+" "+nftDNSProto+" "+nftMarkRule)
 		}
 		if len(v6) > 0 {
-			s = append(s, "meta skuid 0 ip6 daddr "+braceList(v6)+" "+nftDNSProto+" "+nftMarkRule)
+			s = append(s, "meta skuid 0 ip6 daddr "+addrList(v6)+" "+nftDNSProto+" "+nftMarkRule)
 		}
 	}
 
@@ -121,11 +127,11 @@ func BuildEntryNft(in EntryNftInput) string {
 	var sets, directRules []string
 	if len(d4) > 0 {
 		sets = append(sets, "\tset direct_ip4 {", "\t\ttype ipv4_addr; flags interval;",
-			"\t\telements = "+braceList(d4), "\t}")
+			"\t\telements = "+braceList(sortedStrings(d4)), "\t}")
 	}
 	if len(d6) > 0 {
 		sets = append(sets, "\tset direct_ip6 {", "\t\ttype ipv6_addr; flags interval;",
-			"\t\telements = "+braceList(d6), "\t}")
+			"\t\telements = "+braceList(sortedStrings(d6)), "\t}")
 	}
 	for _, item := range [][2]any{{"ip", d4}, {"ip6", d6}} {
 		fam, list := item[0].(string), item[1].([]string)
@@ -364,25 +370,39 @@ func BuildEntryNft(in EntryNftInput) string {
 		}
 	}
 
+	// dnsmasq 模式:所有局域网终端发往非私网的 53 都改回本机 53(511 的兜底,排在具体终端规则之后)。
+	if in.LANRedirectDNS && len(lan) > 0 {
+		n = append(n, "iifname "+braceList(quoteAll(lan))+" fib daddr type unicast ip daddr != { "+
+			nftLANdnsExclude+" } "+nftDNSProto+" redirect to :53")
+	}
+
 	// 防泄露:从别的出口出去的 53 端口一律丢弃。
 	if auto || pure {
+		// 顺序照上游 v0.1.511 的产物:TUN DNS v4(172.19.0.2,sing-box 的 peer)→ fakeip v4 宽段 →
+		// mihomo 自己的 DNS(198.18.0.2)→ fakeip v6 宽段 → TUN DNS v6(真机 mihomo-entry-bypass.nft 的 5 条同序)。
+		// 462 是「198.18.0.2 → 172.19.0.2 → fdfe → fakeip 宽段」,511 改了顺序并固定两条 v4。
 		if in.ProtectTunDNS {
-			for _, item := range [][3]any{{"ip", "198.18.0.2", 4}, {"ip", "172.19.0.2", 4}, {"ip6", "fdfe:dcba:9876::2", 6}} {
-				q = append(q, dropDNSRule(item[0].(string), item[1].(string)))
-			}
-		}
-		if isAddrFamily(in.TunDNSAddresses.V4, 4) {
-			q = append(q, dropDNSRule("ip", in.TunDNSAddresses.V4))
-		}
-		if in.DNSV6 && isAddrFamily(in.TunDNSAddresses.V6, 6) {
-			q = append(q, dropDNSRule("ip6", in.TunDNSAddresses.V6))
-		}
-		if in.ProtectTunDNS {
+			q = append(q, dropDNSRule("ip", "172.19.0.2"))
 			if len(in.FakeIPCidrs.V4) > 0 {
 				q = append(q, "oifname != \""+tunDevice+"\" ip daddr 198.18.0.0/15 counter drop")
 			}
+			q = append(q, dropDNSRule("ip", "198.18.0.2"))
 			if len(in.FakeIPCidrs.V6) > 0 {
 				q = append(q, "oifname != \""+tunDevice+"\" ip6 daddr 2001:2::/48 counter drop")
+			}
+			// TUN DNS 的 v6 地址是写死的 fdfe:dcba:9876::2:IPv6 没进内核时也照样拦
+			// (真机 511 的产物里,ipv6 关着时这条也在)。
+			if isAddrFamily(in.TunDNSAddresses.V6, 6) {
+				q = append(q, dropDNSRule("ip6", in.TunDNSAddresses.V6))
+			} else {
+				q = append(q, dropDNSRule("ip6", "fdfe:dcba:9876::2"))
+			}
+		} else {
+			if isAddrFamily(in.TunDNSAddresses.V4, 4) {
+				q = append(q, dropDNSRule("ip", in.TunDNSAddresses.V4))
+			}
+			if in.DNSV6 && isAddrFamily(in.TunDNSAddresses.V6, 6) {
+				q = append(q, dropDNSRule("ip6", in.TunDNSAddresses.V6))
 			}
 		}
 	}
@@ -406,7 +426,7 @@ func BuildEntryNft(in EntryNftInput) string {
 	if fallback {
 		lines = append(lines,
 			"\tset fallback_keep4 {", "\t\ttype ipv4_addr; flags interval;",
-			"\t\telements = "+braceList(in.FallbackKeepIPv4), "\t}")
+			"\t\telements = "+braceList(sortedStrings(in.FallbackKeepIPv4)), "\t}")
 	}
 	if len(e) > 0 || len(macReturn) > 0 || len(directRules) > 0 || len(b) > 0 {
 		inRules := append([]string{}, e...)
@@ -584,4 +604,10 @@ func stringsOf(v any) []string {
 		return out
 	}
 	return nil
+}
+
+// addrList:上游 462/511 的 entry_bypass_out 单条 DNS 也带花括号(`ip daddr { 223.5.5.5 }`,
+// 两版 sing-box 产物逐字如此),所以这里不再对单条做特例。
+func addrList(list []string) string {
+	return braceList(list)
 }

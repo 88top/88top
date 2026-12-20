@@ -51,6 +51,17 @@ func ValidServiceName(name string) error {
 // Actions 是允许的操作。
 var Actions = map[string]bool{"start": true, "stop": true, "restart": true, "enable": true, "disable": true}
 
+// MissingScriptError 表示服务管理器要找的 init 脚本不存在。
+// 单独成一种错误:上层要据此给用户一句能照做的提示(重新运行安装脚本),
+// 而不是包成含糊的「查询服务状态失败」。
+type MissingScriptError struct {
+	Path string
+}
+
+func (e *MissingScriptError) Error() string {
+	return "缺少 Open-Box 内核服务脚本 " + e.Path
+}
+
 // ServiceInfo 对应前端的 OpenboxServiceInfo。
 type ServiceInfo struct {
 	Running       bool   `json:"running"`
@@ -144,8 +155,17 @@ func DetectInitHere() InitKind {
 type Services struct {
 	Kind InitKind
 	Run  Runner
+	// RunLog 读长日志(logread -e <内核>)用,输出可比 4 KiB 大得多;nil 时退回 Run。
+	RunLog Runner
 	// ProcUptime 读系统已运行的秒数(/proc/uptime),算 systemd 服务的运行时长用;nil 则不给运行时长。
 	ProcUptime func() (float64, error)
+	// ProcDir 是 /proc 的路径,算 OpenWrt 下内核进程运行时长用。为空用 "/proc",测试里换假的。
+	ProcDir string
+	// ProcStarttime 读 /proc/<pid>/stat 的 starttime(自开机起的 clock tick 数);nil 用默认实现。测试里换假的。
+	ProcStarttime func(pid int) (int64, error)
+	// CoreComm 返回当前内核进程名("sing-box" / "mihomo"):OpenWrt 下没有 systemd 的 ActiveEnterTimestamp,
+	// 按内核进程在 /proc 里的 starttime 算运行时长。nil 或空表示不算(界面显示「—」,不猜)。
+	CoreComm func() string
 	// StatusTimeout / ActionTimeout 为 0 时用默认值(10 秒 / 60 秒)。
 	StatusTimeout time.Duration
 	ActionTimeout time.Duration
@@ -157,6 +177,18 @@ type Services struct {
 	cacheMu  sync.Mutex
 	cache    map[string]cachedStatus
 	CacheTTL time.Duration // 0 = 默认 2 秒;负数 = 关闭缓存(测试用)
+	// Exists 判断文件存不存在,只用于「init 脚本丢了」这条诊断。nil 走 os.Stat;
+	// 测试里换成恒真,免得假 Runner 的用例被真实文件系统拦住。
+	Exists func(path string) bool
+}
+
+// scriptExists 是 Exists 的实际实现:nil 时用 os.Stat。
+func (s *Services) scriptExists(path string) bool {
+	if s.Exists != nil {
+		return s.Exists(path)
+	}
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 type cachedStatus struct {
@@ -210,13 +242,30 @@ func (s *Services) statusUncached(ctx context.Context, name string) (ServiceInfo
 	switch s.Kind {
 	case InitOpenWrt:
 		script := "/etc/init.d/" + name
+		// 脚本不在就直接说清楚缺哪个文件:否则这里抛出的错会一路被包成「查询服务状态失败」,
+		// 面板上三个状态一起变成「—」,用户看不出是卸载脚本把 /etc/init.d/openbox 删了
+		// (见 scripts/uninstall.sh 的 rm -f),只以为面板坏了。
+		if !s.scriptExists(script) {
+			return ServiceInfo{}, &MissingScriptError{Path: script}
+		}
 		run, err := s.run(ctx, s.statusTimeout(), script, "running")
 		if err != nil {
 			return ServiceInfo{}, fmt.Errorf("查询服务状态失败: %w", err)
 		}
 		info := ServiceInfo{Running: run.Code == 0, Raw: "inactive"}
 		if info.Running {
-			info.Raw = "running"
+			// 511 透传 init 脚本 running 的原始输出（含末尾换行），不 TrimSpace。
+			info.Raw = run.Stdout
+			if strings.TrimSpace(info.Raw) == "" {
+				info.Raw = "running\n"
+			}
+			// OpenWrt(procd)没有 systemd 的 ActiveEnterTimestampMonotonic:按当前内核进程在 /proc 里的
+			// starttime 算运行时长,前端侧边栏的「运行时长」才有值。取不到就留空(不猜)。
+			if s.CoreComm != nil {
+				if secs := s.processUptimeSeconds(s.CoreComm()); secs != nil {
+					info.UptimeSeconds = secs
+				}
+			}
 		}
 		if en, err := s.run(ctx, s.statusTimeout(), script, "enabled"); err == nil {
 			v := en.Code == 0
@@ -294,4 +343,72 @@ func ReadProcUptime() (float64, error) {
 		return 0, errors.New("/proc/uptime 为空")
 	}
 	return strconv.ParseFloat(f[0], 64)
+}
+
+// readProcStarttime 读 /proc/<pid>/stat 里第 22 个字段 starttime(进程启动时刻,单位是 clock tick)。
+// comm(第 2 字段)可能含空格和括号,所以从最后一个 ')' 之后的字段开始数。
+func readProcStarttime(procDir string, pid int) (int64, error) {
+	b, err := os.ReadFile(procDir + "/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, err
+	}
+	close := bytes.LastIndexByte(b, ')')
+	if close < 0 || close+1 >= len(b) {
+		return 0, errors.New("stat 里没有 comm 结束括号")
+	}
+	f := strings.Fields(string(b[close+1:]))
+	// comm 之后第 1 个是 state(第 3 字段),第 N 字段落在 f[N-3]:starttime 是第 22 字段,下标 19。
+	// 下标 20 是第 23 字段 vsize(进程虚拟内存字节数,内核进程通常是几 GB),拿它当启动时刻算出来的
+	// 运行时长必为负数、被夹到 0,界面就会永远停在「不足 1 分钟」。真机对照:
+	// pid 6183 的 starttime=470039680(/proc/uptime 4701602.94,算得 1206 秒 ≈ 20 分钟)。
+	if len(f) < 20 {
+		return 0, errors.New("stat 字段不足 22 个")
+	}
+	return strconv.ParseInt(f[19], 10, 64)
+}
+
+// processUptimeSeconds 按进程名 comm 在 /proc 里找这个进程,用「系统 uptime - 进程 starttime」算出它跑了多久。
+// 同名可能有多个进程(内核重载时短暂并存),取 starttime 最小的那个(最先启动、当前在跑的实例)。
+// 任一环节读不到返回 nil——界面显示「—」,不拿别的内核或别的时间猜。
+func (s *Services) processUptimeSeconds(comm string) *int64 {
+	procDir := s.ProcDir
+	if procDir == "" {
+		procDir = "/proc"
+	}
+	pids := FindProcs(procDir, comm)
+	if len(pids) == 0 {
+		return nil
+	}
+	readStart := s.ProcStarttime
+	if readStart == nil {
+		readStart = func(pid int) (int64, error) { return readProcStarttime(procDir, pid) }
+	}
+	upFn := s.ProcUptime
+	if upFn == nil {
+		upFn = ReadProcUptime
+	}
+	up, err := upFn()
+	if err != nil {
+		return nil
+	}
+	var oldest int64
+	found := false
+	for _, pid := range pids {
+		ticks, err := readStart(pid)
+		if err != nil || ticks < 0 {
+			continue
+		}
+		if !found || ticks < oldest {
+			oldest, found = ticks, true
+		}
+	}
+	if !found {
+		return nil
+	}
+	// starttime 的单位是 clock tick(Linux 上固定 100),换成秒;内核刚启动时可能算出负数,按 0 处理。
+	secs := int64(up) - oldest/100
+	if secs < 0 {
+		secs = 0
+	}
+	return &secs
 }

@@ -77,7 +77,7 @@ func TestPreviewPagingAndFilter(t *testing.T) {
 		t.Fatalf("limit=1(前端用来取总数): %v", m)
 	}
 	_, m = get(h, "GET", q("&offset=9999&limit=99999"))
-	if len(m["entries"].([]any)) != 0 || m["limit"] != float64(maxLimit) {
+	if len(m["entries"].([]any)) != 0 || m["limit"] != float64(maxLimit) || m["offset"] != float64(9999) {
 		t.Fatalf("越界: %v", m)
 	}
 }
@@ -88,7 +88,7 @@ func TestImportReturnsAll(t *testing.T) {
 	if code != 200 || len(m["entries"].([]any)) != 3 || m["total"] != float64(3) {
 		t.Fatalf("%d %v", code, m)
 	}
-	e := m["entries"].([]any)[1].(map[string]any)
+	e := m["entries"].([]any)[2].(map[string]any)
 	if e["type"] != "ip_cidr" || e["value"] != "10.0.0.0/8" {
 		t.Fatalf("%v", e)
 	}
@@ -103,27 +103,29 @@ func TestErrors(t *testing.T) {
 	}{
 		{"缺 url", "/api/openbox/rulesets/preview", 400},
 		{"非 http", "/api/openbox/rulesets/preview?url=" + enc("file:///etc/passwd"), 400},
-		{"空名单", "/api/openbox/rulesets/preview?url=" + enc(base+"/list"), 400},
 		{"二进制", "/api/openbox/rulesets/import?url=" + enc(base+"/bin"), 400},
 		{"对端 404", "/api/openbox/rulesets/preview?url=" + enc(base+"/nope"), 502},
 	}
 	for _, c := range cases {
 		code, m := get(h, "GET", c.path)
-		if code != c.status || m["error"] == nil {
+		if code != c.status || m["message"] == nil {
 			t.Errorf("%s: %d %v", c.name, code, m)
 		}
+	}
+	if code, m := get(h, "GET", "/api/openbox/rulesets/preview?url="+url.QueryEscape(base+"/list")); code != 200 || m["total"] != float64(0) || len(m["entries"].([]any)) != 0 {
+		t.Errorf("空名单应 200 空集合: %d %v", code, m)
 	}
 }
 
 func TestNotImplementedEndpoints(t *testing.T) {
 	h, _ := setup(t, "") // setup 没接规则库和更新服务:entries、refresh 都不可用(503)
-	if code, m := get(h, "GET", "/api/openbox/rulesets/entries?tag=geosite-cn"); code != 503 || m["error"] == nil {
+	if code, m := get(h, "GET", "/api/openbox/rulesets/entries?tag=geosite-cn"); code != 503 || m["message"] == nil {
 		t.Fatalf("entries: %d %v", code, m)
 	}
-	if code, m := get(h, "POST", "/api/openbox/rulesets/refresh"); code != 503 || m["error"] == nil {
+	if code, m := get(h, "POST", "/api/openbox/rulesets/refresh"); code != 503 || m["message"] == nil {
 		t.Fatalf("refresh: %d %v", code, m)
 	}
-	if code, _ := get(h, "POST", "/api/openbox/rulesets/preview?url=x"); code != http.StatusMethodNotAllowed {
+	if code, _ := get(h, "POST", "/api/openbox/rulesets/preview?url=x"); code != http.StatusNotFound {
 		t.Fatalf("method: %d", code)
 	}
 }
@@ -131,7 +133,7 @@ func TestNotImplementedEndpoints(t *testing.T) {
 func TestImportTooMany(t *testing.T) {
 	h, base := setup(t, lines(maxImport+1))
 	code, m := get(h, "GET", "/api/openbox/rulesets/import?url="+url.QueryEscape(base+"/list"))
-	if code != 400 || m["error"] == nil {
+	if code != 400 || m["message"] == nil {
 		t.Fatalf("%d", code)
 	}
 }
@@ -201,13 +203,13 @@ func TestRefreshErrors(t *testing.T) {
 	}
 	for _, c := range cases {
 		code, m := postRefresh(refreshHandler(&fakeRefresher{err: c.err}), `{"url":"https://e.com/a.list"}`)
-		if code != c.status || m["error"] == nil {
+		if code != c.status || m["message"] == nil {
 			t.Errorf("%s: %d %v", c.name, code, m)
 		}
 	}
 	// 具体原因要带给用户
 	_, m := postRefresh(refreshHandler(&fakeRefresher{err: &rulelist.FetchError{Msg: "连接超时"}}), `{"url":"https://e.com/a.list"}`)
-	if m["error"] != "连接超时" {
+	if m["message"] != "连接超时" {
 		t.Fatalf("%v", m)
 	}
 }
@@ -216,7 +218,7 @@ func TestRefreshBadBodyAndMethod(t *testing.T) {
 	f := &fakeRefresher{}
 	h := refreshHandler(f)
 	for _, body := range []string{"", "不是 JSON", `{"url":`, `{"url":"https://e.com/a"} 多余`} {
-		if code, m := postRefresh(h, body); code != 400 || m["error"] == nil {
+		if code, m := postRefresh(h, body); code != 400 || m["message"] == nil {
 			t.Errorf("%q: %d %v", body, code, m)
 		}
 	}
@@ -226,7 +228,33 @@ func TestRefreshBadBodyAndMethod(t *testing.T) {
 	if f.got != "" {
 		t.Fatalf("请求体不合格不该调用更新: %q", f.got)
 	}
-	if code, _ := get(h, "GET", "/api/openbox/rulesets/refresh"); code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET 应 405: %d", code)
+	if code, _ := get(h, "GET", "/api/openbox/rulesets/refresh"); code != http.StatusNotFound {
+		t.Fatalf("GET 应 404: %d", code)
+	}
+}
+
+func TestRawKeepsOriginalText(t *testing.T) {
+	h, base := setup(t, "#LAN\n*.lan\n+.example.com\ntime.*.com\n")
+	code, m := get(h, "GET", "/api/openbox/rulesets/raw?url="+url.QueryEscape(base+"/list"))
+	if code != 200 || m["text"] != "#LAN\n*.lan\n+.example.com\ntime.*.com\n" {
+		t.Fatalf("%d %v", code, m)
+	}
+	if code, _ = get(h, "GET", "/api/openbox/rulesets/raw?url="+url.QueryEscape(base+"/bin")); code != 400 {
+		t.Fatalf("binary should be 400, got %d", code)
+	}
+	if code, _ = get(h, "GET", "/api/openbox/rulesets/raw"); code != 400 {
+		t.Fatalf("missing url should be 400, got %d", code)
+	}
+}
+
+func TestLegacyGeoRoutesGone(t *testing.T) {
+	mux := http.NewServeMux()
+	Register(mux, Deps{})
+	for _, target := range []string{"/api/openbox/rulesets/check", "/api/openbox/rulesets/refresh/status"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusGone || !strings.Contains(rec.Body.String(), "GeoSite / GeoIP 已随 Open-Box 统一更新，请使用 Open-Box 更新") {
+			t.Fatalf("%s: %d %s", target, rec.Code, rec.Body.String())
+		}
 	}
 }

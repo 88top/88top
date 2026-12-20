@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/nodegroups"
 	"github.com/timeflysoon/Open-Box/backend/internal/profile"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
+	"github.com/timeflysoon/Open-Box/backend/internal/subshare"
 )
 
 // 导入(POST /api/openbox/backup/import)。规则:
@@ -25,26 +27,30 @@ import (
 
 // ImportFile 是要导入的备份文件。指针 / 切片 / map 为 nil 表示文件里没有这个键(或是 null)。
 type ImportFile struct {
-	Format          string         `json:"format"`
-	Version         *float64       `json:"version"`
-	Profile         map[string]any `json:"profile"`
-	Groups          []any          `json:"groups"`
-	Subscriptions   *[]subs.Record `json:"subscriptions"`
-	Nodes           *[]Node        `json:"nodes"`
-	PanelSettings   map[string]any `json:"panelSettings"`
-	BackgroundImage *string        `json:"backgroundImage"`
+	Format          string            `json:"format"`
+	Version         *float64          `json:"version"`
+	Profile         map[string]any    `json:"profile"`
+	Groups          []any             `json:"groups"`
+	Subscriptions   *[]subs.Record    `json:"subscriptions"`
+	Nodes           *[]Node           `json:"nodes"`
+	Shares          *[]subshare.Share `json:"subscriptionShares"`
+	PanelSettings   map[string]any    `json:"panelSettings"`
+	BackgroundImage *string           `json:"backgroundImage"`
+	ContentFilter   json.RawMessage   `json:"contentFilter"`
 }
 
 // Imported 对应前端 OpenboxBackupImportResult.imported;renamedNodes 是多出来的(前端不读)。
 type Imported struct {
-	Profile           bool    `json:"profile"`
-	Groups            int     `json:"groups"`
-	Subscriptions     int     `json:"subscriptions"`
-	Nodes             int     `json:"nodes"`
-	SubscriptionsMode *string `json:"subscriptionsMode"`
-	PanelSettings     *int    `json:"panelSettings,omitempty"`
-	BackgroundImage   *bool   `json:"backgroundImage,omitempty"`
-	RenamedNodes      int     `json:"renamedNodes,omitempty"`
+	Profile            bool    `json:"profile"`
+	Groups             int     `json:"groups"`
+	Subscriptions      int     `json:"subscriptions"`
+	Nodes              int     `json:"nodes"`
+	SubscriptionShares *int    `json:"subscriptionShares,omitempty"`
+	SubscriptionsMode  *string `json:"subscriptionsMode"`
+	PanelSettings      *int    `json:"panelSettings,omitempty"`
+	BackgroundImage    *bool   `json:"backgroundImage,omitempty"`
+	ContentFilter      *int    `json:"contentFilter,omitempty"`
+	RenamedNodes       int     `json:"renamedNodes,omitempty"`
 }
 
 // ImportResult 是导入的结果。warnings 是多出来的:导入成功但有需要用户留意的地方(悬空的节点组成员等)。
@@ -86,7 +92,7 @@ func invalid(part string, err error) error {
 	var gi *nodegroups.InputError
 	switch {
 	case errors.As(err, &pv):
-		return bad("档案:%s", pv.Msg)
+		return bad("档案不合法:%s", pv.Msg)
 	case errors.As(err, &si):
 		return bad("订阅:%s", si.Msg)
 	case errors.As(err, &gi):
@@ -96,21 +102,34 @@ func invalid(part string, err error) error {
 }
 
 // checkFile 只看文件本身的形状:格式、版本、必须有的部分。
-func checkFile(f *ImportFile) error {
+func checkFile(f *ImportFile, mode subs.RestoreMode) error {
 	if f == nil || f.Format != Format {
-		return bad("这不是 Open-Box 的备份文件")
+		return bad("不是 Open-Box 导出的文件")
 	}
-	if f.Version == nil || *f.Version != float64(int(*f.Version)) || *f.Version < 1 {
-		return bad("备份文件缺少有效的版本号")
+	v := 0
+	if f.Version != nil {
+		v = int(*f.Version)
 	}
-	if *f.Version > Version {
-		return bad("备份文件的版本是 %d,比这个后端能读的版本(%d)新,请先升级后端", int(*f.Version), Version)
+	if v < 1 || v > Version {
+		return bad("不认识的备份版本:%d", v)
 	}
 	if f.Profile == nil {
-		return bad("备份文件里没有档案")
+		return bad("文件里没有档案（profile）")
 	}
+	// 511 实测:格式/版本/档案存在性之后、groups 等结构校验之前检查订阅模式。
+	if mode == "" {
+		mode = subs.RestoreReplace
+	}
+	if mode != subs.RestoreReplace && mode != subs.RestoreAppend {
+		return bad("subscriptions 应为 replace / append")
+	}
+	return nil
+}
+
+// checkFileShapes 是 contentFilter 校验之后的结构校验(511/462:contentFilter 先于 groups/订阅形状)。
+func checkFileShapes(f *ImportFile) error {
 	if f.Groups == nil {
-		return bad("备份文件里没有节点组")
+		return bad("groups 应为数组")
 	}
 	if f.Subscriptions == nil && f.Nodes != nil && len(*f.Nodes) > 0 {
 		return bad("备份文件里有节点却没有订阅,不知道它们属于谁")
@@ -147,14 +166,22 @@ func (s *Service) Import(ctx context.Context, f *ImportFile, mode subs.RestoreMo
 	}
 	defer s.importing.Unlock()
 
-	if err := checkFile(f); err != nil {
-		return nil, err
-	}
 	if mode == "" {
 		mode = subs.RestoreReplace
 	}
-	if mode != subs.RestoreReplace && mode != subs.RestoreAppend {
-		return nil, bad("订阅导入方式只能是 replace 或 append")
+	if err := checkFile(f, mode); err != nil {
+		return nil, err
+	}
+	if len(f.ContentFilter) > 0 {
+		if s.ContentFilter == nil {
+			return nil, bad("内容过滤:内容过滤未接入")
+		}
+		if err := s.ContentFilter.CheckBackup(f.ContentFilter); err != nil {
+			return nil, bad("内容过滤备份格式或大小不合法")
+		}
+	}
+	if err := checkFileShapes(f); err != nil {
+		return nil, err
 	}
 
 	// ---- 一、整份校验(不写任何东西)----
@@ -213,6 +240,7 @@ func (s *Service) Import(ctx context.Context, f *ImportFile, mode subs.RestoreMo
 			return nil, bad("背景图:%v", err)
 		}
 	}
+	hasContentFilter := len(f.ContentFilter) > 0
 
 	// ---- 二、按顺序写 ----
 	res := &ImportResult{OK: true}
@@ -238,6 +266,23 @@ func (s *Service) Import(ctx context.Context, f *ImportFile, mode subs.RestoreMo
 			res.Warnings = append(res.Warnings, fmt.Sprintf("追加订阅时有 %d 个节点与现有节点重名,已在名字后面加了序号;节点组里引用旧名字的成员需要自己重新选", r.Renamed))
 		}
 	}
+	if f.Shares != nil {
+		if s.Shares == nil {
+			return nil, fail("订阅分享", errors.New("订阅分享未接入"))
+		}
+		valid := make([]subshare.Share, 0, len(*f.Shares))
+		for _, sh := range *f.Shares {
+			if strings.TrimSpace(sh.ID) != "" && strings.TrimSpace(sh.Token) != "" && strings.TrimSpace(sh.Name) != "" {
+				valid = append(valid, sh)
+			}
+		}
+		if err := s.Shares.Replace(ctx, valid); err != nil {
+			return nil, fail("订阅分享", err)
+		}
+		done = append(done, "订阅分享")
+		n := len(valid)
+		res.Imported.SubscriptionShares = &n
+	}
 
 	g, err := s.Groups.Restore(ctx, f.Groups)
 	if err != nil {
@@ -254,6 +299,16 @@ func (s *Service) Import(ctx context.Context, f *ImportFile, mode subs.RestoreMo
 		done = append(done, "面板设置")
 		n := len(settings)
 		res.Imported.PanelSettings = &n
+	}
+	if hasContentFilter {
+		if err := s.ContentFilter.RestoreBackup(ctx, f.ContentFilter); err != nil {
+			return nil, fail("内容过滤", err)
+		}
+		done = append(done, "内容过滤")
+		var list []json.RawMessage
+		_ = json.Unmarshal(f.ContentFilter, &list)
+		n := len(list)
+		res.Imported.ContentFilter = &n
 	}
 	if image != "" {
 		if err := s.Panel.SetBackgroundImage(ctx, image); err != nil {

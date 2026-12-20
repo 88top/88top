@@ -43,7 +43,8 @@ export const notifySubscriptionSaved = async (
   degraded?: string,
 ) => {
   if (changed === undefined) return
-  const needRestart = !!(applied && !applied.ok && applied.pendingRestart?.pending)
+  // 511 dist:是否提示重启只看最终 pendingRestart.pending(ok 是热更新本身是否成功,不代表没有别的待重启项)
+  const needRestart = !!(applied?.pendingRestart?.pending)
   // 降级(登录来源自动登录失败,退回用原链接刷新)优先于其它提示:这时说「刷新成功」会误导
   if (degraded) {
     showNotification({
@@ -90,12 +91,13 @@ export const loadOpenboxSubscriptions = async (silent = false) => {
 // 撞上机场的频率限制,失败了也分不清是哪一条的问题。任一条失败不影响其余继续。
 export const refreshAllOpenboxSubscriptions = async () => {
   let changed = false
+  let failed = 0
   let applied: SubscriptionApplied
   for (const sub of [...openboxSubscriptions.value]) {
     try {
       const res = await refreshSubscription(sub.id)
       if (res.changed) changed = true
-      if (res.applied && !res.applied.ok && res.applied.pendingRestart?.pending) applied = res.applied
+      if (res.applied?.pendingRestart?.pending) applied = res.applied
       // 降级按条提示(带订阅名),哪一条登录失败看得出来(与上游一致:最后那条汇总提示照旧)
       if (res.warning) {
         showNotification({
@@ -106,12 +108,20 @@ export const refreshAllOpenboxSubscriptions = async () => {
         })
       }
       notifyDroppedNodes(res.skipped)
-    } catch {
-      // 单条失败不中断整体;具体原因在订阅设置页逐条刷新时会显示出来
+    } catch (error) {
+      // 单条失败不中断整体,但必须逐条报错(511 dist openboxSubscriptions I):只说汇总会让人以为全部成功。
+      failed += 1
+      showNotification({
+        content: 'subscriptionRefreshFailed',
+        params: { message: `「${sub.name}」${error instanceof Error ? error.message : String(error)}` },
+        type: 'alert-error',
+      })
     }
   }
-  // 几条里只要有一条的节点变了,就提醒一次;有一条需要重启内核才生效就按"需重启"提示
-  await notifySubscriptionSaved(changed, 'refreshed', undefined, applied)
+  // 511:有变化或没有任何失败才弹汇总;全部/部分失败且节点没变化时只重载列表,不弹「节点没有变化」。
+  if (changed || failed === 0) {
+    await notifySubscriptionSaved(changed, 'refreshed', undefined, applied)
+  }
   await loadOpenboxSubscriptions()
 }
 

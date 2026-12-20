@@ -133,7 +133,7 @@
                  之后预览、保存都只带 loginId。 -->
             <form
               v-else
-              class="flex flex-col gap-3"
+              class="app-card-gap flex flex-col"
               @submit.prevent="handleLogin"
             >
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -321,20 +321,32 @@
                   class="toggle toggle-sm toggle-primary"
                 />
               </label>
-              <button
-                type="button"
-                class="app-compact-action btn btn-ghost btn-circle btn-xs shrink-0"
-                :aria-label="$t('subscriptionBandwidthHelpTitle')"
+              <!-- 说明按钮用共用的 HelpTrigger(圆圈 i),和上游 v0.1.500 一致 -->
+              <HelpTrigger
+                :label="$t('subscriptionBandwidthHelpTitle')"
                 @click="bandwidthHelpOpen = true"
-              >
-                <InformationCircleIcon class="h-4 w-4" />
-              </button>
+              />
             </div>
             <div
               v-if="sourceMode !== 'paste'"
               class="flex flex-wrap items-center gap-4"
               data-subscription-direct
             >
+              <!-- 官网直连只有登录来源才有意义:粘贴 / 订阅链接两种来源没有站点账号,也就没有「官网」。
+                   上游 v0.1.509 里这一个开关也只在登录模式显示。 -->
+              <label
+                v-if="sourceMode === 'login'"
+                class="flex items-center gap-2 font-medium"
+              >
+                {{ $t('subscriptionDirectWebsite') }}
+                <input
+                  :checked="directWebsite"
+                  :disabled="directSaving || saving"
+                  type="checkbox"
+                  class="toggle toggle-sm toggle-primary"
+                  @change="setDirect('directWebsite', ($event.target as HTMLInputElement).checked)"
+                />
+              </label>
               <label class="flex items-center gap-2 font-medium">
                 {{ $t('subscriptionDirectUrl') }}
                 <input
@@ -393,10 +405,13 @@
         class="app-card-gap flex min-h-0 flex-1 flex-col"
       >
         <SubscriptionPreviewPanel
+          v-if="nodesVisited"
           :has-source="hasSource"
           :loading="previewing"
           :error="previewErrorMessage"
           :preview="preview"
+          :progress="previewProgress"
+          :total-hint="urlCount"
           :overrides="overrides"
           :source="effectiveSource"
           :rename-options="effectiveRenameOptions"
@@ -404,6 +419,7 @@
           @override="handleOverride"
           @reset-overrides="overrides = {}"
           @toggle-disabled="handleToggleDisabled"
+          @retry="runPreviewNow"
         />
       </div>
     </div>
@@ -411,7 +427,14 @@
     <!-- 底栏走 DialogWrapper 的 footer 插槽(和 v0.1.317 一样):弹窗高度封顶在视口的 90%,
          内容多了只滚中间的内容区,标题栏和底栏固定不动,不会再顶到上面的页签 -->
     <template #footer>
-      <div class="flex justify-end gap-2">
+      <div class="flex items-center justify-end gap-2">
+        <!-- 保存时后端逐行推进度:写清「正在抓取 2/3」「正在保存配置」,不然只剩一个转圈 -->
+        <span
+          v-if="saving"
+          class="text-base-content/60 mr-auto truncate text-xs"
+        >
+          {{ saveProgressText }}
+        </span>
         <button
           type="button"
           class="btn btn-sm"
@@ -455,15 +478,19 @@ import type {
   OpenboxSubscriptionPreview,
   OpenboxSubscriptionUrlEntry,
   OpenboxSubscriptionUsage,
+  SubscriptionProgress,
 } from '@/api/openbox'
 import { createSubscription, fetchProfile, loginSubscription, previewSubscription, updateSubscription } from '@/api/openbox'
 import CustomDnsFields from '@/components/common/CustomDnsFields.vue'
 import DialogWrapper from '@/components/common/DialogWrapper.vue'
 import ExpandTransition from '@/components/common/ExpandTransition.vue'
+import HelpTrigger from '@/components/common/HelpTrigger.vue'
 import PasswordInput from '@/components/common/PasswordInput.vue'
 import BandwidthSettingsHelpDialog from '@/components/kernel/BandwidthSettingsHelpDialog.vue'
-import { ChevronDownIcon, InformationCircleIcon, PlusIcon, PowerIcon, TrashIcon } from '@heroicons/vue/24/outline'
+import { ChevronDownIcon, PlusIcon, PowerIcon, TrashIcon } from '@heroicons/vue/24/outline'
 import { debounce } from 'lodash'
+import { subscriptionProgressLabel } from '@/helper/subscriptionProgress'
+import { refreshServiceStatus } from '@/composables/kernelService'
 import { createDnsDraft, dnsDraftError, dnsDraftValue } from '@/helper/customDns'
 import { showNotification } from '@/helper/notification'
 import { prettyBytesHelper } from '@/helper/utils'
@@ -510,6 +537,12 @@ const tabs: { key: DialogTab; label: string }[] = [
   { key: 'nodes', label: 'subscriptionTabNodes' },
 ]
 const activeTab = ref<DialogTab>('source')
+// 预览面板等第一次切到「节点」分区才挂载(上游 otSecondaryCacheView337xj):它挂载时会把
+// 一次性的「跳过了哪些节点」提示弹出来,提前挂载就会在用户还没看节点时先弹。
+const nodesVisited = ref(false)
+watch(activeTab, (tab) => {
+  if (tab === 'nodes') nodesVisited.value = true
+})
 
 // 初始值直接从 props 取,不能只靠 resetForm():编辑弹窗是 v-if 挂载的,挂载时
 // isOpen 已经是 true,而 watch(isOpen) 不是 immediate —— 它一次都不会触发,字段
@@ -550,8 +583,12 @@ const loginPasswordFresh = ref(false)
 const account = ref<OpenboxSubscriptionAccount | null>(props.subscription?.account || null)
 const usage = ref<OpenboxSubscriptionUsage | null>(props.subscription?.usage || null)
 const loggingIn = ref(false)
+// 直连开关是点一下就存的,存的过程中别让「获取」再发一次登录(上游 canLogin 里的 !saving)
+const directSaving = ref(false)
 let loginSeq = 0
-const canLogin = computed(() => Boolean(loginForm.url.trim() && loginForm.username.trim() && loginForm.password))
+const canLogin = computed(
+  () => !directSaving.value && Boolean(loginForm.url.trim() && loginForm.username.trim() && loginForm.password),
+)
 
 const accountRows = computed(() => {
   const acc = account.value
@@ -629,21 +666,44 @@ const autoUpdateInterval = computed({
 // 带宽定期检查:开关跟着订阅存(bandwidthCheck);周期和单次上限是后端统一设置,这里只读来显示
 const bandwidthCheck = ref(props.subscription?.bandwidthCheck === true)
 
-// 订阅链接直连 / 节点直连:默认开;关了就不把这条订阅的链接主机 / 节点服务器地址加进直连。
-// 编辑已有订阅时点一下就存(失败了开关弹回去);新建时只记在这里,跟着保存一起提交。
+// 官网直连 / 订阅链接直连 / 节点直连:默认都开;关了就不把这条订阅的官网地址 / 链接主机 / 节点服务器地址
+// 加进直连。编辑已有订阅时点一下就存(失败了开关弹回去);新建时只记在这里,跟着保存一起提交。
+// 官网直连是上游 v0.1.509 的开关,只在登录来源显示(订阅链接 / 粘贴两种来源没有站点账号)。
+const directWebsite = ref(props.subscription?.directWebsite !== false)
 const directSubscription = ref(props.subscription?.directSubscription !== false)
 const directNodes = ref(props.subscription?.directNodes !== false)
-const directSaving = ref(false)
-const setDirect = async (key: 'directSubscription' | 'directNodes', value: boolean) => {
-  const target = key === 'directSubscription' ? directSubscription : directNodes
+type DirectKey = 'directWebsite' | 'directSubscription' | 'directNodes'
+const setDirect = async (key: DirectKey, value: boolean) => {
+  const refs = { directWebsite, directSubscription, directNodes }
+  const target = refs[key]
   const previous = target.value
   target.value = value
   const sub = props.subscription
   if (!sub) return
   directSaving.value = true
   try {
-    await updateSubscription(sub.id, { [key]: value })
+    const res = await updateSubscription(sub.id, { [key]: value })
     emit('refresh')
+    // 存下去之后内核用上没有:上游 v0.1.509 的三档提示 ——
+    // 需要重启内核 = warning;内核热更新没成功 = warning 带原因;只落在档案里(内核没跑 / 还没部署) = 已保存;其余 = 已生效。
+    const applied = res.applied
+    const skipped = applied?.skipped === 'not-running' || applied?.skipped === 'not-deployed'
+    if (applied?.pendingRestart?.pending) {
+      showNotification({ key: 'subscription-direct-toggle', content: 'subscriptionSavedRestartRequired', type: 'alert-warning' })
+      // 「待重启」要马上出现在右上角,不等轮询(上游同一个分支里也是立刻重取一次服务状态)
+      void refreshServiceStatus().catch(() => {})
+    } else if (applied && applied.ok === false && applied.message) {
+      showNotification({
+        key: 'subscription-direct-toggle',
+        content: 'subscriptionDirectApplyFailed',
+        type: 'alert-warning',
+        params: { message: applied.message },
+      })
+    } else if (skipped) {
+      showNotification({ key: 'subscription-direct-toggle', content: 'subscriptionDirectSaved', type: 'alert-success', timeout: 2200 })
+    } else {
+      showNotification({ key: 'subscription-direct-toggle', content: 'subscriptionDirectApplied', type: 'alert-success', timeout: 2200 })
+    }
   } catch (error) {
     target.value = previous
     showNotification({
@@ -670,6 +730,31 @@ watch(nodeDnsError, (error) => {
 })
 // 实际发出去的值:地址留空或校验没过就是 null(服务端存成没有)
 const effectiveNodeDns = computed<{ url: string; bootstrap?: string } | null>(() => dnsDraftValue(nodeDnsDraft))
+
+// 预览 / 登录把订阅原文 dns 段里的解析器(上游 detectedNodeDns)带回来时,自动填进上面的输入框。
+// autoDnsSnapshot 记的是「上一次自动填进去的值」:靠它判断用户后来有没有动过,以及保存时该不该带
+// nodeDnsAuto(带上 = 这份是自动填的,下次预览还可以覆盖)。
+const autoDnsSnapshot = ref('')
+const currentDnsJson = () => JSON.stringify(effectiveNodeDns.value ?? null)
+
+const maybeFillDetectedNodeDns = async (detected?: { url?: string; bootstrap?: string } | null) => {
+  if (!detected?.url) return
+  const sub = props.subscription
+  // 记录里明确是手填的(auto 为 false)且已经有值:一个字都不动
+  if (sub && sub.nodeDnsAuto === false && sub.nodeDns?.url) return
+  const current = currentDnsJson()
+  if (autoDnsSnapshot.value) {
+    // 自动填过:值变了说明用户自己改过,不再覆盖
+    if (current !== autoDnsSnapshot.value) return
+  } else if (current !== 'null' && !sub?.nodeDnsAuto) {
+    // 还没自动填过但已经有值,又不是记录里自动填的:那是用户手填的
+    return
+  }
+  Object.assign(nodeDnsDraft, createDnsDraft(detected))
+  nodeDnsOpen.value = true
+  await nextTick()
+  autoDnsSnapshot.value = currentDnsJson()
+}
 
 const renameEditor = ref<InstanceType<typeof RenameRulesEditor> | null>(null)
 const renameOptions = ref<OpenboxRenameOptions>({})
@@ -704,7 +789,12 @@ const effectiveRenameOptions = computed<OpenboxRenameOptions>(() => ({
 const preview = ref<OpenboxSubscriptionPreview | null>(null)
 const previewing = ref(false)
 const previewErrorMessage = ref('')
+const previewProgress = ref<SubscriptionProgress | null>(null)
+const saveProgress = ref<SubscriptionProgress | null>(null)
 const saving = ref(false)
+// 多链接抓取时前端知道条数,后端没带 total 也能按它算「第几条 / 共几条」
+const urlCount = computed(() => urlEntries.value.filter(({ url }) => url.trim()).length)
+const saveProgressText = computed(() => subscriptionProgressLabel(t, 'save', saveProgress.value, urlCount.value))
 
 // content (when the paste-mode textarea is non-empty) wins over url — mirrors
 // server/api/subscriptions.mjs's resolveNodes priority, so what's shown in the preview panel is
@@ -733,7 +823,27 @@ const effectiveSource = computed<{ urlEntries?: OpenboxSubscriptionUrlEntry[]; d
 })
 const hasSource = computed(() => effectiveSource.value !== null)
 
-const canSave = computed(() => hasSource.value && !previewing.value && !loggingIn.value && !nodeDnsError.value)
+// 编辑时「来源一点没动」——这时保存不必再把地址 / 粘贴内容 / loginId 发一遍:
+// 服务端看到这些字段会重新拉一次订阅,登录来源还会去解析会话(进程重启过就报
+// 「登录已失效」,明明只是改个名字)。上游 asPrimaryPoolV1js4 保存前也是这么判的。
+const sourceUnchanged = computed(() => {
+  const sub = props.subscription
+  if (!sub) return false
+  if (sourceMode.value !== initialSourceMode()) return false
+  if (sourceMode.value === 'login') {
+    return Boolean(loginId.value) && loginId.value === sub.account?.id && !loginForm.password
+  }
+  if (sourceMode.value === 'paste') return content.value.trim() === (sub.content || '').trim()
+  const clean = (list: OpenboxSubscriptionUrlEntry[]) =>
+    JSON.stringify(list.map(({ url, enabled }) => ({ url: url.trim(), enabled })).filter(({ url }) => url))
+  return clean(urlEntries.value) === clean(initialUrls())
+})
+
+// 订阅 DNS 解析填错不在这里拦:上游是允许点保存的,点了才跳到来源分区把出错的那段展开
+// (见 handleSave),这样「为什么不能存」有话说,而不是一个灰掉的按钮。
+const canSave = computed(
+  () => hasSource.value && !previewing.value && !loggingIn.value && !directSaving.value,
+)
 
 // Monotonic guard against out-of-order responses: a slow preview call for stale input must
 // never clobber a newer one that resolved first.
@@ -746,21 +856,41 @@ const runPreviewNow = async () => {
   const seq = ++previewSeq
   previewing.value = true
   previewErrorMessage.value = ''
+  previewProgress.value = null
 
   try {
-    const result = await previewSubscription({ ...src, renameOptions: effectiveRenameOptions.value })
+    const result = await previewSubscription({
+      ...src,
+      // 预览和保存用同一份直连设置(上游 zRecordForLazyWfm);粘贴来源没有链接。官网直连只有登录来源有
+      ...(sourceMode.value !== 'paste' ? { directSubscription: directSubscription.value } : {}),
+      ...(sourceMode.value === 'login' ? { directWebsite: directWebsite.value } : {}),
+      renameOptions: effectiveRenameOptions.value,
+    }, {
+      onProgress: (progress) => {
+        if (seq === previewSeq) previewProgress.value = progress
+      },
+    })
     if (seq !== previewSeq) return
     preview.value = result
+    // 账号信息跟着预览一起回来,但「密码已存在服务端」只认真正登录过的那一次
+    // (上游只把 loginPasswordFresh 放在登录成功里置位):否则占位符会说谎,
+    // 定期更新那道「要自动登录就必须有密码」的闸也会被放行。
     if (result.account) {
       account.value = result.account
       usage.value = result.usage || null
-      loginPasswordFresh.value = true
     }
+    await maybeFillDetectedNodeDns(result.detectedNodeDns)
   } catch (error) {
     if (seq !== previewSeq) return
+    const message = error instanceof Error ? error.message : String(error)
     preview.value = null
-    previewErrorMessage.value = t('subscriptionPreviewFailed', {
-      message: error instanceof Error ? error.message : String(error),
+    previewErrorMessage.value = t('subscriptionPreviewFailed', { message })
+    // 上游把预览失败弹成通知(zeMutableRegistryV2qa5 的 catch);面板里那条常驻提示也留着,
+    // 免得提示一闪而过、用户对着报错改地址时没有对照。
+    showNotification({
+      content: 'subscriptionPreviewFailed',
+      type: 'alert-error',
+      params: { message },
     })
   } finally {
     if (seq === previewSeq) previewing.value = false
@@ -788,16 +918,24 @@ watch(
   { deep: true },
 )
 
-const handleLogin = async () => {
-  if (!canLogin.value || loggingIn.value) return
+// 真正发一次登录:成功就把 loginId / 账号 / 预览写回表单,失败原样抛出,由调用方决定怎么提示。
+// 两处用它:点「获取」,以及「改了密码直接保存」时先补一次登录(上游 asPrimaryPoolV1js4 里的
+// cVectorForSparseKxp 分支)——后者不能弹「登录失败」,那一步在用户看来是保存。
+const runLogin = async () => {
   const seq = ++loginSeq
-  const rules = JSON.stringify(effectiveRenameOptions.value)
-  const prefixName = effectiveName.value
   loggingIn.value = true
   loginId.value = ''
   try {
-    const result = await loginSubscription({ ...loginForm, name: effectiveName.value, renameOptions: effectiveRenameOptions.value })
-    if (seq !== loginSeq || !isOpen.value) return
+    const result = await loginSubscription({
+      ...loginForm,
+      // 登录一并把两个直连开关带给服务端(上游把 directSubscription / directWebsite 都放在登录入参里),
+      // 服务端存账号时记住它们,后面保存订阅时沿用
+      directSubscription: directSubscription.value,
+      ...(sourceMode.value === 'login' ? { directWebsite: directWebsite.value } : {}),
+      name: effectiveName.value,
+      renameOptions: effectiveRenameOptions.value,
+    })
+    if (seq !== loginSeq || !isOpen.value) return null
     loginId.value = result.loginId
     account.value = result.account
     usage.value = result.usage || null
@@ -805,6 +943,25 @@ const handleLogin = async () => {
     loginForm.password = ''
     preview.value = result
     previewErrorMessage.value = ''
+    // 登录拿到的一定是新站点的数据,原文 dns 段的解析器可以放心预填(上游第三个参数传 true)
+    await maybeFillDetectedNodeDns(result.detectedNodeDns)
+    return result
+  } catch (error) {
+    // 表单已经又改过 / 又登过一次:这次的结果作废,别把错误弹到新状态上
+    if (seq !== loginSeq) return null
+    throw error
+  } finally {
+    if (seq === loginSeq) loggingIn.value = false
+  }
+}
+
+const handleLogin = async () => {
+  if (!canLogin.value || loggingIn.value) return
+  const rules = JSON.stringify(effectiveRenameOptions.value)
+  const prefixName = effectiveName.value
+  try {
+    const result = await runLogin()
+    if (!result) return
     await nextTick()
     // 登录返回的就是预览;等待期间规则和名字没动过,就不必再预览一次
     if (rules === JSON.stringify(effectiveRenameOptions.value) && prefixName === effectiveName.value) debouncedPreview.cancel()
@@ -814,15 +971,13 @@ const handleLogin = async () => {
       params: { count: String(result.nodes.length) },
     })
   } catch (error) {
-    if (seq === loginSeq && isOpen.value) {
+    if (isOpen.value) {
       showNotification({
         content: 'subscriptionLoginFailed',
         type: 'alert-error',
         params: { message: error instanceof Error ? error.message : String(error) },
       })
     }
-  } finally {
-    if (seq === loginSeq) loggingIn.value = false
   }
 }
 
@@ -830,9 +985,11 @@ const resetForm = () => {
   debouncedPreview.cancel()
   previewSeq += 1
   activeTab.value = 'source'
+  nodesVisited.value = false
   // 编辑模式下用现存值预填;新建时清空
   name.value = props.subscription?.name ?? ''
   urlEntries.value = initialUrls()
+  directWebsite.value = props.subscription?.directWebsite !== false
   directSubscription.value = props.subscription?.directSubscription !== false
   directNodes.value = props.subscription?.directNodes !== false
   directSaving.value = false
@@ -841,6 +998,8 @@ const resetForm = () => {
   bandwidthHelpOpen.value = false
   loginPasswordFresh.value = false
   Object.assign(nodeDnsDraft, createDnsDraft(props.subscription?.nodeDns))
+  // 表单重置后,「上次自动填的值」也跟着归零,否则第一次预览会误判成用户改过
+  autoDnsSnapshot.value = ''
   content.value = props.subscription?.content ?? ''
   overrides.value = { ...(props.subscription?.renameOptions?.overrides || {}) }
   disabledTags.value = [...(props.subscription?.renameOptions?.disabled || [])]
@@ -896,6 +1055,14 @@ const loginPasswordStored = computed(
 const handleSave = async () => {
   if (saving.value || !canSave.value) return
 
+  // 订阅 DNS 解析填了不合格的地址:跳到来源分区、展开、把错误原文弹出来(上游 asPrimaryPoolV1js4 开头)
+  if (nodeDnsError.value) {
+    activeTab.value = 'source'
+    nodeDnsOpen.value = true
+    showNotification({ content: nodeDnsError.value, type: 'alert-error' })
+    return
+  }
+
   if (
     sourceMode.value === 'login' &&
     autoUpdate.value.enabled &&
@@ -909,29 +1076,49 @@ const handleSave = async () => {
   }
 
   saving.value = true
+  saveProgress.value = null
 
   try {
     // 规则编辑器里「打了字但没回车」的关键词先收进标签再取快照
     const committed = renameEditor.value?.commitAll()
     if (committed) renameOptions.value = committed
-    // 保存哪一路由当前模式决定,和预览用的是同一个来源
+    // 登录来源改了密码却没点「获取」:先补一次登录,拿到新的 loginId 再存
+    // (上游 cVectorForSparseKxp;失败走下面的保存失败提示,这一步在用户看来就是保存)
+    if (sourceMode.value === 'login' && canLogin.value && loginForm.password) {
+      // 这次登录作废(表单又改过 / 弹窗已关)就别往下走,免得存成「来源没动」
+      if (!(await runLogin())) return
+    }
+    // 保存哪一路由当前模式决定,和预览用的是同一个来源;编辑时来源没动过就不发,
+    // 让服务端沿用记录里的(见 sourceUnchanged)
     const payload = {
-      ...(effectiveSource.value || {}),
+      ...(sourceUnchanged.value ? {} : (effectiveSource.value || {})),
       name: effectiveName.value,
       renameOptions: effectiveRenameOptions.value,
       // 粘贴来的订阅没有地址可回源,计划一律关
       autoUpdate: sourceMode.value !== 'paste' ? autoUpdate.value : { enabled: false, days: 1, hour: 4 },
       // 地址留空或没通过校验 = 不用专用解析器(服务端存成没有);「订阅」「节点」两种来源都能配
       nodeDns: effectiveNodeDns.value,
+      // 值还是预览时自动填的那个就标上 auto(上游 nodeDnsAuto):下次预览还能覆盖;
+      // 用户改过一个字就按手填存,以后不再被检测值盖掉
+      ...(autoDnsSnapshot.value && currentDnsJson() === autoDnsSnapshot.value ? { nodeDnsAuto: true } : {}),
       bandwidthCheck: bandwidthCheck.value,
-      // 粘贴来的订阅没有链接,不带这两个开关
+      // 粘贴来的订阅没有链接,不带这两个开关;官网直连只有登录来源有(没有账号就没有官网地址)
       ...(sourceMode.value !== 'paste'
         ? { directSubscription: directSubscription.value, directNodes: directNodes.value }
         : {}),
+      ...(sourceMode.value === 'login' ? { directWebsite: directWebsite.value } : {}),
     }
     const res = props.subscription
-      ? await updateSubscription(props.subscription.id, payload)
-      : await createSubscription(payload)
+      ? await updateSubscription(props.subscription.id, payload, {
+          onProgress: (progress) => {
+            saveProgress.value = progress
+          },
+        })
+      : await createSubscription(payload, {
+          onProgress: (progress) => {
+            saveProgress.value = progress
+          },
+        })
     emit('saved')
     isOpen.value = false
     notifySubscriptionSaved(res.changed, 'saved', res.skipped, res.applied)

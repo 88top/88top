@@ -24,6 +24,17 @@ type fakeSet struct {
 type fakeSets struct {
 	m     map[string]fakeSet
 	calls []string
+	// flips 是热切换开关状态(实现 FlipFlags):"" / 没有这个 tag = 不知道。
+	flips map[string]bool
+}
+
+// FlipFlagOn 实现 FlipFlags:开关 file 内容说开 / 关。flips 为 nil 时回 ok=false(不知道)。
+func (f *fakeSets) FlipFlagOn(_ context.Context, tag string) (bool, bool) {
+	if f.flips == nil {
+		return false, false
+	}
+	on, ok := f.flips[tag]
+	return on, ok
 }
 
 func (f *fakeSets) Match(_ context.Context, tag, d string) (bool, error) {
@@ -146,13 +157,14 @@ func TestDecideDomainTargets(t *testing.T) {
 		wantOutbound string
 		wantAssumed  []int
 	}{
-		// 前面的 IP 条件 / 端口 / 来源条件对域名判断不了,按不满足处理并记成前提;站点集 openai 命中
-		{"站点集命中", "chat.openai.com", 8, "AI", []int{3, 4, 5, 6, 7}},
+		// 手写的 IP 条件(防回环 reject、私网直连)没有目的地址时按「不命中」算,不记前提;靠规则集按 IP 判的
+		// (节点站点直连)和要来源的(终端分流)才记前提;站点集 openai 命中
+		{"站点集命中", "chat.openai.com", 8, "AI", []int{6, 7}},
 		// geoip-cn 那份带「没有域名」的前提,域名连接不适用,所以不进前提;geosite-cn 命中
-		{"国内站点", "www.baidu.com", 10, "国内直连", []int{3, 4, 5, 6, 7}},
-		{"大小写和末尾点", "WWW.Baidu.COM.", 10, "国内直连", []int{3, 4, 5, 6, 7}},
-		{"没有命中走兜底", "unknown.example", -1, "其他", []int{3, 4, 5, 6, 7}},
-		{"节点站点直连", "x.airport.example", 6, "direct", []int{3, 4, 5}},
+		{"国内站点", "www.baidu.com", 10, "国内直连", []int{6, 7}},
+		{"大小写和末尾点", "WWW.Baidu.COM.", 10, "国内直连", []int{6, 7}},
+		{"没有命中走兜底", "unknown.example", -1, "其他", []int{6, 7}},
+		{"节点站点直连", "x.airport.example", 6, "direct", []int{}},
 	}
 	for _, c := range cases {
 		d := Decide(context.Background(), v, defaultSets(), domain(c.target))
@@ -169,11 +181,13 @@ func TestDecideAssumptionContent(t *testing.T) {
 		action string
 		out    string
 	}{
-		3: {[]string{NeedDestIP}, "reject", ""},
-		4: {[]string{NeedDestIP}, "route", "direct"},
-		5: {[]string{NeedPort}, "route", "direct"},
-		6: {[]string{NeedDestIP}, "route", "direct"},
-		7: {[]string{NeedSourceIP}, "route", "hk-01"},
+		// action 只在规则自己写了 action 时才有(上游 v0.1.511 的前提条目里没有 action 键时不写):
+		// 这两条规则都没写 action,所以是空串。
+		6: {[]string{NeedDestIP}, "", "direct"},
+		7: {[]string{NeedSourceIP}, "", "hk-01"},
+	}
+	if len(d.Assumed) != len(want) {
+		t.Fatalf("前提条数不对: %+v", d.Assumed)
 	}
 	for _, a := range d.Assumed {
 		w := want[a.Index]
@@ -198,13 +212,14 @@ func TestDecideIPTargets(t *testing.T) {
 		wantOutbound string
 		wantAssumed  []int
 	}{
-		{"私网", "192.168.1.8", 4, "route", "direct", nil},
+		// action 只在规则自己写了 action 时才给(上游 v0.1.511 的 matched 里没有这个键),这几条规则都没写
+		{"私网", "192.168.1.8", 4, "", "direct", nil},
 		{"内核 fake-ip 段:防回环拒绝", "198.19.0.5", 3, "reject", "", nil},
 		// 端口、来源判断不了;按 IP 判的 geoip-cn(带「没有域名」前提,IP 连接适用)命中
-		{"国内 IP", "8.8.8.8", 9, "route", "国内直连", []int{5, 7}},
-		{"节点服务器的 IP", "203.0.113.9", 6, "route", "direct", []int{5}},
-		{"没有命中走兜底", "1.1.1.1", -1, "route", "其他", []int{5, 7}},
-		{"IPv4 映射地址按 IPv4 比", "::ffff:192.168.1.8", 4, "route", "direct", nil},
+		{"国内 IP", "8.8.8.8", 9, "", "国内直连", []int{7}},
+		{"节点服务器的 IP", "203.0.113.9", 6, "", "direct", []int{}},
+		{"没有命中走兜底", "1.1.1.1", -1, "", "其他", []int{7}},
+		{"IPv4 映射地址按 IPv4 比", "::ffff:192.168.1.8", 4, "", "direct", nil},
 	}
 	for _, c := range cases {
 		d := Decide(context.Background(), v, defaultSets(), ip(c.target))
@@ -260,14 +275,20 @@ func TestDecideRuleSetProblemsStopThePrediction(t *testing.T) {
 	}
 }
 
-func TestDecideNoMismatchWhenAnEarlierConditionFails(t *testing.T) {
-	// 一条规则里别的条件已经确定不满足时,规则集再读不出来也不影响结论
+func TestDecideRuleSetCheckedWhenAddressConditionsMiss(t *testing.T) {
+	// 目的条件(domain 组 / ip_cidr / ip_is_private / rule_set)之间是「或」:域名条件没对上时规则集照样要查,
+	// 读不出来就是没能检查(上游 v0.1.511:destMatch 没对上才查规则集,查不动就报 rule #N 的错)。
 	v := view(t, `{"route":{"final":"F","rules":[
 	  {"domain_suffix":["a.com"],"rule_set":["broken"],"outbound":"X"},
 	  {"domain_suffix":["b.com"],"outbound":"Y"}]}}`)
 	s := &fakeSets{m: map[string]fakeSet{"broken": {err: errors.New("坏了")}}}
 	d := Decide(context.Background(), v, s, domain("b.com"))
-	if d.MatchError != "" || d.Outbound != "Y" || idx(d) != 1 {
+	if d.MatchError == "" || d.Index != nil {
+		t.Fatalf("%+v", d)
+	}
+	// 规则集读得出来、只是没对上:接着往下走
+	s = &fakeSets{m: map[string]fakeSet{"broken": {}}}
+	if d = Decide(context.Background(), v, s, domain("b.com")); d.MatchError != "" || d.Outbound != "Y" || idx(d) != 1 {
 		t.Fatalf("%+v", d)
 	}
 }
@@ -314,11 +335,53 @@ func TestDecideDefiniteNoBeatsUnknown(t *testing.T) {
 
 func TestDecideNeedsAreSortedAndDeduped(t *testing.T) {
 	v := view(t, `{"route":{"final":"F","rules":[
-	  {"source_ip_cidr":["10.0.0.1/32"],"source_mac_address":["aa:bb:cc:dd:ee:ff"],"port":[1],"port_range":["10:20"],"network":"udp","ip_version":6,"ip_is_private":true,"outbound":"X"}]}}`)
+	  {"source_ip_cidr":["10.0.0.1/32"],"source_mac_address":["aa:bb:cc:dd:ee:ff"],"port":[1],"port_range":["10:20"],"network":"tcp","ip_version":6,"outbound":"X"}]}}`)
 	d := Decide(context.Background(), v, &fakeSets{}, domain("a.com"))
-	want := []string{NeedSourceIP, NeedSourceMAC, NeedPort, NeedDestIP, NeedIPVersion}
+	want := []string{NeedIPVersion, NeedSourceIP, NeedSourceMAC, NeedPort}
 	if len(d.Assumed) != 1 || !reflect.DeepEqual(d.Assumed[0].Needs, want) {
 		t.Fatalf("%+v", d.Assumed)
+	}
+}
+
+// 手写的 ip_cidr / ip_is_private 在没有目的地址时按「不命中」算,不记成「缺目标 IP」的前提:
+// 上游 v0.1.462 的 api/penetration.mjs 注释写明「每次解析不到都把它们列成前提只会淹掉真正有用的那条」,
+// v0.1.511 真机上查不出来的域名前提是 0 条。
+func TestDecideHandwrittenIPConditionsWithoutDestAreNotAssumed(t *testing.T) {
+	v := view(t, `{"route":{"final":"F","rules":[
+	  {"ip_cidr":["203.0.113.0/24"],"outbound":"A"},
+	  {"ip_is_private":true,"outbound":"B"},
+	  {"ip_version":6,"outbound":"C"},
+	  {"rule_set":["only-ip"],"outbound":"D"}]}}`)
+	s := &fakeSets{m: map[string]fakeSet{"only-ip": {cidrs: []string{"8.8.8.0/24"}}}}
+	d := Decide(context.Background(), v, s, domain("a.com"))
+	// 前两条整条不命中、不进前提;后两条(靠规则集按 IP 判 / 要地址族)才记前提
+	if got := assumedIdx(d); !reflect.DeepEqual(got, []int{2, 3}) {
+		t.Fatalf("assumed=%v", got)
+	}
+	if d.Outbound != "F" || d.Index != nil {
+		t.Fatalf("%+v", d)
+	}
+}
+
+// 只管 UDP 的规则和推算的这条 TCP 连接无关:整条跳过,不记前提(上游 api/penetration.mjs 同样跳过)。
+// 以前把它记成「缺端口」前提,是「规则匹配」那一步前提数量比上游多几条的原因之一。
+func TestDecideSkipsUDPOnlyRules(t *testing.T) {
+	v := view(t, `{"route":{"final":"F","rules":[
+	  {"network":"udp","port":[443],"action":"reject"},
+	  {"network":["tcp","udp"],"port":[443],"outbound":"Y"},
+	  {"network":"tcp","port":[443],"outbound":"Z"}]}}`)
+	d := Decide(context.Background(), v, &fakeSets{}, domain("a.com"))
+	// 第 0 条整条跳过;第 1、2 条都管 TCP,只是缺端口
+	if got := assumedIdx(d); !reflect.DeepEqual(got, []int{1, 2}) {
+		t.Fatalf("assumed=%v", got)
+	}
+	// source_port 上游一律当满足(推算的是终端自己随机选的源端口),不记前提
+	v = view(t, `{"route":{"final":"F","rules":[
+	  {"source_port":[1234],"outbound":"A"},
+	  {"source_port_range":["1000:2000"],"outbound":"B"}]}}`)
+	d = Decide(context.Background(), v, &fakeSets{}, domain("a.com"))
+	if d.Outbound != "A" || idx(d) != 0 {
+		t.Fatalf("source_port 该当满足:%+v", d)
 	}
 }
 
@@ -388,4 +451,87 @@ func sameInts(a, b []int) bool {
 		}
 	}
 	return true
+}
+
+// 热切换开关(engine/flip.mjs):成对规则里的代理支是「站点集 + 开关 [+ 附加条件] → 动作」。
+// 开关关着的整条不参与(它此刻不会命中);开着的先展平成普通规则再判,展平后的 network 才会挡住
+// 「同条件 + UDP 443 → 拒绝」那条不该管 TCP 连接的规则。
+const flipRouteJSON = `{
+ "route": {"final": "其他", "rules": [
+  {"type": "logical", "mode": "and", "rules": [
+     {"rule_set": ["geosite-gg"]}, {"rule_set": ["obflip-abc"]}, {"port": [8443]}], "outbound": "Google"},
+  {"type": "logical", "mode": "and", "rules": [
+     {"rule_set": ["geosite-gg"]}, {"rule_set": ["obflip-abc"]}, {"network": "udp", "port": [443]}], "action": "reject"},
+  {"rule_set": ["geosite-gg"]}
+ ]},
+ "outbounds": [{"tag":"Google","type":"selector"},{"tag":"其他","type":"selector"}]
+}`
+
+func TestDecideFlipRuleFlatten(t *testing.T) {
+	sets := defaultSets()
+	sets.m["geosite-gg"] = fakeSet{domains: []string{"google.com"}}
+	// 开关关:两条带开关的规则都跳过,落到兜底(规则表最后一格就是 fallback)
+	sets.flips = map[string]bool{"obflip-abc": false}
+	d := Decide(context.Background(), view(t, flipRouteJSON), sets, domain("www.google.com"))
+	if idx(d) != -1 || d.Outbound != "" && d.Outbound != "其他" || len(d.Assumed) != 0 {
+		t.Fatalf("开关关着时带开关的规则整条跳过: %+v", d)
+	}
+	// 开关开:第 1 条展平后只剩「站点集 + 端口 8443」→ 缺端口,记前提(不是「命中了」,也不是「规则集判断不了」)
+	sets.flips = map[string]bool{"obflip-abc": true}
+	d = Decide(context.Background(), view(t, flipRouteJSON), sets, domain("www.google.com"))
+	if len(d.Assumed) != 1 || d.Assumed[0].Index != 0 || !reflect.DeepEqual(d.Assumed[0].Needs, []string{NeedPort}) || d.Assumed[0].Outbound != "Google" {
+		t.Fatalf("展平后的前提不对: %+v", d.Assumed)
+	}
+	// 展平:type / mode / rules 和开关自己都去掉,其余条件保持原样
+	r := d.Assumed[0].Rule
+	if _, has := r["rules"]; has {
+		t.Fatalf("展平后不应还带子规则: %v", r)
+	}
+	if _, has := r["type"]; has {
+		t.Fatalf("展平后不应还带 logical 标记: %v", r)
+	}
+	if tags, _ := r["rule_set"].([]any); len(tags) != 1 || tags[0] != "geosite-gg" {
+		t.Fatalf("展平后应只留非开关的规则集: %v", r)
+	}
+	// 第 2 条(同条件 + UDP 443 → 拒绝)展平后 network=udp,和这条 TCP 连接无关:整条跳过,不记前提
+	for _, a := range d.Assumed {
+		if a.Index == 1 {
+			t.Fatalf("只管 UDP 的规则不该进前提: %+v", a)
+		}
+	}
+	if d.MatchError != "" {
+		t.Fatalf("开关集合不该被当成普通规则集去判: %q", d.MatchError)
+	}
+}
+
+// 开关状态不知道(没有接入 / 文件读不出来)时按关着处理,和上游 readFlipState 读不到时一致。
+func TestDecideFlipRuleUnknownStateIsOff(t *testing.T) {
+	sets := defaultSets()
+	sets.m["geosite-gg"] = fakeSet{domains: []string{"google.com"}}
+	d := Decide(context.Background(), view(t, flipRouteJSON), sets, domain("www.google.com"))
+	if len(d.Assumed) != 0 || idx(d) != -1 {
+		t.Fatalf("%+v", d)
+	}
+}
+
+// 扁平化的 noDomain 守卫 + ip_version:6 不能把 IPv4 目标翻成命中(否则 v6 reject 会误伤 1.1.1.1)。
+func TestFlattenedNoDomainGuardKeepsIPv4Out(t *testing.T) {
+	cfg := map[string]any{
+		"outbounds": []any{map[string]any{"tag": "其他", "type": "selector"}},
+		"route": map[string]any{
+			"final": "其他",
+			"rules": []any{map[string]any{
+				"action": "reject", "domain_regex": []any{"^[^:]*[a-z][^:]*$"}, "invert": true,
+				"ip_cidr": []any{"142.251.215.0/24", "74.125.250.129/24"}, "ip_version": float64(6),
+			}},
+		},
+	}
+	v, err := FromConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Decide(context.Background(), v, defaultSets(), Target{IP: netip.MustParseAddr("1.1.1.1")})
+	if d.Index != nil || d.Action == "reject" {
+		t.Fatalf("IPv4 目标不该命中 v6 reject: %+v", d)
+	}
 }

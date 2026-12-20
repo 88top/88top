@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -18,7 +19,12 @@ func needSingBox(t *testing.T) string {
 	t.Helper()
 	p, err := exec.LookPath("sing-box")
 	if err != nil {
-		t.Skip("没有 sing-box,跳过(云端 Actions 里装好后跑)")
+		// 云端 Actions 里装了 sing-box,这些用例必须真跑:缺依赖时跳过就等于「绿勾但没测」。
+		// 2026-12-07 为此在 CI 里设 REQUIRE_SINGBOX=1,让缺依赖直接红。
+		if os.Getenv("REQUIRE_SINGBOX") != "" {
+			t.Fatalf("没有 sing-box,而 REQUIRE_SINGBOX 已设置:云端跑测试时缺依赖必须红,不能跳: %v", err)
+		}
+		t.Skip("没有 sing-box,跳过(设 REQUIRE_SINGBOX=1 可让缺依赖直接失败)")
 	}
 	return p
 }
@@ -271,5 +277,23 @@ func TestCapture(t *testing.T) {
 	b, _ := json.Marshal(res[0])
 	if strings.Contains(string(b), "Testland") || strings.Contains(string(b), "json") {
 		t.Fatalf("正文和地址不进 JSON: %s", b)
+	}
+}
+
+// 期望状态码:与面板里的 expectedStatus 同一写法(区间 / 单选 / 多段);空按 2xx。
+func TestStatusAllowed(t *testing.T) {
+	cases := []struct {
+		code int
+		spec string
+		want bool
+	}{
+		{204, "", true}, {404, "", false}, {200, "200-399", true}, {399, "200-399", true},
+		{404, "200-399", false}, {204, "204", true}, {200, "204", false},
+		{204, "200/204", true}, {301, "200/204", false}, {0, "x", false},
+	}
+	for _, c := range cases {
+		if got := statusAllowed(c.code, c.spec); got != c.want {
+			t.Fatalf("statusAllowed(%d,%q)=%v want %v", c.code, c.spec, got, c.want)
+		}
 	}
 }

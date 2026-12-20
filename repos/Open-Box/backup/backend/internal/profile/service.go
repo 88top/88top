@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/bandwidth"
 	"github.com/timeflysoon/Open-Box/backend/internal/clientapp"
@@ -12,6 +13,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/scoreweights"
 	"github.com/timeflysoon/Open-Box/backend/internal/shareservers"
 	"github.com/timeflysoon/Open-Box/backend/internal/store"
+	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 )
 
 const storeName = "profile"
@@ -37,6 +39,30 @@ type Service struct {
 	st   *store.Store
 	core Core // 可为 nil
 	log  *slog.Logger
+
+	nameGuard    func(ctx context.Context, next map[string]any) error
+	reservedFunc func(ctx context.Context) ([]string, error)
+}
+
+// SetNameGuard 设置保存前的出站名冲突检查。为空时不检查(测试/没有订阅服务的场景)。
+func (s *Service) SetNameGuard(fn func(ctx context.Context, next map[string]any) error) {
+	s.nameGuard = fn
+}
+
+// SetReservedNames 设置站点集不能用的名字来源(节点组与内置出站名,含 dnsmasq)。
+func (s *Service) SetReservedNames(fn func(ctx context.Context) ([]string, error)) {
+	s.reservedFunc = fn
+}
+
+func (s *Service) reservedFor(ctx context.Context) []string {
+	if s.reservedFunc == nil {
+		return nil
+	}
+	ns, err := s.reservedFunc(ctx)
+	if err != nil {
+		return nil
+	}
+	return ns
 }
 
 // New 创建服务。c 可以为 nil(核心不可用时,旧路由迁移被跳过,默认节点组接口返回 ErrCoreUnavailable)。
@@ -59,6 +85,58 @@ func hasLegacyRouting(r map[string]any) bool {
 	return false
 }
 
+// normalizePolicyDefaults 把策略默认出口的哨兵写法 proxy 规整成具体组 所有-手动(与上游 v0.1.511 一致)。
+// 哨兵只在“没有当前选择”时才起作用:main 的 effectiveOutbound 把 proxy 解析成第一个非内置成员
+// (所有-自动),511 存的是具体组(所有-手动),选择缺失时落到的组不同。规整后语义与 511 相同。
+func normalizePolicyDefaults(eff map[string]any) {
+	routing, _ := eff["routing"].(map[string]any)
+	if routing == nil {
+		return
+	}
+	list, _ := routing["policies"].([]any)
+	for _, item := range list {
+		p, _ := item.(map[string]any)
+		if p == nil {
+			continue
+		}
+		if def, _ := p["default"].(string); def == "proxy" {
+			p["default"] = "所有-手动"
+		}
+	}
+}
+
+// removedProfileKeys 是已经整体下线的档案字段。业务优选(businessPreference)整块功能拿掉了,
+// 老库里还留着那个对象:留着会让人以为功能还在,将来也可能被某个解析逻辑误用,所以读到就丢掉。
+var removedProfileKeys = []string{"businessPreference", "region", "rulesetDir", "restartOnClassFlip", "restartOnFlip", "blockQuic"}
+
+// dropRemovedKeys 从档案(调用方拥有的那份)里删掉下线字段。
+func dropRemovedKeys(eff map[string]any) {
+	for _, k := range removedProfileKeys {
+		delete(eff, k)
+	}
+}
+
+// hasRemovedKey 报告存下来的档案里还有没有下线字段(有就在下次读时顺手清掉)。
+func hasRemovedKey(stored map[string]any) bool {
+	for _, k := range removedProfileKeys {
+		if _, ok := stored[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// checkLegacyPatch 校验旧版补丁里仍保留类型约束的退役字段（restartOnFlip / restartOnClassFlip 必须是布尔；
+// 462 validateProfilePatch 同口径），随后由 dropRemovedKeys 在落库/返回前清掉。
+func checkLegacyPatch(p map[string]any) error {
+	for _, k := range []string{"restartOnFlip", "restartOnClassFlip"} {
+		if err := wantBool(p, k, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // effective 返回「默认值 + 已保存内容」合成的完整档案。
 // 已保存过 routing 时不再叠默认 routing:老档案的旧字段和默认站点集混在一起会得到错误的迁移结果。
 func effective(stored map[string]any) map[string]any {
@@ -67,7 +145,9 @@ func effective(stored map[string]any) map[string]any {
 		delete(d, "routing")
 	}
 	eff := Merge(d, stored)
+	normalizePolicyDefaults(eff)
 	renameCustomURL(eff)
+	dropRemovedKeys(eff)
 	return eff
 }
 
@@ -87,7 +167,7 @@ func renameCustomURL(eff map[string]any) {
 		next[k] = v
 	}
 	delete(next, "endpointCustomUrl")
-	if _, has := next["customUrl"]; !has {
+	if cur, has := next["customUrl"]; !has || cur == "" {
 		next["customUrl"] = old
 	}
 	eff["bandwidth"] = next
@@ -111,14 +191,38 @@ func (s *Service) migrate(ctx context.Context, eff map[string]any) bool {
 	return true
 }
 
-// Get 返回完整档案。读到旧版分流时迁移并写回。
+// fixLegacyTestURL 把「恰好等于旧版 https 默认值」的测速地址改回上游现用的 HTTP 默认
+// (对应上游 engine/test-url.mjs 的 ensureTestUrlDefaults)。返回是否改动了 eff。
+//
+// 只认两个旧默认值本身:用户自己填的地址(哪怕只是换了端口或路径)一个字都不动。
+func (s *Service) fixLegacyTestURL(eff map[string]any) bool {
+	changed := false
+	if v, ok := eff["testUrl"].(string); ok && v == legacyTestURL {
+		eff["testUrl"] = DefaultTestURL
+		changed = true
+	}
+	if v, ok := eff["directTestUrl"].(string); ok {
+		for _, old := range legacyDirectTestURLs {
+			if v == old {
+				eff["directTestUrl"] = DefaultDirectTestURL
+				changed = true
+				break
+			}
+		}
+	}
+	return changed
+}
+
+// Get 返回完整档案。读到旧版分流 / 旧版测速默认值时迁移并写回。
 func (s *Service) Get(ctx context.Context) (map[string]any, error) {
 	stored := map[string]any{}
 	if _, err := s.st.Load(storeName, &stored); err != nil {
 		return nil, fmt.Errorf("读取档案失败: %w", err)
 	}
 	eff := effective(stored)
-	if s.migrate(ctx, eff) {
+	migrated := s.migrate(ctx, eff)
+	urlFixed := s.fixLegacyTestURL(eff)
+	if migrated || urlFixed || hasRemovedKey(stored) {
 		return s.Patch(ctx, map[string]any{}) // 在锁里重新迁移并落盘
 	}
 	return eff, nil
@@ -132,7 +236,16 @@ func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]a
 	err := s.st.Update(storeName, &stored, func() error {
 		cur := effective(stored)
 		s.migrate(ctx, cur)
+		// 旧版 https 默认值改回上游现用的 HTTP 默认;用户这次显式写了测速地址就不动它。
+		_, setTest := patch["testUrl"]
+		_, setDirectTest := patch["directTestUrl"]
+		if !setTest && !setDirectTest {
+			s.fixLegacyTestURL(cur)
+		}
 		clean := prepare(cur, patch)
+		if err := checkLegacyPatch(clean); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
 		if err := normalizeClientApp(cur, clean); err != nil {
 			return &ValidationError{Msg: err.Error()}
 		}
@@ -146,11 +259,45 @@ func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]a
 			return &ValidationError{Msg: err.Error()}
 		}
 		next := Merge(cur, clean)
+		// 上游不接受 null：Merge 会把 null 删键，这里补回让 Check 与显式字段校验一致。
+		if v, ok := patch["clientRoutes"]; ok && v == nil {
+			next["clientRoutes"] = nil
+		}
+		if v, ok := patch["chainProxies"]; ok && v == nil {
+			next["chainProxies"] = nil
+		}
+		if rv, ok := patch["routing"]; ok {
+			if rv == nil {
+				next["routing"] = nil
+			} else if rm, ok := rv.(map[string]any); ok {
+				if nr, ok := next["routing"].(map[string]any); ok {
+					if c, has := rm["custom"]; has && c == nil {
+						nr["custom"] = nil
+					}
+					if pv, has := rm["policies"]; has && pv == nil {
+						nr["policies"] = nil
+					}
+				}
+			}
+		}
+		if sm, ok := next["serverInfo"].(map[string]any); ok && patch["serverInfo"] != nil {
+			for _, k := range []string{"name", "icon", "iconSvg", "region"} {
+				if _, has := sm[k]; !has {
+					sm[k] = ""
+				}
+			}
+		}
+		dropRemovedKeys(next) // 老面板/旧备份里可能还带着 businessPreference,别让它回到库里
 		if _, patched := patch["routing"]; patched {
 			s.migrate(ctx, next) // 新写入的 routing 同样可能带旧字段(例如从旧备份导入)
 		}
-		if err := Check(next); err != nil {
+		if err := CheckWithReserved(next, s.reservedFor(ctx)); err != nil {
 			return &ValidationError{Msg: err.Error()}
+		}
+		if s.nameGuard != nil && (patch["routing"] != nil || patch["chainProxies"] != nil) {
+			if err := s.nameGuard(ctx, next); err != nil {
+				return &ValidationError{Msg: err.Error()}
+			}
 		}
 		stored, result = next, next
 		return nil
@@ -198,7 +345,7 @@ func (s *Service) UpdateServer(ctx context.Context, id string, change func(serve
 			return &ValidationError{Msg: err.Error()}
 		}
 		merged := Merge(cur, clean)
-		if err := Check(merged); err != nil {
+		if err := CheckWithReserved(merged, s.reservedFor(ctx)); err != nil {
 			return &ValidationError{Msg: err.Error()}
 		}
 		stored = merged
@@ -232,7 +379,7 @@ func (s *Service) UpdatePolicies(ctx context.Context, change func(list []any) ([
 		clean := prepare(cur, map[string]any{"routing": map[string]any{"policies": next}})
 		merged := Merge(cur, clean)
 		s.migrate(ctx, merged)
-		if err := Check(merged); err != nil {
+		if err := CheckWithReserved(merged, s.reservedFor(ctx)); err != nil {
 			return &ValidationError{Msg: err.Error()}
 		}
 		stored = merged
@@ -251,20 +398,19 @@ func (s *Service) UpdatePolicies(ctx context.Context, change func(list []any) ([
 // serverInfo 是整份覆盖(传 {} = 全用默认),所以先把 cur 里的旧值摘掉,免得被深度合并留下旧字段。
 // clean 必须是 prepare 返回的副本;cur 必须是 effective 得到的副本(都可以随意改)。
 func normalizeClientApp(cur, clean map[string]any) error {
-	if v, ok := clean["shareRegions"]; ok && v != nil {
+	if v, ok := clean["shareRegions"]; ok {
 		norm, err := clientapp.NormalizeShareRegions(v)
 		if err != nil {
 			return err
 		}
 		clean["shareRegions"] = norm
 	}
-	if v, ok := clean["serverInfo"]; ok && v != nil {
+	if v, ok := clean["serverInfo"]; ok {
 		norm, err := clientapp.NormalizeServerInfo(v)
 		if err != nil {
 			return err
 		}
 		clean["serverInfo"] = norm
-		delete(cur, "serverInfo")
 	}
 	return nil
 }
@@ -273,7 +419,7 @@ func normalizeClientApp(cur, clean map[string]any) error {
 // 只在补丁带了 servers 时做:档案里已有的旧数据不会拦住不相关的保存。servers 是整份数组,合并时整体替换。
 func normalizeServers(clean map[string]any) error {
 	v, ok := clean["servers"]
-	if !ok || v == nil {
+	if !ok {
 		return nil
 	}
 	norm, err := shareservers.Normalize(v)
@@ -321,10 +467,25 @@ func keepChainSummaries(cur map[string]any, list []any) []any {
 		}
 		c := Clone(m).(map[string]any)
 		delete(c, "node")
+		for _, k := range []string{"id", "name", "link", "upstream"} {
+			if v, ok := c[k].(string); ok {
+				c[k] = strings.TrimSpace(v)
+			}
+		}
+		if _, has := c["enabled"]; !has {
+			c["enabled"] = true
+		}
 		id, _ := c["id"].(string)
 		if prev, found := old[id]; found && id != "" {
 			if prev["link"] == c["link"] && prev["node"] != nil {
 				c["node"] = prev["node"]
+			}
+		}
+		if c["node"] == nil {
+			if sm := chainNodeSummary(c["link"]); sm != nil {
+				c["node"] = sm
+			} else {
+				delete(c, "node")
 			}
 		}
 		out = append(out, c)
@@ -332,12 +493,61 @@ func keepChainSummaries(cur map[string]any, list []any) []any {
 	return out
 }
 
+// chainNodeSummary 按 link 重算链式代理的只读摘要 {type,server,port}。
+// 解析不出(或不是一个节点)时返回 nil,与原 Node 的 normalizeChainProxies 一致。
+func chainNodeSummary(raw any) any {
+	link, _ := raw.(string)
+	link = strings.TrimSpace(link)
+	if link == "" {
+		return nil
+	}
+	n, err := sub.ParseChainNode(link)
+	if err != nil || n == nil {
+		return nil
+	}
+	return map[string]any{"type": n.Type, "server": n.Server, "port": float64(n.ServerPort)}
+}
+
 // DefaultGroups 返回默认节点组(含内置直连 / 拒绝),由核心补全字段。
 func (s *Service) DefaultGroups(ctx context.Context) ([]any, error) {
 	if s.core == nil {
 		return nil, ErrCoreUnavailable
 	}
-	return s.core.NormalizeGroups(ctx, DefaultGroupsInput())
+	groups, err := s.core.NormalizeGroups(ctx, DefaultGroupsInput())
+	if err != nil {
+		return nil, err
+	}
+	return trimDefaultGroups(groups), nil
+}
+
+// /defaults/groups 的 462/511 现场返回的是 defaultGroups() 原始对象：内置直连/拒绝带
+// enabled，但「所有-自动」「所有-手动」不带 enabled/iconScale/keywordMode/testUrl/expectedStatus。
+// core normalizeGroups 会补全这些通用字段，这里按 511 默认组对象裁掉多出的规整字段。
+func trimDefaultGroups(groups []any) []any {
+	out := make([]any, 0, len(groups))
+	for _, e := range groups {
+		m, ok := e.(map[string]any)
+		if !ok {
+			out = append(out, e)
+			continue
+		}
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		switch cp["id"] {
+		case "all-auto":
+			for _, k := range []string{"enabled", "iconScale", "keywordMode", "testUrl", "expectedStatus"} {
+				delete(cp, k)
+			}
+		case "all-manual":
+			for _, k := range []string{"enabled", "iconScale", "keywordMode"} {
+				delete(cp, k)
+			}
+		}
+		out = append(out, cp)
+	}
+	return out
 }
 
 // CoreAdapter 把 *core.Client 适配成 Core。

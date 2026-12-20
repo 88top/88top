@@ -54,19 +54,21 @@ func TestDecideDomainConnectionIsNotJudgedByNoDomainIPRules(t *testing.T) {
 	}
 }
 
-// 没带 DestIP:和原来一模一样(IP 条件记成前提)。
+// 没带 DestIP:手写的 IP 条件(ip_cidr / ip_is_private)按「不命中」算,不记前提——上游 v0.1.462 的
+// api/penetration.mjs 写明「手写的 ip_cidr / ip_is_private 不这样记:每次解析不到都把它们列成前提只会淹掉
+// 真正有用的那条」,v0.1.511 同一口径(真机:查不出来的域名上游的前提是 0 条)。只有靠规则集按 IP 判的
+// (节点站点直连)和要来源 / 端口条件的才记前提。
 func TestDecideDomainWithoutDestIPUnchanged(t *testing.T) {
 	v := view(t, routeJSON)
 	d := Decide(context.Background(), v, defaultSets(), domain("nas.example"))
 	if d.Index != nil || via(d) != "" {
 		t.Fatalf("idx=%d via=%q", idx(d), via(d))
 	}
-	// 与改动前的实测一致:ip_cidr 拒绝、私网直连、NTP(要端口)、节点站点直连、终端分流(要来源)都判断不了
-	if got := assumedIdx(d); !sameInts(got, []int{3, 4, 5, 6, 7}) {
+	if got := assumedIdx(d); !sameInts(got, []int{6, 7}) {
 		t.Fatalf("前提的规则下标应与原来一致: %v", got)
 	}
 	for _, a := range d.Assumed {
-		if a.Index == 4 && strings.Join(a.Needs, ",") != NeedDestIP {
+		if a.Index == 6 && strings.Join(a.Needs, ",") != NeedDestIP {
 			t.Errorf("%+v", a)
 		}
 	}
@@ -88,22 +90,31 @@ func TestDecideDestIPVersionAndCIDR(t *testing.T) {
 	  {"ip_cidr": ["203.0.113.0/24", "2001:db8::/32"], "domain_suffix": ["cdn.example"], "outbound": "CDN"}
 	]},"outbounds":[{"tag":"V6","type":"selector"},{"tag":"CDN","type":"selector"},{"tag":"F","type":"selector"}]}`)
 	ctx := context.Background()
+	// ip_version 不是「目的条件」,不带 viaIp(上游只有 ip_is_private / 地址条件 / 规则集按地址命中才记)
 	d := Decide(ctx, v, &fakeSets{}, withDest("x.example", "2001:db8::7"))
-	if idx(d) != 0 || via(d) != "2001:db8::7" {
+	if idx(d) != 0 || via(d) != "" {
 		t.Fatalf("ip_version: %d %q", idx(d), via(d))
 	}
-	// 同一条规则里域名和 IP 条件是「且」:两个都满足才命中
+	// 同一条规则里的域名条件和 IP 条件是「或」(上游 v0.1.511 的 destMatch:域名或解析出的地址任一对上就算):
+	// 真机 .5 查 IP 目标 42.200.177.31(只有内联节点直连规则的 ip_cidr 能对上)照样命中那条规则。
 	d = Decide(ctx, v, &fakeSets{}, withDest("a.cdn.example", "203.0.113.9"))
-	if idx(d) != 1 || via(d) != "203.0.113.9" {
-		t.Fatalf("且: %d %q", idx(d), via(d))
+	if idx(d) != 1 || via(d) != "" {
+		t.Fatalf("域名对上了就不带 viaIp: %d %q", idx(d), via(d))
 	}
+	// 只有地址对上:命中,并告诉界面是按地址命中的
 	d = Decide(ctx, v, &fakeSets{}, withDest("a.other.example", "203.0.113.9"))
-	if d.Index != nil || d.Outbound != "F" {
-		t.Fatalf("域名不满足就不命中: %d %q", idx(d), d.Outbound)
+	if idx(d) != 1 || via(d) != "203.0.113.9" {
+		t.Fatalf("地址对上也命中: %d %q", idx(d), via(d))
 	}
+	// 只有域名对上:命中,不带 viaIp
 	d = Decide(ctx, v, &fakeSets{}, withDest("a.cdn.example", "198.51.100.1"))
-	if d.Index != nil {
-		t.Fatalf("地址不在网段就不命中: %d", idx(d))
+	if idx(d) != 1 || via(d) != "" {
+		t.Fatalf("域名对上就命中: %d %q", idx(d), via(d))
+	}
+	// 两个都对不上:不命中
+	d = Decide(ctx, v, &fakeSets{}, withDest("a.other.example", "198.51.100.1"))
+	if d.Index != nil || d.Outbound != "F" {
+		t.Fatalf("都对不上: %d %q", idx(d), d.Outbound)
 	}
 }
 

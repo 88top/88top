@@ -34,11 +34,11 @@ func fixed(c system.TerminalCapability) Deps {
 
 func TestCapabilityEndpoint(t *testing.T) {
 	m := 24
-	rec := serve(t, fixed(system.TerminalCapability{OK: true, Missing: []string{}, LAN: &system.TerminalLAN{Device: "br-lan", Address: "192.168.5.1", Mask: &m}}), "GET", "/api/openbox/terminal-test/capability", "")
+	rec := serve(t, fixed(system.TerminalCapability{OK: true, Missing: []string{}, LAN: &system.TerminalLAN{Device: "br-lan", Address: "192.168.5.1", Mask: &m, Up: true}}), "GET", "/api/openbox/terminal-test/capability", "")
 	if rec.Code != 200 {
 		t.Fatalf("code %d", rec.Code)
 	}
-	if rec.Header().Get("Cache-Control") == "" {
+	if rec.Header().Get("Cache-Control") != "" {
 		t.Error("应当不缓存")
 	}
 	var got map[string]any
@@ -52,7 +52,7 @@ func TestCapabilityEndpoint(t *testing.T) {
 		t.Errorf("missing 要是空数组: %v", got["missing"])
 	}
 	lan := got["lan"].(map[string]any)
-	if lan["device"] != "br-lan" || lan["address"] != "192.168.5.1" || lan["mask"] != float64(24) {
+	if lan["device"] != "br-lan" || lan["address"] != "192.168.5.1" || lan["mask"] != float64(24) || lan["up"] != true {
 		t.Errorf("lan: %v", lan)
 	}
 }
@@ -82,19 +82,25 @@ func TestNoDepsIsNotCapable(t *testing.T) {
 
 func TestMethods(t *testing.T) {
 	d := fixed(system.TerminalCapability{})
-	if rec := serve(t, d, "POST", "/api/openbox/terminal-test/capability", ""); rec.Code != http.StatusMethodNotAllowed {
+	if rec := serve(t, d, "POST", "/api/openbox/terminal-test/capability", ""); rec.Code != http.StatusNotFound {
 		t.Errorf("capability POST: %d", rec.Code)
 	}
-	if rec := serve(t, d, "GET", "/api/openbox/terminal-test", ""); rec.Code != http.StatusMethodNotAllowed {
+	if rec := serve(t, d, "GET", "/api/openbox/terminal-test", ""); rec.Code != http.StatusNotFound {
 		t.Errorf("terminal-test GET: %d", rec.Code)
 	}
 }
 
 func TestRunInputValidation(t *testing.T) {
 	d := fixed(system.TerminalCapability{OK: true, Missing: []string{}})
-	for _, body := range []string{`{}`, `{"target":""}`, `{"target":"a b"}`, `{"target":"-x"}`, `{"target":"a.com","port":70000}`, `{"target":"a.com","method":"POST"}`} {
+	for _, body := range []string{`{}`, `{"target":""}`, `{"target":"a b"}`, `{"target":"-x"}`, `{"target":"a.com","method":"POST"}`} {
 		if rec := serve(t, d, "POST", "/api/openbox/terminal-test", body); rec.Code != 400 {
 			t.Errorf("%s: %d %s", body, rec.Code, rec.Body.String())
+		}
+	}
+	// 511:端口非法不报 400，回落到默认端口
+	for _, body := range []string{`{"target":"a.com","port":70000}`, `{"target":"a.com","port":"bad"}`} {
+		if rec := serve(t, d, "POST", "/api/openbox/terminal-test", body); rec.Code == 400 {
+			t.Errorf("%s 不该 400: %d %s", body, rec.Code, rec.Body.String())
 		}
 	}
 	if rec := serve(t, d, "POST", "/api/openbox/terminal-test", `not json`); rec.Code != 400 {
@@ -162,7 +168,7 @@ func (f *fakeTerm) Ensure(_ context.Context, lan string) (system.VirtualTerminal
 	if f.ensureErr != nil {
 		return system.VirtualTerminal{}, f.ensureErr
 	}
-	return system.VirtualTerminal{Namespace: "obterm", HostIf: "obtv-h", PeerIf: "obtv-t", LANDevice: lan, MAC: "02:00:00:aa:bb:cc", Reused: f.reused}, nil
+	return system.VirtualTerminal{Namespace: "openbox-probe", HostIf: "obprobe0", PeerIf: "obprobe1", LANDevice: lan, MAC: "02:00:00:aa:bb:cc", Reused: f.reused}, nil
 }
 
 func (f *fakeTerm) PointGatewayAt(_ context.Context, _ system.VirtualTerminal, gw string) error {
@@ -239,7 +245,7 @@ func TestRunBuildsTerminalAndReturnsSource(t *testing.T) {
 		t.Errorf("Ensure 要用能力检测挑出的 LAN 口: %v", lan)
 	}
 	src, _ := got["source"].(map[string]any)
-	want := map[string]any{"kind": "virtual", "name": "obterm", "ip": "192.168.5.77", "mac": "02:00:00:aa:bb:cc", "via": "dhcp",
+	want := map[string]any{"kind": "virtual", "name": "openbox-probe", "ip": "192.168.5.77", "mac": "02:00:00:aa:bb:cc", "via": "dhcp",
 		"gateway": "192.168.5.1", "lanDevice": "br-lan", "reused": true, "dhcpMs": float64(42)}
 	for k, v := range want {
 		if src[k] != v {
@@ -277,9 +283,9 @@ func TestRunLeaseWithoutGatewayOrDNSKeepsShape(t *testing.T) {
 
 func TestRunEnsureFailureIsSetupError(t *testing.T) {
 	f := newFakeTerm()
-	f.ensureErr = errors.New("名字 obterm 已被占用,没有动它")
+	f.ensureErr = errors.New("名字 openbox-probe 已被占用,没有动它")
 	got := decode(t, serve(t, capableDeps(f), "POST", "/api/openbox/terminal-test", `{"target":"example.com"}`))
-	if got["capable"] != true || got["setupError"] != "名字 obterm 已被占用,没有动它" {
+	if got["capable"] != true || got["setupError"] != "名字 openbox-probe 已被占用,没有动它" {
 		t.Fatalf("%v", got)
 	}
 	if got["source"] != nil {
@@ -450,17 +456,21 @@ func TestNewRunRestartsIdleClock(t *testing.T) {
 // ---------- 在虚拟终端里发探测 ----------
 
 type fakeProber struct {
-	mu     sync.Mutex
-	ns     []string
-	reqs   []nsprobe.Request
-	res    nsprobe.Result
-	stderr string
-	err    error
+	mu      sync.Mutex
+	ns      []string
+	reqs    []nsprobe.Request
+	res     nsprobe.Result
+	stderr  string
+	err     error
+	onProbe func() // 探测真的开始时调一次(用来断言「先清缓存、再探测」)
 }
 
 func (f *fakeProber) Probe(_ context.Context, ns string, req nsprobe.Request) (nsprobe.Result, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onProbe != nil {
+		f.onProbe()
+	}
 	f.ns = append(f.ns, ns)
 	f.reqs = append(f.reqs, req)
 	return f.res, f.stderr, f.err
@@ -478,7 +488,7 @@ func TestRunProbesInsideTerminalAndFillsDNSAndExit(t *testing.T) {
 	d := capableDeps(f)
 	d.Prober = pr
 	got := decode(t, serve(t, d, "POST", "/api/openbox/terminal-test", `{"target":"example.com","port":443,"method":"head"}`))
-	if len(pr.ns) != 1 || pr.ns[0] != "obterm" {
+	if len(pr.ns) != 1 || pr.ns[0] != "openbox-probe" {
 		t.Fatalf("要在虚拟终端的命名空间里探测:%v", pr.ns)
 	}
 	r := pr.reqs[0]
@@ -506,11 +516,17 @@ func TestRunProbesInsideTerminalAndFillsDNSAndExit(t *testing.T) {
 	if got["probeStderr"] != "note" {
 		t.Errorf("probeStderr:%v", got["probeStderr"])
 	}
-	// 还没做的部分不带
-	for _, k := range []string{"entry", "dnsEvidence", "kernelDns", "kernel", "firstLayer", "dnsForward"} {
+	// 还没做的部分不带(entry / kernel 上游一定给,这里没接取证依赖就如实说「拿不到证据」)
+	for _, k := range []string{"dnsEvidence", "kernelDns", "firstLayer", "dnsForward"} {
 		if _, has := got[k]; has {
 			t.Errorf("不该有 %s", k)
 		}
+	}
+	if e, _ := got["entry"].(map[string]any); e == nil || e["kind"] != "unknown" || e["reason"] != "no-connection" {
+		t.Errorf("没接取证依赖时 entry 要如实说 no-connection:%v", got["entry"])
+	}
+	if k, _ := got["kernel"].(map[string]any); k == nil || k["seen"] != false {
+		t.Errorf("没接内核时 kernel 应是 seen:false:%v", got["kernel"])
 	}
 	if _, has := ex["forward"]; has {
 		t.Error("不该有 exit.forward")
@@ -519,7 +535,7 @@ func TestRunProbesInsideTerminalAndFillsDNSAndExit(t *testing.T) {
 
 func TestRunProbeIPTargetAndTCPShape(t *testing.T) {
 	f := newFakeTerm()
-	pr := &fakeProber{res: nsprobe.Result{OK: true, MS: iptr(5), ConnectMs: iptr(5), LocalPort: 5555}}
+	pr := &fakeProber{res: nsprobe.Result{OK: true, MS: iptr(5), ConnectMs: iptr(5), LocalPort: 5555, ConnectTo: "1.1.1.1"}}
 	d := capableDeps(f)
 	d.Prober = pr
 	got := decode(t, serve(t, d, "POST", "/api/openbox/terminal-test", `{"target":"1.1.1.1","method":"TCP"}`))
@@ -527,7 +543,7 @@ func TestRunProbeIPTargetAndTCPShape(t *testing.T) {
 		t.Fatalf("目标是 IP:dns 应是 {skipped:true}:%v", got["dns"])
 	}
 	ex, _ := got["exit"].(map[string]any)
-	if ex["url"] != "1.1.1.1:443" || ex["port"] != float64(443) || ex["method"] != "TCP" || ex["ok"] != true || ex["status"] != nil || ex["connectTo"] != nil {
+	if ex["url"] != "tcp://1.1.1.1:80" || ex["port"] != float64(80) || ex["method"] != "TCP" || ex["ok"] != true || ex["status"] != nil || ex["connectTo"] != "1.1.1.1" {
 		t.Fatalf("exit:%v", ex)
 	}
 	if _, has := got["probeStderr"]; has {
@@ -585,8 +601,13 @@ func TestRunSetupFailureNeverProbes(t *testing.T) {
 
 // ---- dnsForward:只在终端问的是本机 LAN 地址、且接管把握十足时才给 ----
 
-func fwdKernelAll(context.Context) *dnsforward.Result {
+func fwdKernelAll(context.Context, string) *dnsforward.Result {
 	return &dnsforward.Result{Forward: "kernel", Plan: "all", To: "127.0.0.1:7853"}
+}
+
+// 按清单转发:只有目标域名在名单里才交给内核,否则直接问上游(上游 dnsmasqForwardFor 的三态)。
+func fwdDomains(context.Context, string) *dnsforward.Result {
+	return &dnsforward.Result{Forward: "upstream", Plan: "domains", To: "127.0.0.1:7853", Suffix: ""}
 }
 
 func fwdProber(server string) *fakeProber {
@@ -599,8 +620,17 @@ func TestRunFillsDNSForwardWhenAskedLocalDnsmasq(t *testing.T) {
 	d.DNSForward = fwdKernelAll
 	got := decode(t, serve(t, d, "POST", "/api/openbox/terminal-test", `{"target":"example.com"}`))
 	f, _ := got["dnsForward"].(map[string]any)
-	if f["forward"] != "kernel" || f["plan"] != "all" || f["to"] != "127.0.0.1:7853" || f["suffix"] != nil || len(f) != 3 {
+	if f["forward"] != "kernel" || f["plan"] != "all" || f["to"] != nil || f["suffix"] != nil || len(f) != 2 {
 		t.Fatalf("dnsForward:%v", got["dnsForward"])
+	}
+	// 按清单转发:plan 是 domains,这次问的域名不在名单里 → upstream
+	d = capableDeps(newFakeTerm())
+	d.Prober = fwdProber("192.168.5.1")
+	d.DNSForward = fwdDomains
+	got = decode(t, serve(t, d, "POST", "/api/openbox/terminal-test", `{"target":"example.com"}`))
+	f, _ = got["dnsForward"].(map[string]any)
+	if f["forward"] != "upstream" || f["plan"] != "domains" || f["suffix"] != nil || f["to"] != nil {
+		t.Fatalf("按清单转发:%v", got["dnsForward"])
 	}
 }
 
@@ -615,7 +645,7 @@ func TestRunDNSForwardOmittedWhenNotSure(t *testing.T) {
 	// 拿不准(DNSForward 返回 nil)
 	d = capableDeps(newFakeTerm())
 	d.Prober = fwdProber("192.168.5.1")
-	d.DNSForward = func(context.Context) *dnsforward.Result { return nil }
+	d.DNSForward = func(context.Context, string) *dnsforward.Result { return nil }
 	if _, has := decode(t, serve(t, d, "POST", "/api/openbox/terminal-test", `{"target":"example.com"}`))["dnsForward"]; has {
 		t.Error("拿不准不该带 dnsForward")
 	}
@@ -788,9 +818,12 @@ func TestRunOverridesGatewayAndDNSWhenDHCPGatewayIsNotThisDevice(t *testing.T) {
 	d.Prober = p
 	got := decode(t, serve(t, d, "POST", "/api/openbox/terminal-test", `{"target":"1.1.1.1"}`))
 	src := got["source"].(map[string]any)
+	// override 记的是 DHCP 原来给的(网关 + DNS),source.gateway / source.dns 是改指之后的
 	ov, _ := src["override"].(map[string]any)
+	ovDns, _ := ov["dns"].([]any)
 	dns, _ := src["dns"].([]any)
-	if ov["gateway"] != "192.168.5.1" || len(ov) != 1 || src["gateway"] != "192.168.5.1" || len(dns) != 1 || dns[0] != "192.168.5.1" {
+	if ov["gateway"] != "192.168.5.2" || len(ovDns) != 2 || ovDns[0] != "192.168.5.2" || ovDns[1] != "223.5.5.5" ||
+		src["gateway"] != "192.168.5.1" || len(dns) != 1 || dns[0] != "192.168.5.1" {
 		t.Fatalf("source:%v", src)
 	}
 	if len(f.pointCalls) != 1 || f.pointCalls[0] != "192.168.5.1" {
@@ -830,5 +863,47 @@ func TestRunOverrideFailureIsSetupErrorAndNoProbe(t *testing.T) {
 	}
 	if _, has := got["source"]; has {
 		t.Error("没改成功就不该给 source(它说的是改指后的状态)")
+	}
+}
+
+// 探测前要先清 DNS 缓存(上游同样在这一步做):dnsmasq 命中缓存时内核收不到这次查询,
+// 拿到的占位地址可能已经不在内核的映射表里,连接进内核后查表失败、直接丢包——真机上就是「超时,没有连接信息」。
+func TestRunFlushesDNSBeforeDomainProbe(t *testing.T) {
+	f := newFakeTerm()
+	pr := &fakeProber{res: nsprobe.Result{DNS: &nsprobe.DNSResult{Server: "192.168.5.1", OK: true}}}
+	d := capableDeps(f)
+	d.Prober = pr
+	var order []string
+	d.FlushDNS = func(context.Context) error {
+		order = append(order, "flush")
+		return nil
+	}
+	pr.onProbe = func() { order = append(order, "probe") }
+	serve(t, d, "POST", "/api/openbox/terminal-test", `{"target":"example.com"}`)
+	if len(order) != 2 || order[0] != "flush" || order[1] != "probe" {
+		t.Fatalf("应当先清缓存再探测:%v", order)
+	}
+}
+
+// 目标是 IP 时没有 DNS 查询,不该去动缓存;清缓存失败也不能把整次测试弄失败。
+func TestRunFlushDNSOnlyForDomainsAndFailureIsHarmless(t *testing.T) {
+	f := newFakeTerm()
+	pr := &fakeProber{res: nsprobe.Result{OK: true, LocalPort: 4444}}
+	d := capableDeps(f)
+	d.Prober = pr
+	calls := 0
+	d.FlushDNS = func(context.Context) error { calls++; return errors.New("清不了") }
+	got := decode(t, serve(t, d, "POST", "/api/openbox/terminal-test", `{"target":"1.1.1.1","method":"TCP"}`))
+	if calls != 0 {
+		t.Fatalf("目标是 IP 不该清缓存: %d", calls)
+	}
+	if ex, _ := got["exit"].(map[string]any); ex["ok"] != true {
+		t.Fatalf("清缓存失败不该影响探测:%v", got["exit"])
+	}
+	if got := decode(t, serve(t, d, "POST", "/api/openbox/terminal-test", `{"target":"example.com"}`)); got["exit"] == nil {
+		t.Fatalf("不清缓存也要照常探测:%v", got)
+	}
+	if calls != 1 {
+		t.Fatalf("域名目标应当清一次缓存: %d", calls)
 	}
 }

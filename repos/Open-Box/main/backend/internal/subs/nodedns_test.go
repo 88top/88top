@@ -28,17 +28,24 @@ func TestDetectNodeDNSUsesBootstrap(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 
-	// 只有域名 DoH、没有可用 IP:宁可不填,也不给一个存不下去的值
-	if got := DetectNodeDNS([]string{"https://doh.pub/dns-query"}); got != nil {
-		t.Fatalf("没有 bootstrap 应该返回 nil, got %v", got)
+	// 只有域名 DoH、没有可用 IP:511 回退默认 bootstrap 223.5.5.5
+	got = DetectNodeDNS([]string{"https://doh.pub/dns-query"})
+	want = map[string]any{"url": "https://doh.pub/dns-query", "bootstrap": "223.5.5.5"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("没有 bootstrap 应该回退默认, got %v want %v", got, want)
 	}
 }
 
-// 本机 / 内网 / localhost / 单段名字全部不要。
+// 本机 / 链路本地 / localhost / 单段名字过滤;511 允许私网地址。
 func TestDetectNodeDNSRejectsUnusable(t *testing.T) {
-	for _, h := range []string{"127.0.0.1", "::1", "192.168.1.1", "10.0.0.1", "169.254.1.1", "0.0.0.0", "localhost", "dnsmasq", "http://1.1.1.1/dns-query"} {
+	for _, h := range []string{"127.0.0.1", "::1", "169.254.1.1", "0.0.0.0", "224.0.0.1", "localhost", "dnsmasq", "http://1.1.1.1/dns-query"} {
 		if got := DetectNodeDNS([]string{h}); got != nil {
 			t.Errorf("%s 应该被过滤, got %v", h, got)
+		}
+	}
+	for _, h := range []string{"192.168.1.1", "10.0.0.1", "fd00::1"} {
+		if got := DetectNodeDNS([]string{h}); got == nil {
+			t.Errorf("%s 511 应该接受, got nil", h)
 		}
 	}
 }
@@ -55,6 +62,12 @@ func TestDetectNodeDNSNormalizes(t *testing.T) {
 	want = map[string]any{"url": "udp://223.5.5.5"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := DetectNodeDNS([]string{"https://1.1.1.1:443/dns-query"}); !reflect.DeepEqual(got, map[string]any{"url": "https://1.1.1.1/dns-query"}) {
+		t.Fatalf("默认端口应去掉: %v", got)
+	}
+	if got := DetectNodeDNS([]string{"tls://8.8.8.8:853"}); !reflect.DeepEqual(got, map[string]any{"url": "tls://8.8.8.8"}) {
+		t.Fatalf("tls 853 应去掉: %v", got)
 	}
 }
 

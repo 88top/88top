@@ -20,13 +20,13 @@ func TestParse(t *testing.T) {
 		skipped int
 	}{
 		{"经典名单", "# c\nDOMAIN,a.com\nDOMAIN-SUFFIX,B.com\nDOMAIN-KEYWORD,Foo\nIP-CIDR,1.2.3.4/24,no-resolve\nIP-CIDR6,2001:db8::1/32\nDOMAIN-REGEX,^a\\d+\\.x$\n", []Entry{
-			{"domain", "a.com"}, {"domain_suffix", "b.com"}, {"domain_keyword", "foo"}, {"ip_cidr", "1.2.3.0/24"}, {"ip_cidr", "2001:db8::/32"}, {"domain_regex", `^a\d+\.x$`},
+			{"domain", "a.com"}, {"domain_suffix", "b.com"}, {"domain_keyword", "foo"}, {"domain_regex", `^a\d+\.x$`}, {"ip_cidr", "1.2.3.0/24"}, {"ip_cidr", "2001:db8::/32"},
 		}, 0},
 		{"忽略不认得的并计数", "PROCESS-NAME,x.exe\nGEOIP,CN\nDOMAIN,ok.com\nUSER-AGENT,foo\n", []Entry{{"domain", "ok.com"}}, 3},
 		{"yaml payload", "payload:\n  - '+.google.com'\n  - \"DOMAIN,x.org\"\n  - 1.1.1.1\n  - .cdn.net # 注释\n", []Entry{
-			{"domain_suffix", "google.com"}, {"domain", "x.org"}, {"ip_cidr", "1.1.1.1/32"}, {"domain_suffix", "cdn.net"},
+			{"domain", "x.org"}, {"domain_suffix", "google.com"}, {"domain_suffix", "cdn.net"}, {"ip_cidr", "1.1.1.1/32"},
 		}, 0},
-		{"裸域名与通配", "*.a.com\nplain.com\nPlain.com\n; x\n// y\n\n", []Entry{{"domain_suffix", "a.com"}, {"domain", "plain.com"}}, 0},
+		{"裸域名与通配", "*.a.com\nplain.com\nPlain.com\n; x\n// y\n\n", []Entry{{"domain_suffix", "*.a.com"}, {"domain_suffix", "plain.com"}}, 0},
 		{"BOM 与 CRLF", "\ufeffDOMAIN,a.com\r\nDOMAIN,b.com\r\n", []Entry{{"domain", "a.com"}, {"domain", "b.com"}}, 0},
 		{"重复只留首个", "DOMAIN,a.com\nDOMAIN,a.com\nDOMAIN-SUFFIX,a.com\n", []Entry{{"domain", "a.com"}, {"domain_suffix", "a.com"}}, 0},
 		{"非法写法跳过", "DOMAIN,bad host\nDOMAIN,\nIP-CIDR,300.1.1.1/8\nhttp://x.com/a\n", nil, 0},

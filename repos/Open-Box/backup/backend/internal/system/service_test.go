@@ -3,6 +3,9 @@ package system
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -67,12 +70,12 @@ func TestDetectInit(t *testing.T) {
 func TestStatusOpenWrt(t *testing.T) {
 	var calls []call
 	// CacheTTL: -1 关掉状态缓存——这个用例会在中途换掉 Run 再查一次,期望拿到新结果。
-	s := &Services{CacheTTL: -1, Kind: InitOpenWrt, Run: fakeRunner(map[string]RunResult{
+	s := &Services{CacheTTL: -1, Kind: InitOpenWrt, Exists: func(string) bool { return true }, Run: fakeRunner(map[string]RunResult{
 		"/etc/init.d/sing-box running": {Code: 0},
 		"/etc/init.d/sing-box enabled": {Code: 0},
 	}, &calls)}
 	info, err := s.Status(context.Background(), "sing-box")
-	if err != nil || !info.Running || info.Raw != "running" || info.Autostart == nil || !*info.Autostart {
+	if err != nil || !info.Running || info.Raw != "running\n" || info.Autostart == nil || !*info.Autostart {
 		t.Fatalf("%+v %v", info, err)
 	}
 	// 没在跑、没开自启
@@ -80,6 +83,59 @@ func TestStatusOpenWrt(t *testing.T) {
 	info, _ = s.Status(context.Background(), "sing-box")
 	if info.Running || info.Raw != "inactive" || info.Autostart == nil || *info.Autostart {
 		t.Fatalf("%+v", info)
+	}
+}
+
+func TestStatusOpenWrtUptime(t *testing.T) {
+	// 假 /proc:两个 mihomo 进程(取 starttime 最小的那个),comm 带空格和括号验证 stat 解析。
+	dir := t.TempDir()
+	writeStat := func(pid int, comm string, startTicks int64) {
+		d := filepath.Join(dir, strconv.Itoa(pid))
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "comm"), []byte(comm+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// comm 之后:state(第 3 字段)…starttime(第 22 字段)、vsize(第 23 字段)。
+		// 也就是 f[0]=state、f[19]=starttime、f[20]=vsize;vsize 用真实量级(约 3 GB)当干扰值,
+		// 读歪到下标 20 就会算出负数、夹成 0,这条用例必须失败。
+		fields := []string{"S", "1"}
+		for i := 0; i < 17; i++ {
+			fields = append(fields, "0")
+		}
+		fields = append(fields, strconv.FormatInt(startTicks, 10), "3221225472")
+		stat := strconv.Itoa(pid) + " (" + comm + ") " + strings.Join(fields, " ") + "\n"
+		if err := os.WriteFile(filepath.Join(d, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeStat(200, "mihomo", 100*600)  // 600 秒前启动
+	writeStat(201, "mihomo", 100*1200) // 更晚启动,应被忽略
+	writeStat(300, "sing-box", 100*999)
+
+	var calls []call
+	s := &Services{CacheTTL: -1, Kind: InitOpenWrt, Exists: func(string) bool { return true },
+		ProcDir: dir, ProcUptime: func() (float64, error) { return 10000, nil },
+		CoreComm: func() string { return "mihomo" },
+		Run: fakeRunner(map[string]RunResult{
+			"/etc/init.d/openbox running": {Code: 0},
+			"/etc/init.d/openbox enabled": {Code: 0},
+		}, &calls)}
+	info, err := s.Status(context.Background(), "openbox")
+	if err != nil || !info.Running {
+		t.Fatalf("%+v %v", info, err)
+	}
+	if info.UptimeSeconds == nil || *info.UptimeSeconds != 9400 {
+		t.Fatalf("uptime=%v want 9400 (10000 - 600)", info.UptimeSeconds)
+	}
+
+	// 没在跑时不给运行时长
+	calls = nil
+	s.Run = fakeRunner(map[string]RunResult{}, &calls)
+	info, _ = s.Status(context.Background(), "openbox")
+	if info.Running || info.UptimeSeconds != nil {
+		t.Fatalf("没在跑不该有运行时长: %+v", info)
 	}
 }
 
@@ -128,7 +184,7 @@ func TestDo(t *testing.T) {
 		"/etc/init.d/sing-box restart": {Code: 0},
 		"systemctl start sing-box":     {Code: 1, Stderr: "Job failed\n"},
 	}, &calls)
-	ow := &Services{Kind: InitOpenWrt, Run: run}
+	ow := &Services{Kind: InitOpenWrt, Exists: func(string) bool { return true }, Run: run}
 	r, err := ow.Do(context.Background(), "sing-box", "restart")
 	if err != nil || !r.OK || r.Code != 0 {
 		t.Fatalf("%+v %v", r, err)
@@ -187,5 +243,47 @@ func TestExecRunnerExitCode(t *testing.T) {
 	}
 	if _, err := ExecRunner(context.Background(), "/no/such/binary"); err == nil {
 		t.Fatal("启动不了应返回 error")
+	}
+}
+
+// init 脚本不存在时要单独报 MissingScriptError,上层才能给「重新运行安装脚本」这种可照做的提示。
+// 起因:卸载脚本 scripts/uninstall.sh 会 rm -f /etc/init.d/openbox,之后面板三项状态都是「—」,
+// 而原来的报错只说「查询服务状态失败」,用户看不出缺的是哪个文件。
+func TestStatusReportsMissingScript(t *testing.T) {
+	s := &Services{
+		Kind:   InitOpenWrt,
+		Exists: func(string) bool { return false },
+		Run: func(context.Context, string, ...string) (RunResult, error) {
+			t.Fatal("脚本都不在,不该去执行")
+			return RunResult{}, nil
+		},
+	}
+	_, err := s.Status(context.Background(), "openbox")
+	var miss *MissingScriptError
+	if !errors.As(err, &miss) {
+		t.Fatalf("应是 MissingScriptError,实际 %T %v", err, err)
+	}
+	if miss.Path != "/etc/init.d/openbox" {
+		t.Errorf("路径不对: %s", miss.Path)
+	}
+	if !strings.Contains(miss.Error(), "/etc/init.d/openbox") {
+		t.Errorf("错误文案该带上路径: %s", miss.Error())
+	}
+}
+
+// 脚本在的时候行为不变(不能因为加了检查就把正常路径弄坏)。
+func TestStatusRunsWhenScriptExists(t *testing.T) {
+	s := &Services{
+		Kind:   InitOpenWrt,
+		Exists: func(string) bool { return true },
+		Run: fakeRunner(map[string]RunResult{
+			"/etc/init.d/openbox running": {Code: 0},
+			"/etc/init.d/openbox enabled": {Code: 0},
+		}, &[]call{}),
+		CacheTTL: -1,
+	}
+	info, err := s.Status(context.Background(), "openbox")
+	if err != nil || !info.Running {
+		t.Fatalf("%+v %v", info, err)
 	}
 }

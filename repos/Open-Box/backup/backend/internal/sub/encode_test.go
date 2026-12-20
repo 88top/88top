@@ -14,7 +14,7 @@ func TestEncodeLinkRoundTrip(t *testing.T) {
 		{"ss", "ss://" + b64("aes-256-gcm:pa:ss") + "@1.2.3.4:8388#ss"},
 		{"ss-plugin", "ss://" + b64("chacha20-ietf-poly1305:pw") + "@ss.example.com:443/?plugin=" + "obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dbing.com#ssp"},
 		{"vmess", "vmess://" + b64(vmessJSON)},
-		{"vless-reality", "vless://11111111-2222-3333-4444-555555555555@vl.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY&sid=ab12&type=tcp#vl"},
+		{"vless-reality", "vless://11111111-2222-3333-4444-555555555555@vl.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ab12&type=tcp#vl"},
 		{"vless-ws-tls", "vless://11111111-2222-3333-4444-555555555555@vl.example.com:443?security=tls&sni=vl.example.com&alpn=h2&type=ws&host=cdn.example.com&path=%2Fws%3Fed%3D2048#vlws"},
 		{"vless-grpc", "vless://11111111-2222-3333-4444-555555555555@vl.example.com:443?security=tls&type=grpc&serviceName=svc#vlg"},
 		{"trojan", "trojan://p%40ss@tr.example.com:443?sni=tr.example.com&alpn=h2,http/1.1#tr"},
@@ -24,8 +24,6 @@ func TestEncodeLinkRoundTrip(t *testing.T) {
 		{"tuic", "tuic://11111111-2222-3333-4444-555555555555:pw@tu.example.com:443?congestion_control=bbr&sni=tu.example.com&alpn=h3#tu"},
 		{"socks", "socks5://user:pass@10.0.0.1:1080#sk"},
 		{"socks-noauth", "socks5://10.0.0.1:1080#sk2"},
-		{"http", "http://user:pass@10.0.0.2:8080#hp"},
-		{"https", "https://user:pass@hs.example.com:443?sni=hs.example.com#hs"},
 		{"ipv6", "trojan://pw@[2001:db8::1]:443?sni=a.example.com#v6"},
 	}
 	for _, c := range cases {
@@ -53,12 +51,8 @@ func TestEncodeLinkRoundTrip(t *testing.T) {
 func TestEncodeLinkErrors(t *testing.T) {
 	var nl *ErrNoShareLink
 	for name, n := range map[string]Node{
-		"unsupported-type": {Tag: "x", Type: "wireguard", Server: "1.1.1.1", ServerPort: 51820, Fields: map[string]any{}},
-		"no-uuid":          {Tag: "x", Type: "vless", Server: "1.1.1.1", ServerPort: 443, Fields: map[string]any{}},
-		"no-password":      {Tag: "x", Type: "trojan", Server: "1.1.1.1", ServerPort: 443, Fields: map[string]any{}},
+		"unsupported-type": {Tag: "x", Type: "snell", Server: "1.1.1.1", ServerPort: 51820, Fields: map[string]any{}},
 		"no-server":        {Tag: "x", Type: "trojan", Server: "", ServerPort: 443, Fields: map[string]any{"password": "p"}},
-		"bad-transport": {Tag: "x", Type: "vless", Server: "1.1.1.1", ServerPort: 443,
-			Fields: map[string]any{"uuid": "u", "transport": map[string]any{"type": "quic"}}},
 	} {
 		if _, err := EncodeLink(n); !errors.As(err, &nl) {
 			t.Errorf("%s: err = %v, want *ErrNoShareLink", name, err)
@@ -69,6 +63,17 @@ func TestEncodeLinkErrors(t *testing.T) {
 func TestEncodeLinkEmptyTagOmitsFragment(t *testing.T) {
 	link, err := EncodeLink(Node{Type: "socks", Server: "1.1.1.1", ServerPort: 1080, Fields: map[string]any{}})
 	if err != nil || strings.Contains(link, "#") {
+		t.Fatalf("link=%q err=%v", link, err)
+	}
+}
+
+func TestEncodeWireguard(t *testing.T) {
+	key := "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
+	key2 := "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI="
+	link, err := EncodeLink(Node{Tag: "N", Type: "wireguard", Server: "wg.com", ServerPort: 51820,
+		Fields: map[string]any{"private_key": key, "peer_public_key": key2, "local_address": []any{"10.0.0.2/32", "fd00::2/128"}}})
+	want := "wireguard://" + key + "@wg.com:51820?address=10.0.0.2%2F32%2Cfd00%3A%3A2%2F128&publickey=YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI%3D#N"
+	if err != nil || link != want {
 		t.Fatalf("link=%q err=%v", link, err)
 	}
 }

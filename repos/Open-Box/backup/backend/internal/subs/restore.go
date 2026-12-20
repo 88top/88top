@@ -3,6 +3,7 @@ package subs
 import (
 	"context"
 	"regexp"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
@@ -80,7 +81,16 @@ func (s *Service) cleanRestore(in RestoreInput) ([]Record, map[string][]sub.Node
 	for i, rn := range in.Nodes {
 		n := rn.Node
 		if !seenID[rn.Subscription] {
-			return nil, nil, bad("第 %d 个节点属于不存在的订阅:%q", i+1, rn.Subscription)
+			// 分两种情形说清楚,别让用户看到「属于不存在的订阅:""」这种看不懂的报错。
+			// 空 subscription 几乎都出在旧版本导出的备份上:那时节点的所属订阅没写进文件。
+			if strings.TrimSpace(rn.Subscription) == "" {
+				name := n.Tag
+				if name == "" {
+					name = "(名字为空)"
+				}
+				return nil, nil, bad("第 %d 个节点「%s」没有记录属于哪个订阅,可能是旧版本导出的备份;请用当前版本重新导出备份后再导入", i+1, name)
+			}
+			return nil, nil, bad("第 %d 个节点「%s」属于不存在的订阅「%s」;备份文件可能被改过,或订阅已被删掉", i+1, n.Tag, rn.Subscription)
 		}
 		if n.Tag == "" || utf8.RuneCountInString(n.Tag) > maxTagRunes {
 			return nil, nil, bad("第 %d 个节点的名字为空或超过 %d 个字符", i+1, maxTagRunes)
@@ -141,7 +151,10 @@ func cleanRecord(r Record, nodeCount int, now int64) (Record, error) {
 	rec.setSource(src)
 	rec.UserAgent = src.ua
 	rec.NodeCount = nodeCount
-	rec.Account = nil // 账号登录来源不支持,备份里即使带了也不保存
+	// 登录来源:账号信息跟着备份走(前端要显示套餐和用量),凭据不跟着走——会话存在本机,
+	// 恢复之后要重新登录(上游 IS 抛的「登录凭据已失效或未随备份迁移,请重新登录」)。
+	// 形状不对的账号信息(没有 id)直接丢掉,免得留下一条谁也认不出的记录。
+	rec.Account = accountMap(accountFromMap(r.Account))
 	if rec.CreatedAt <= 0 {
 		rec.CreatedAt = now
 	}

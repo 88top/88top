@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/timeflysoon/Open-Box/backend/internal/kernelhttp"
 )
 
 // KernelPoint 是内核记的一次测速:Time 是 RFC3339 时间,Delay 是毫秒。
@@ -18,11 +21,12 @@ type KernelPoint struct {
 }
 
 // KernelProxy 是 Clash API `GET /proxies` 里一个代理的、和延迟历史有关的部分。
-// 节点组的 Now 是它当前选中的节点名;内核每个代理只留最新一次(测失败时记录被删掉)。
+// 节点组的 Now 是它当前选中的节点名;All 是组里所有可选的成员;内核每个代理只留最新一次(测失败时记录被删掉)。
 type KernelProxy struct {
 	Name    string
 	Type    string
 	Now     string
+	All     []string
 	History []KernelPoint
 }
 
@@ -59,6 +63,11 @@ func KernelProxies(ctx context.Context, configFile string) ([]KernelProxy, error
 	if addr == "" {
 		return nil, errors.New("配置里没有开启控制接口")
 	}
+	return KernelProxiesAt(ctx, addr, secret)
+}
+
+// KernelProxiesAt 直接按控制地址和 secret 读代理列表(不读配置文件)。
+func KernelProxiesAt(ctx context.Context, addr, secret string) ([]KernelProxy, error) {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	u := url.URL{Scheme: "http", Host: addr, Path: "/proxies"}
@@ -69,15 +78,18 @@ func KernelProxies(ctx context.Context, configFile string) ([]KernelProxy, error
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
-	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}).Do(req)
+	resp, err := kernelhttp.Do(req)
 	if err != nil {
 		return nil, errors.New("控制接口连不上(内核没在运行?)")
 	}
-	defer resp.Body.Close()
+	body, rerr := kernelhttp.ReadBody(resp, 32<<20)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("控制接口返回 %d", resp.StatusCode)
 	}
-	return parseKernelProxies(io.LimitReader(resp.Body, 32<<20))
+	if rerr != nil {
+		return nil, errors.New("控制接口的返回格式不对")
+	}
+	return parseKernelProxies(bytes.NewReader(body))
 }
 
 func parseKernelProxies(r io.Reader) ([]KernelProxy, error) {
@@ -85,6 +97,7 @@ func parseKernelProxies(r io.Reader) ([]KernelProxy, error) {
 		Proxies map[string]struct {
 			Type    string        `json:"type"`
 			Now     string        `json:"now"`
+			All     []string      `json:"all"`
 			History []KernelPoint `json:"history"`
 		} `json:"proxies"`
 	}
@@ -93,7 +106,11 @@ func parseKernelProxies(r io.Reader) ([]KernelProxy, error) {
 	}
 	out := make([]KernelProxy, 0, len(doc.Proxies))
 	for name, p := range doc.Proxies {
-		out = append(out, KernelProxy{Name: name, Type: p.Type, Now: p.Now, History: p.History})
+		all := p.All
+		if all == nil {
+			all = []string{}
+		}
+		out = append(out, KernelProxy{Name: name, Type: p.Type, Now: p.Now, All: all, History: p.History})
 	}
 	return out, nil
 }

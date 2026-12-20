@@ -157,3 +157,36 @@ func TestSelectionsToTags(t *testing.T) {
 		t.Errorf("got %v", got)
 	}
 }
+
+// 保存的选择快照是 mihomo 时代的写法(DIRECT / REJECT):部署时退回快照要先换成配置里的内置组名,
+// 否则 Microsoft:"DIRECT" 会被当成「不是直连」,按档案默认算成走代理。
+func TestSelectionsAnyToTags(t *testing.T) {
+	got := SelectionsAnyToTags(map[string]any{
+		"Microsoft": "DIRECT", "国外": "REJECT", "AI": "所有-手动", "空的": nil, "": "DIRECT",
+	}, BuiltinNames{Direct: "直连", Block: "拒绝"})
+	want := map[string]any{"Microsoft": "直连", "国外": "拒绝", "AI": "所有-手动"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+// 内核重启 / 切换内核后池里旧连接失效,下一次 ControllerSelections 仍应成功。
+func TestControllerSelectionsAfterRestart(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/proxies" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"proxies":{"组":{"type":"Selector","now":"节点"}}}`))
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	ctx := context.Background()
+	if got, err := ControllerSelections(ctx, addr, ""); err != nil || got["组"] != "节点" {
+		t.Fatalf("重启前应读到选择: %v %v", got, err)
+	}
+	srv.CloseClientConnections()
+	if got, err := ControllerSelections(ctx, addr, ""); err != nil || got["组"] != "节点" {
+		t.Fatalf("内核重启后应仍能读到选择: %v %v", got, err)
+	}
+}

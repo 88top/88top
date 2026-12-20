@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -83,8 +84,8 @@ func WriteArtifacts(fs FS, paths ArtifactPaths, res *BuildResult, meta ArtifactM
 	snap.Set("kernel", kernel)
 	snap.Set("failover", rawOrEmptyArray(meta.Failover))
 	snap.Set("monitoring", rawOrEmptyArray(meta.Monitoring))
-	if meta.Warning != "" {
-		snap.Set("warning", meta.Warning)
+	if warning := joinWarnings(meta.Warning, res.Warnings); warning != "" {
+		snap.Set("warning", warning)
 	}
 	if meta.NodeDirectResolution != nil {
 		snap.Set("nodeDirectResolution", meta.NodeDirectResolution)
@@ -130,7 +131,14 @@ func CheckArgs(configPath, homeDir string) []string {
 	return append(args, "-f", configPath)
 }
 
-// Check 跑 `mihomo -t`,只回「通过 / 失败(带输出)」。超时 20 秒。
+// CheckError 是 `mihomo -t` 判定配置不合法(内容是它的输出,已截断)。
+// 归因(validate.go)靠它区分「配置有毛病」和「环境有问题」(找不到 mihomo / 超时):后者不该把
+// 剩下的节点一律算成坏节点。
+type CheckError struct{ Output string }
+
+func (e *CheckError) Error() string { return "mihomo 配置校验失败:" + e.Output }
+
+// Check 跑 `mihomo -t`。通过返回 nil;配置不合法返回 *CheckError;超时 / 跑不起来返回普通 error。超时 20 秒。
 // 原版 Mihomo 不认 openbox-* 补丁键时会报出来——装配出来的配置要过这一关,得用发布包里那份补丁内核。
 func Check(ctx context.Context, exe, configPath, homeDir string, timeout time.Duration) error {
 	if timeout <= 0 {
@@ -144,7 +152,15 @@ func Check(ctx context.Context, exe, configPath, homeDir string, timeout time.Du
 	cmd.Stderr = &out
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("mihomo 配置校验失败:%s", trimOutput(out.String(), err))
+		text := trimOutput(out.String(), err)
+		if ctx.Err() != nil {
+			return fmt.Errorf("mihomo 配置校验超时(%s):%s", timeout, text)
+		}
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return &CheckError{Output: text}
+		}
+		return fmt.Errorf("运行 mihomo 失败:%w", err)
 	}
 	return nil
 }
@@ -158,4 +174,14 @@ func trimOutput(out string, err error) string {
 		out = out[:2000] + "…"
 	}
 	return out
+}
+
+// joinWarnings 把调用方给的 warning 与装配时跳过项的警告并成一段文字(换行分隔),都没有则返回空串。
+func joinWarnings(meta string, built []string) string {
+	var parts []string
+	if meta != "" {
+		parts = append(parts, meta)
+	}
+	parts = append(parts, built...)
+	return strings.Join(parts, "\n")
 }

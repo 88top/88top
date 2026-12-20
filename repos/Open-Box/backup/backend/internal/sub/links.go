@@ -11,6 +11,20 @@ import (
 // parseLink 解析一条分享链接。返回节点,或返回「没能导入」的说明(二者必有其一)。
 func parseLink(line string) (*Node, *Skipped) {
 	i := strings.Index(line, "://")
+	if i < 0 {
+		name := nameOf(line)
+		if name == "" {
+			name = strings.TrimSpace(line)
+		}
+		// 511:无 :// 的行若含大写 ASCII 字母,按 unsupported-type 记 type=lower(整行);全小写按 invalid。
+		typ := ""
+		reason := ReasonInvalid
+		if hasUpperASCII(line) {
+			typ = strings.ToLower(strings.TrimSpace(line))
+			reason = ReasonUnsupportedType
+		}
+		return nil, &Skipped{Name: name, Type: typ, Reason: reason}
+	}
 	scheme := strings.ToLower(line[:i])
 	var (
 		n   *Node
@@ -32,18 +46,28 @@ func parseLink(line string) (*Node, *Skipped) {
 	case "anytls":
 		n, err = parseAnyTLS(line)
 	case "socks", "socks5", "socks5h":
-		n, err = parseSocks(line)
-	case "http", "https":
-		n, err = parseHTTPProxy(line, scheme == "https")
+		n, err = parseSocks(line, "5")
+	case "socks4", "socks4a":
+		n, err = parseSocks(line, scheme[len("socks"):])
 	default:
 		return nil, &Skipped{Name: nameOf(line), Type: scheme, Reason: ReasonUnsupportedType}
+	}
+	skipType := scheme
+	switch scheme {
+	case "hysteria2", "hy2":
+		skipType = "hysteria2"
+	case "socks", "socks5", "socks5h", "socks4", "socks4a":
+		skipType = "socks"
 	}
 	if err != nil {
 		var ue *unsupportedError
 		if asUnsupported(err, &ue) {
-			return nil, &Skipped{Name: nameOf(line), Type: scheme, Reason: ue.reason, Detail: ue.detail}
+			return nil, &Skipped{Name: nameOf(line), Type: skipType, Reason: ue.reason, Detail: ue.detail}
 		}
-		return nil, &Skipped{Name: nameOf(line), Type: scheme, Reason: ReasonInvalid, Detail: err.Error()}
+		return nil, &Skipped{Name: nameOf(line), Type: skipType, Reason: ReasonInvalid}
+	}
+	if detail := checkReality(n); detail != "" {
+		return nil, &Skipped{Name: nameOf(line), Type: skipType, Reason: ReasonInvalid, Detail: detail}
 	}
 	n.OriginalTag = n.Tag
 	return n, nil
@@ -61,6 +85,15 @@ func asUnsupported(err error, target **unsupportedError) bool {
 	return false
 }
 
+func hasUpperASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
 // nameOf 取链接末尾 #fragment 作为节点名,没有就退回协议名。
 func nameOf(line string) string {
 	if i := strings.LastIndex(line, "#"); i >= 0 && i+1 < len(line) {
@@ -68,7 +101,11 @@ func nameOf(line string) string {
 			return strings.TrimSpace(s)
 		}
 	}
-	return ""
+	rs := []rune(strings.TrimSpace(line))
+	if len(rs) > 40 {
+		rs = rs[:40]
+	}
+	return string(rs)
 }
 
 // parsed 是拆开的 URI:Go 的 url.Parse 对「userinfo 里有 base64 / 特殊字符」「主机是 IPv6」的容忍度不够,
@@ -90,7 +127,12 @@ func splitURI(raw string) (*parsed, error) {
 	rest := raw[i+3:]
 	p := &parsed{}
 	if j := strings.Index(rest, "#"); j >= 0 {
-		p.fragment, _ = url.PathUnescape(rest[j+1:])
+		raw := rest[j+1:]
+		if s, err := url.PathUnescape(raw); err == nil {
+			p.fragment = s
+		} else {
+			p.fragment = raw
+		}
 		rest = rest[:j]
 	}
 	if j := strings.Index(rest, "?"); j >= 0 {
@@ -109,25 +151,41 @@ func splitURI(raw string) (*parsed, error) {
 		ui := rest[:j]
 		auth = rest[j+1:]
 		if k := strings.Index(ui, ":"); k >= 0 {
-			p.user, _ = url.PathUnescape(ui[:k])
-			p.pass, _ = url.PathUnescape(ui[k+1:])
+			ru, rp := ui[:k], ui[k+1:]
+			var err error
+			if p.user, err = url.PathUnescape(ru); err != nil {
+				p.user = ru
+			}
+			if p.pass, err = url.PathUnescape(rp); err != nil {
+				p.pass = rp
+			}
 			p.hasPass = true
 		} else {
-			p.user, _ = url.PathUnescape(ui)
+			if u, err := url.PathUnescape(ui); err != nil {
+				p.user = ui
+			} else {
+				p.user = u
+			}
 		}
 	}
 	host, port := auth, ""
 	if strings.HasPrefix(auth, "[") { // IPv6
 		k := strings.Index(auth, "]")
 		if k < 0 {
-			return nil, fmt.Errorf("IPv6 地址缺少 ]")
-		}
-		host = auth[1:k]
-		if len(auth) > k+1 {
-			if auth[k+1] != ':' {
-				return nil, fmt.Errorf("地址格式不对")
+			// 511:缺右括号时按普通 host:port 拆(最后冒号)。
+			if j := strings.LastIndex(auth, ":"); j >= 0 {
+				host, port = auth[:j], auth[j+1:]
+			} else {
+				host = auth
 			}
-			port = auth[k+2:]
+		} else {
+			host = auth[1:k]
+			if len(auth) > k+1 {
+				if auth[k+1] != ':' {
+					return nil, fmt.Errorf("地址格式不对")
+				}
+				port = auth[k+2:]
+			}
 		}
 	} else if k := strings.LastIndex(auth, ":"); k >= 0 {
 		host, port = auth[:k], auth[k+1:]
@@ -135,6 +193,15 @@ func splitURI(raw string) (*parsed, error) {
 	p.host = strings.TrimSpace(host)
 	p.port = strings.TrimSpace(port)
 	return p, nil
+}
+
+func (p *parsed) qRaw(keys ...string) string {
+	for _, k := range keys {
+		if v := p.query.Get(k); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (p *parsed) q(keys ...string) string {
@@ -146,12 +213,51 @@ func (p *parsed) q(keys ...string) string {
 	return ""
 }
 
+// parseVMessAid 按 511 口径解析 VMess alter_id：取前导整数(4.5→4、4abc→4、abc→0)；
+// 超出 int64 报错跳过；负数或超出 JS 安全整数回 0。
+func parseVMessAid(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+	}
+	j := i
+	for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+		j++
+	}
+	if j == i {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(s[:j], 10, 64)
+	if err != nil || n == 9223372036854775807 {
+		return 0, fmt.Errorf("aid 不合法")
+	}
+	if n < 0 || n > 9007199254740991 {
+		return 0, nil
+	}
+	return int(n), nil
+}
+
 func parsePort(s string) (int, error) {
-	n, err := strconv.Atoi(strings.TrimSpace(s))
+	t := strings.TrimSpace(s)
+	i, j := 0, 0
+	if t != "" && (t[0] == '+' || t[0] == '-') {
+		i, j = 1, 1
+	}
+	for j < len(t) && t[j] >= '0' && t[j] <= '9' {
+		j++
+	}
+	if j == i {
+		return 0, fmt.Errorf("端口不合法:%q", s)
+	}
+	n, err := strconv.ParseInt(t[:j], 10, 64)
 	if err != nil || n < 1 || n > 65535 {
 		return 0, fmt.Errorf("端口不合法:%q", s)
 	}
-	return n, nil
+	return int(n), nil
 }
 
 // endpoint 校验主机和端口,返回 server / server_port。
@@ -173,10 +279,10 @@ func (p *parsed) endpoint(defaultPort int) (string, int, error) {
 }
 
 func newNode(typ, tag, server string, port int, fields map[string]any) *Node {
-	if strings.TrimSpace(tag) == "" {
+	if tag == "" {
 		tag = server + ":" + strconv.Itoa(port)
 	}
-	return &Node{Tag: strings.TrimSpace(tag), Type: typ, Server: server, ServerPort: port, Fields: fields}
+	return &Node{Tag: tag, Type: typ, Server: server, ServerPort: port, Fields: fields}
 }
 
 func truthy(s string) bool {
@@ -199,44 +305,59 @@ func splitList(s string) []any {
 
 // tlsFrom 按 v2rayN / Xray 的 security / sni / alpn / fp / pbk / sid 约定生成 tls 字段。
 func tlsFrom(p *parsed, security string, defaultOn bool, fallbackSNI string) map[string]any {
-	switch strings.ToLower(security) {
-	case "tls", "reality":
-	case "none":
+	sec := strings.ToLower(strings.TrimSpace(security))
+	if sec == "" {
+		if !defaultOn {
+			return nil
+		}
+		sec = "tls"
+	}
+	if sec != "tls" && sec != "reality" && sec != "xtls" {
 		return nil
-	case "":
-		if !defaultOn {
-			return nil
-		}
-		security = "tls"
-	default:
-		if !defaultOn {
-			return nil
-		}
-		security = "tls"
 	}
 	tls := map[string]any{"enabled": true}
-	if sni := p.q("sni", "peer", "serverName"); sni != "" {
+	sni := p.q("sni", "peer", "serverName")
+	if sni == "" {
+		sni = fallbackSNI
+	}
+	if sni != "" {
 		tls["server_name"] = sni
-	} else if fallbackSNI != "" {
-		tls["server_name"] = fallbackSNI
 	}
 	if a := p.q("alpn"); a != "" {
 		tls["alpn"] = splitList(a)
 	}
-	if fp := p.q("fp", "fingerprint"); fp != "" && fp != "none" {
-		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+	if isTruthyQuery(p.q("allowInsecure"), p.q("insecure")) {
+		tls["insecure"] = true
 	}
-	if strings.EqualFold(security, "reality") {
+	if fp := p.q("fp", "fingerprint"); fp != "" && fp != "none" {
+		tls["utls"] = map[string]any{"enabled": true, "fingerprint": normalizeUtlsFingerprint(fp)}
+	}
+	if sec == "reality" {
 		r := map[string]any{"enabled": true}
 		if pbk := p.q("pbk", "publicKey"); pbk != "" {
 			r["public_key"] = pbk
 		}
 		if sid := p.q("sid", "shortId"); sid != "" {
-			r["short_id"] = sid
+			if norm, ok := normalizeRealityShortID(sid); ok {
+				r["short_id"] = norm
+			}
 		}
 		tls["reality"] = r
+		if _, ok := tls["utls"]; !ok {
+			tls["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
+		}
 	}
 	return tls
+}
+
+func isTruthyQuery(vals ...string) bool {
+	for _, v := range vals {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true":
+			return true
+		}
+	}
+	return false
 }
 
 // transportFrom 按 type / host / path / serviceName 约定生成 transport 字段。tcp 返回 nil。
@@ -244,7 +365,7 @@ func transportFrom(netType, host, path, serviceName string) (map[string]any, err
 	switch strings.ToLower(netType) {
 	case "", "tcp", "raw":
 		return nil, nil
-	case "ws", "websocket":
+	case "ws":
 		t := map[string]any{"type": "ws"}
 		if path != "" {
 			t["path"] = path
@@ -253,11 +374,8 @@ func transportFrom(netType, host, path, serviceName string) (map[string]any, err
 			t["headers"] = map[string]any{"Host": host}
 		}
 		return t, nil
-	case "grpc", "gun":
+	case "grpc":
 		t := map[string]any{"type": "grpc"}
-		if serviceName == "" {
-			serviceName = path
-		}
 		if serviceName != "" {
 			t["service_name"] = serviceName
 		}
@@ -280,8 +398,26 @@ func transportFrom(netType, host, path, serviceName string) (map[string]any, err
 			t["path"] = path
 		}
 		return t, nil
+	case "xhttp", "splithttp":
+		t := map[string]any{"type": "xhttp"}
+		if host != "" {
+			t["host"] = host
+		}
+		if path != "" {
+			t["path"] = path
+		}
+		return t, nil
+	case "quic":
+		t := map[string]any{"type": "quic"}
+		if host != "" {
+			t["host"] = host
+		}
+		if path != "" {
+			t["path"] = path
+		}
+		return t, nil
 	}
-	return nil, &unsupportedError{reason: ReasonUnsupportedTransport, detail: netType}
+	return nil, &unsupportedError{reason: ReasonUnsupportedTransport, detail: "unsupported transport: " + netType}
 }
 
 func parseVLESS(raw string) (*Node, error) {
@@ -289,19 +425,17 @@ func parseVLESS(raw string) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.user == "" {
-		return nil, fmt.Errorf("缺少 uuid")
+	// 511:VLESS 分享链接只接受 encryption 为空或 none。
+	if enc := p.q("encryption"); enc != "" && !strings.EqualFold(enc, "none") {
+		return nil, fmt.Errorf("不支持的 encryption:%s", enc)
 	}
 	server, port, err := p.endpoint(0)
 	if err != nil {
 		return nil, err
 	}
 	f := map[string]any{"uuid": p.user}
-	if flow := p.q("flow"); flow != "" {
+	if flow := normalizeVlessFlow(p.q("flow")); flow != "" {
 		f["flow"] = flow
-	}
-	if tls := tlsFrom(p, p.q("security"), false, ""); tls != nil {
-		f["tls"] = tls
 	}
 	tr, err := transportFrom(p.q("type"), p.q("host"), p.q("path"), p.q("serviceName", "service_name"))
 	if err != nil {
@@ -309,6 +443,19 @@ func parseVLESS(raw string) (*Node, error) {
 	}
 	if tr != nil {
 		f["transport"] = tr
+	}
+	fallback := server
+	if tr != nil {
+		if host := p.q("host"); host != "" {
+			fallback = host
+		} else if h, ok := tr["headers"].(map[string]any); ok {
+			if host := cstr(h, "Host", "host"); host != "" {
+				fallback = host
+			}
+		}
+	}
+	if tls := tlsFrom(p, p.q("security"), false, fallback); tls != nil {
+		f["tls"] = tls
 	}
 	return newNode("vless", p.fragment, server, port, f), nil
 }
@@ -318,21 +465,18 @@ func parseTrojan(raw string) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if nt := strings.ToLower(p.q("type")); nt == "xhttp" || nt == "splithttp" {
+		return nil, &unsupportedError{reason: ReasonUnsupportedTransport, detail: "unsupported transport: " + nt}
+	}
 	pw := p.user
 	if p.hasPass {
 		pw = p.user + ":" + p.pass
 	}
-	if pw == "" {
-		return nil, fmt.Errorf("缺少密码")
-	}
-	server, port, err := p.endpoint(443)
+	server, port, err := p.endpoint(0)
 	if err != nil {
 		return nil, err
 	}
 	f := map[string]any{"password": pw}
-	if tls := tlsFrom(p, p.q("security"), true, ""); tls != nil {
-		f["tls"] = tls
-	}
 	tr, err := transportFrom(p.q("type"), p.q("host"), p.q("path"), p.q("serviceName", "service_name"))
 	if err != nil {
 		return nil, err
@@ -340,6 +484,24 @@ func parseTrojan(raw string) (*Node, error) {
 	if tr != nil {
 		f["transport"] = tr
 	}
+	fallback := server
+	if tr != nil {
+		if host := p.q("host"); host != "" {
+			fallback = host
+		} else if h, ok := tr["headers"].(map[string]any); ok {
+			if host := cstr(h, "Host", "host"); host != "" {
+				fallback = host
+			}
+		}
+	}
+	tls := tlsFrom(p, p.q("security"), true, fallback)
+	if tls == nil {
+		tls = map[string]any{"enabled": true}
+		if fallback != "" {
+			tls["server_name"] = fallback
+		}
+	}
+	f["tls"] = tls
 	return newNode("trojan", p.fragment, server, port, f), nil
 }
 
@@ -352,16 +514,15 @@ func parseAnyTLS(raw string) (*Node, error) {
 	if p.hasPass {
 		pw = p.user + ":" + p.pass
 	}
-	if pw == "" {
-		return nil, fmt.Errorf("缺少密码")
-	}
-	server, port, err := p.endpoint(443)
+	server, port, err := p.endpoint(0)
 	if err != nil {
 		return nil, err
 	}
 	f := map[string]any{"password": pw}
-	if tls := tlsFrom(p, "tls", true, ""); tls != nil {
+	if tls := tlsFrom(p, "tls", true, server); tls != nil {
 		f["tls"] = tls
+	} else {
+		f["tls"] = map[string]any{"enabled": true, "server_name": server}
 	}
 	return newNode("anytls", p.fragment, server, port, f), nil
 }
@@ -376,45 +537,36 @@ func parseHysteria2(raw string) (*Node, error) {
 	if p.hasPass {
 		pw = p.user + ":" + p.pass
 	}
-	if pw == "" {
-		return nil, fmt.Errorf("缺少密码")
-	}
 	hop := p.q("mport")
 	if strings.ContainsAny(p.port, ",-") {
-		parts := strings.SplitN(p.port, ",", 2)
-		first := parts[0]
-		if strings.Contains(first, "-") { // 只有一段范围:取整段做跳跃端口,起点做主端口
-			hop = firstNonEmpty(hop, p.port)
-			first = strings.SplitN(first, "-", 2)[0]
-		} else if len(parts) == 2 {
-			hop = firstNonEmpty(hop, parts[1])
+		// 511:主端口取第一段,跳跃端口保留整个 URI 端口列表(查询参数 mport 优先)。
+		hop = firstNonEmpty(hop, p.port)
+		first := p.port
+		if j := strings.IndexAny(first, ",-"); j >= 0 {
+			first = first[:j]
 		}
 		p.port = first
 	}
-	server, port, err := p.endpoint(443)
+	server, port, err := p.endpoint(0)
 	if err != nil {
 		return nil, err
 	}
 	f := map[string]any{"password": pw}
-	// hysteria2 走 QUIC:内核不支持 uTLS,fp 参数忽略(emit 也会丢弃)
-	tls := map[string]any{"enabled": true}
-	if sni := p.q("sni", "peer"); sni != "" {
-		tls["server_name"] = sni
+	if tls := tlsFrom(p, "tls", true, server); tls != nil {
+		f["tls"] = tls
+	} else {
+		f["tls"] = map[string]any{"enabled": true, "server_name": server}
 	}
-	if a := p.q("alpn"); a != "" {
-		tls["alpn"] = splitList(a)
-	}
-	f["tls"] = tls
 	if o := p.q("obfs"); o != "" && !strings.EqualFold(o, "none") {
 		obfs := map[string]any{"type": o}
-		if op := p.q("obfs-password", "obfs_password"); op != "" {
+		if op := p.qRaw("obfs-password", "obfs_password"); op != "" {
 			obfs["password"] = op
 		}
 		f["obfs"] = obfs
 	}
-	if hop != "" {
-		f["server_ports"] = hop
-		if iv := p.q("hop-interval", "hop_interval"); iv != "" {
+	if ports := normalizeHopPorts(hop); len(ports) > 0 {
+		f["server_ports"] = ports
+		if iv := normalizeHopInterval(p.q("hop-interval", "hopInterval", "hop_interval")); iv != "" {
 			f["hop_interval"] = iv
 		}
 	}
@@ -433,29 +585,61 @@ func parseTUIC(raw string) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.user == "" {
-		return nil, fmt.Errorf("缺少 uuid")
-	}
 	server, port, err := p.endpoint(0)
 	if err != nil {
 		return nil, err
 	}
 	f := map[string]any{"uuid": p.user, "password": p.pass}
-	if cc := p.q("congestion_control", "congestion-control"); cc != "" {
+	if cc := p.qRaw("congestion_control"); cc != "" {
 		f["congestion_control"] = cc
 	}
-	tls := map[string]any{"enabled": true}
-	if sni := p.q("sni"); sni != "" {
-		tls["server_name"] = sni
+	if tls := tlsFrom(p, "tls", true, server); tls != nil {
+		f["tls"] = tls
+	} else {
+		f["tls"] = map[string]any{"enabled": true, "server_name": server}
 	}
-	if a := p.q("alpn"); a != "" {
-		tls["alpn"] = splitList(a)
-	}
-	f["tls"] = tls
 	return newNode("tuic", p.fragment, server, port, f), nil
 }
 
-func parseSocks(raw string) (*Node, error) {
+func printableText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeSocksWholeBase64 处理 socks://BASE64(user:pass@host:port) 旧写法。
+func decodeSocksWholeBase64(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	cut := len(rest)
+	for _, sep := range []string{"#", "?"} {
+		if j := strings.Index(rest, sep); j >= 0 && j < cut {
+			cut = j
+		}
+	}
+	auth := rest[:cut]
+	if auth == "" || strings.ContainsAny(auth, "@:") {
+		return raw
+	}
+	cands := []string{auth, strings.TrimRight(auth, "/")}
+	for _, c := range cands {
+		d, ok := decodeBase64(c)
+		if ok && printableText(d) && strings.ContainsAny(d, "@:") {
+			return raw[:i+3] + d + rest[cut:]
+		}
+	}
+	return raw
+}
+
+func parseSocks(raw string, version string) (*Node, error) {
+	raw = decodeSocksWholeBase64(raw)
 	p, err := splitURI(raw)
 	if err != nil {
 		return nil, err
@@ -468,7 +652,7 @@ func parseSocks(raw string) (*Node, error) {
 			user, pass = kv[0], kv[1]
 		}
 	}
-	server, port, err := p.endpoint(1080)
+	server, port, err := p.endpoint(0)
 	if err != nil {
 		return nil, err
 	}
@@ -478,6 +662,9 @@ func parseSocks(raw string) (*Node, error) {
 	}
 	if pass != "" {
 		f["password"] = pass
+	}
+	if version != "" && version != "5" {
+		f["version"] = version
 	}
 	return newNode("socks", p.fragment, server, port, f), nil
 }
@@ -551,9 +738,6 @@ func parseSS(raw string) (*Node, error) {
 		kv := strings.SplitN(d, ":", 2)
 		method, pw = kv[0], kv[1]
 	}
-	if method == "" {
-		return nil, fmt.Errorf("缺少加密方式")
-	}
 	server, port, err := p.endpoint(0)
 	if err != nil {
 		return nil, err
@@ -562,16 +746,25 @@ func parseSS(raw string) (*Node, error) {
 	if pl := p.q("plugin"); pl != "" {
 		name, opts := pl, ""
 		if j := strings.Index(pl, ";"); j >= 0 {
-			name, opts = pl[:j], pl[j+1:]
+			name, opts = strings.TrimSpace(pl[:j]), pl[j+1:]
 		}
-		switch name {
-		case "obfs-local", "simple-obfs", "v2ray-plugin":
-			if name == "simple-obfs" {
+		switch strings.ToLower(name) {
+		case "obfs", "obfs-local", "simple-obfs", "v2ray-plugin":
+			name = strings.ToLower(name)
+			if name == "simple-obfs" || name == "obfs" {
 				name = "obfs-local"
 			}
 			f["plugin"] = name
 			if opts != "" {
-				f["plugin_opts"] = opts
+				var keep []string
+				for _, seg := range strings.Split(opts, ";") {
+					if seg != "" {
+						keep = append(keep, seg)
+					}
+				}
+				if len(keep) > 0 {
+					f["plugin_opts"] = strings.Join(keep, ";")
+				}
 			}
 		default:
 			return nil, &unsupportedError{reason: ReasonUnsupportedPlugin, detail: name}
@@ -594,16 +787,40 @@ func parseVMess(raw string) (*Node, error) {
 	if err := json.Unmarshal([]byte(d), &m); err != nil {
 		return nil, fmt.Errorf("不是合法的 JSON:%v", err)
 	}
+	// 511:VMess JSON 字段按 511 各自的取值口径:
+	// - str:真值转文本(0/false/null 视为空),用于 ps/scy/net/host/path/alpn/fp 等;
+	// - anyStr:标量转文本(0/false 保留),用于 sni;
+	// - add/id 只接受字符串(add:null/非串按缺服务器处理,id 非串报错、id:null 视空)。
 	str := func(k string) string {
 		switch v := m[k].(type) {
 		case string:
-			return strings.TrimSpace(v)
+			return v
 		case float64:
+			if v == 0 {
+				return ""
+			}
 			return strconv.FormatFloat(v, 'f', -1, 64)
+		case bool:
+			if v {
+				return "true"
+			}
+			return ""
 		}
 		return ""
 	}
-	server := str("add")
+	anyStr := func(k string) string {
+		switch v := m[k].(type) {
+		case string:
+			return v
+		case float64:
+			return strconv.FormatFloat(v, 'f', -1, 64)
+		case bool:
+			return strconv.FormatBool(v)
+		}
+		return ""
+	}
+	trim := func(k string) string { return strings.TrimSpace(str(k)) }
+	server, _ := m["add"].(string)
 	if server == "" {
 		return nil, fmt.Errorf("缺少服务器地址")
 	}
@@ -611,39 +828,80 @@ func parseVMess(raw string) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	id := str("id")
-	if id == "" {
-		return nil, fmt.Errorf("缺少 uuid")
+	id := ""
+	if v, ok := m["id"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("id 类型不对")
+		}
+		id = s
 	}
-	alter := 0
-	if a := str("aid"); a != "" {
-		alter, _ = strconv.Atoi(a)
+	alter, err := parseVMessAid(str("aid"))
+	if err != nil {
+		return nil, err
 	}
 	f := map[string]any{"uuid": id, "alter_id": alter}
-	if sc := str("scy"); sc != "" {
-		f["security"] = sc
+	sc := str("scy")
+	if sc == "" {
+		sc = "auto"
 	}
-	tr, err := transportFrom(str("net"), str("host"), str("path"), "")
+	f["security"] = sc
+	pathVal := trim("path")
+	hostVal := ""
+	hostSNI := ""
+	if hv, ok := m["host"]; ok && hv != nil {
+		switch x := hv.(type) {
+		case string:
+			hostVal = strings.TrimSpace(x)
+			hostSNI = hostVal
+		case float64:
+			if x != 0 {
+				return nil, fmt.Errorf("host 类型不对")
+			}
+			hostSNI = "0"
+		case bool:
+			if x {
+				return nil, fmt.Errorf("host 类型不对")
+			}
+			hostSNI = "false"
+		}
+	}
+	netVal := trim("net")
+	// 511:VMess JSON 不接受 xhttp/splithttp(与 VLESS/Ant 分享链接不同)。
+	switch strings.ToLower(netVal) {
+	case "xhttp", "splithttp":
+		return nil, &unsupportedError{reason: ReasonUnsupportedTransport, detail: "unsupported transport: " + netVal}
+	}
+	service := ""
+	if strings.EqualFold(netVal, "grpc") {
+		service = strings.TrimLeft(pathVal, "/")
+	}
+	tr, err := transportFrom(netVal, hostVal, pathVal, service)
 	if err != nil {
 		return nil, err
 	}
 	if tr != nil {
 		f["transport"] = tr
 	}
-	if t := strings.ToLower(str("tls")); t == "tls" || t == "1" || t == "true" {
+	if t := strings.ToLower(trim("tls")); t == "tls" || t == "reality" {
 		tls := map[string]any{"enabled": true}
-		sni := str("sni")
-		if sni == "" && str("net") != "grpc" {
-			sni = str("host")
+		sni := strings.TrimSpace(anyStr("sni"))
+		if sni == "" && strings.ToLower(netVal) != "tcp" {
+			sni = hostSNI
 		}
 		if sni != "" {
 			tls["server_name"] = sni
 		}
-		if a := str("alpn"); a != "" {
+		if a := trim("alpn"); a != "" {
 			tls["alpn"] = splitList(a)
 		}
-		if fp := str("fp"); fp != "" && fp != "none" {
-			tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+		if fp := trim("fp"); fp != "" && fp != "none" {
+			tls["utls"] = map[string]any{"enabled": true, "fingerprint": normalizeUtlsFingerprint(fp)}
+		}
+		if t := strings.ToLower(trim("allowInsecure")); t == "1" || t == "true" {
+			tls["insecure"] = true
+		} else if t := strings.ToLower(trim("insecure")); t == "1" || t == "true" {
+			tls["insecure"] = true
 		}
 		f["tls"] = tls
 	}

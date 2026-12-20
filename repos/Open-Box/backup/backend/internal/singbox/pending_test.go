@@ -3,7 +3,6 @@ package singbox
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -305,6 +304,8 @@ func newApplied(t *testing.T) (*Applied, *fakeSource, *store.Store, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 测试结束关掉共享连接:Windows 上不关会让 t.TempDir 清理撞上文件占用
+	t.Cleanup(func() { _ = st.Close() })
 	src := &fakeSource{fp: Fingerprint{ReasonNodes: "n1", ReasonDNS: "d1", ReasonRoute: "r1", ReasonInbounds: "i1", ReasonSystem: "s1"}}
 	return &Applied{Store: st, Source: src, Now: func() time.Time { return time.UnixMilli(1700000000000) }}, src, st, dir
 }
@@ -397,15 +398,14 @@ func TestAppliedErrors(t *testing.T) {
 	}
 	// 记录文件损坏:报错,不当作没有记录也不覆盖
 	src.err = nil
-	bad := filepath.Join(dir, fileApplied+".json")
-	if err := os.WriteFile(bad, []byte("{坏了"), 0o600); err != nil {
+	if err := store.PutRaw(dir, fileApplied, "{坏了"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Pending(ctx); err == nil {
 		t.Fatal("记录损坏应报错")
 	}
-	if b, _ := os.ReadFile(bad); string(b) != "{坏了" {
-		t.Fatalf("读时不能改动损坏的文件: %s", b)
+	if b := store.RawValue(dir, fileApplied); b != "{坏了" {
+		t.Fatalf("读时不能改动损坏的内容: %s", b)
 	}
 }
 
@@ -555,10 +555,12 @@ func TestDeployDoesNotRecordOnFailure(t *testing.T) {
 			writeCfg(t, d, "old")
 			return d, tr
 		},
-		"健康检查没过回滚": func(t *testing.T) (*Deployer, *fakeTracker) {
+		"第二眼崩溃回滚": func(t *testing.T) (*Deployer, *fakeTracker) {
 			var log []string
 			tr := &fakeTracker{log: &log, snapFP: Fingerprint{ReasonNodes: "n1"}}
-			d := trackedDeployer(t, &fakeSvc{running: true}, tr, map[string]any{"marker": "bad"})
+			svc := &fakeSvc{running: true}
+			crashAt(svc, 3)
+			d := trackedDeployer(t, svc, tr, map[string]any{"marker": "new"})
 			writeCfg(t, d, "old")
 			return d, tr
 		},
@@ -652,6 +654,9 @@ func TestDetailFingerprintMapsChanges(t *testing.T) {
 		{"监听 53 端口", func(in *FingerprintInput) { dnsWith(in, "listen53", true) }, []string{DetailDNSListen53}, []string{ReasonDNS}},
 		{"FakeIP 网段", func(in *FingerprintInput) { dnsWith(in, "fakeIpRange", "198.20.0.0/16") }, []string{DetailDNSFakeIP}, []string{ReasonDNS}},
 		{"FakeIP 开关", func(in *FingerprintInput) { dnsWith(in, "fakeIpForProxy", true) }, []string{DetailDNSFakeIP}, []string{ReasonDNS}},
+		{"不进 FakeIP 的域名", func(in *FingerprintInput) {
+			dnsWith(in, "fakeIpFilter", map[string]any{"enabled": true, "entries": []any{"DOMAIN,a.com,real-ip"}})
+		}, []string{DetailDNSFakeIP}, []string{ReasonDNS}},
 		{"DNS 上游", func(in *FingerprintInput) { dnsWith(in, "proxy", "8.8.8.8") }, []string{DetailDNSUpstreams}, []string{ReasonDNS}},
 		{"指定域名 DNS", func(in *FingerprintInput) {
 			dnsWith(in, "domainUpstreams", map[string]any{"enabled": true})

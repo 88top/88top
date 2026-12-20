@@ -8,8 +8,10 @@
 package kernel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 
@@ -42,15 +44,16 @@ func Register(mux *http.ServeMux, d Deps) {
 type handlers struct{ d Deps }
 
 func (h *handlers) preflight(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
-	w.Header().Set("Vary", "Accept")
 	kernel := r.URL.Query().Get("kernel")
 	if !system.ValidKernel(kernel) {
-		httpx.Error(w, http.StatusBadRequest, "不支持的路由器内核")
+		// 511:非法 kernel 先 return 400,还没设置 no-store / Vary。
+		httpx.Message(w, http.StatusBadRequest, "不支持的路由器内核")
 		return
 	}
+	httpx.NoStore(w)
+	w.Header().Set("Vary", "Accept")
 	if h.d.Engine == nil {
-		httpx.Error(w, http.StatusServiceUnavailable, "内核切换预检不可用")
+		httpx.Message(w, http.StatusServiceUnavailable, "内核切换预检不可用")
 		return
 	}
 	if !acceptsNDJSON(r) {
@@ -58,11 +61,14 @@ func (h *handlers) preflight(w http.ResponseWriter, r *http.Request) {
 		if checks == nil {
 			checks = []kernelswitch.Check{}
 		}
-		httpx.JSON(w, http.StatusOK, map[string]any{"kernel": kernel, "checks": checks})
+		httpx.JSON(w, http.StatusOK, struct {
+			Kernel string               `json:"kernel"`
+			Checks []kernelswitch.Check `json:"checks"`
+		}{kernel, checks})
 		return
 	}
 	// 流式:每查完一项写一行。请求断开后不再写;引擎本身会因为 ctx 取消提前收工。
-	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	flusher, _ := w.(http.Flusher)
@@ -90,7 +96,6 @@ func (h *handlers) preflight(w http.ResponseWriter, r *http.Request) {
 // switchKernel 切换内核。预检没过 / 起不来都回 200 + `{ok:false,code:1,stderr}`(与上游一致,
 // 前端按 ok / stderr 显示),只有引擎没接上才是 503。
 func (h *handlers) switchKernel(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	if h.d.Switch == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "内核切换不可用")
 		return
@@ -98,19 +103,25 @@ func (h *handlers) switchKernel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Kernel string `json:"kernel"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&body); err != nil {
-		httpx.Error(w, http.StatusBadRequest, "请求体不是合法 JSON")
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
+	if err != nil {
+		httpx.Message(w, http.StatusBadRequest, "请求格式无效")
 		return
 	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			httpx.Message(w, http.StatusBadRequest, "请求格式无效")
+			return
+		}
+	}
 	if !system.ValidKernel(body.Kernel) {
-		httpx.Error(w, http.StatusBadRequest, "不支持的路由器内核")
+		httpx.Message(w, http.StatusBadRequest, "不支持的路由器内核")
 		return
 	}
 	httpx.JSON(w, http.StatusOK, h.d.Switch(r.Context(), body.Kernel))
 }
 
 func (h *handlers) compatibility(w http.ResponseWriter, r *http.Request) {
-	httpx.NoStore(w)
 	problems := []string{}
 	if h.d.Compatible != nil {
 		problems = h.d.Compatible(r.Context())
