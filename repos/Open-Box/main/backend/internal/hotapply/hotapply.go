@@ -41,6 +41,9 @@ type Result struct {
 	Changed int
 	// NodeDirect 是这次改写过的规则集 tag(订阅和节点站点直连的两份)。
 	NodeDirect []string
+	// ChainInvalid 表示这次失败是 511 的「链式代理上游无效或存在循环」(仅 mihomo):
+	// 上层(档案 / 节点组 PUT 的 applied)据此把待重启原因按 511 报成 system。
+	ChainInvalid bool
 
 	Created  []string
 	Replaced []string
@@ -50,6 +53,13 @@ type Result struct {
 // NodeTracker 把「节点这一组已应用」记下来(*singbox.Applied 满足)。nil = 不记。
 type NodeTracker interface {
 	RecordNodes(ctx context.Context) error
+}
+
+// WholeTracker 是可选能力:内核整份配置被热加载(mihomo 的 PUT /configs 就是整份 reload)之后,
+// 把「此刻的全部输入」一次性记为已应用(511 实测:mihomo 下改分流热更新后 pendingRestart 为 false)。
+// sing-box 的在线更新只换出站,不用这个,仍走 RecordNodes。
+type WholeTracker interface {
+	RecordWhole(ctx context.Context) error
 }
 
 // Service 按当前内核分派到两条在线更新流程,并负责攒批。
@@ -64,6 +74,10 @@ type Service struct {
 	// (DNS 基础设施 / 入口基础设施),就回 OK=false + Reason + Message,不生成、不写盘、不碰内核。
 	// 对应 511 的 applied{ok:false, reason, message}(如「DNS 接管方式变化需要重新部署」),实测 .5。
 	Infra func(ctx context.Context) (reason, message string)
+	// InfraEarly 非 nil 时在生成配置之前先问:511 只有 DNS 接管方式(dns.mode)变化会压过生成配置,
+	// 回 OK=false + Reason + Message 且不生成、不写盘、不碰内核。其余基础设施类走 Infra(在 mihomo 里
+	// 排到坏链 generate 检查之后,见 MihomoSwap.Infra)。
+	InfraEarly func(ctx context.Context) (reason, message string)
 
 	SignBox *SingBoxSwap
 	Mihomo  *MihomoSwap
@@ -265,10 +279,10 @@ func (s *Service) Apply(ctx context.Context) Result {
 			return Result{OK: true, Skipped: "status", Message: why}
 		}
 	}
-	// 511:基础设施类改动(DNS 接管方式 / DNS 基础设置 / TUN、监听或系统入口)不做在线热更新,
-	// 回 ok:false + reason + message,等用户重新部署(见 511 kernel.(*Manager).applyMihomoHotConfig)。
-	if s.Infra != nil {
-		if reason, msg := s.Infra(ctx); reason != "" {
+	// 511:DNS 接管方式(dns.mode)变化在生成配置之前就拦住(实测 .5:dns.mode 与坏链一起改报
+	// dns-infrastructure,压过 generate)。
+	if s.InfraEarly != nil {
+		if reason, msg := s.InfraEarly(ctx); reason != "" {
 			return Result{OK: false, Reason: reason, Message: msg}
 		}
 	}
@@ -276,7 +290,15 @@ func (s *Service) Apply(ctx context.Context) Result {
 		if s.Mihomo == nil {
 			return Result{OK: true, Skipped: "not-wired"}
 		}
+		// mihomo 的 Infra gate 在 MihomoSwap.Apply 里、坏链 generate 检查之后(511 实测 .5)。
 		return s.Mihomo.Apply(ctx, s.Track, s.Deploying)
+	}
+	// 511:基础设施类改动(DNS 接管方式 / DNS 基础设置 / TUN、监听或系统入口)不做在线热更新,
+	// 回 ok:false + reason + message,等用户重新部署(见 511 kernel.(*Manager).applyMihomoHotConfig)。
+	if s.Infra != nil {
+		if reason, msg := s.Infra(ctx); reason != "" {
+			return Result{OK: false, Reason: reason, Message: msg}
+		}
 	}
 	if s.SignBox == nil {
 		return Result{OK: true, Skipped: "not-wired"}

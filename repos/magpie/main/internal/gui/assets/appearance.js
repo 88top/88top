@@ -17,7 +17,7 @@ window.lookPaint = async function () {
     if (version !== lookVersion) return;
     let st = document.getElementById("lookCSS");
     if (!st) document.head.append((st = Object.assign(document.createElement("style"), { id: "lookCSS" })));
-    st.textContent = r.css || "";
+    st.textContent = (r.css || "").replace(/url\("api\/appearance\/wallpaper/g, () => 'url("' + new URL("api/appearance/wallpaper", document.baseURI).href);
     if (r.mark) markApp(r.mark);
     // shown everywhere in one frame (app.js themeSwap), the panel's tint and
     // the title bar too
@@ -162,18 +162,22 @@ function colorPop(anchor, now, pick) {
 const SHOWS = [10, 16, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100];
 function wallShow(s) {
   const more = s.contrast === "more" || (!s.contrast && matchMedia("(prefers-contrast: more)").matches);
+  const off = !!s.wallpaperOff;
+  const locked = more || off;
   const track = el("div", "eslide wall-show");
   const name = t("How much of the picture shows through");
   track.setAttribute("role", "slider");
   track.setAttribute("aria-label", name);
   track.setAttribute("aria-valuemin", String(SHOWS[0]));
   track.setAttribute("aria-valuemax", String(SHOWS[SHOWS.length - 1]));
-  track.title = more ? t("Increase contrast keeps the picture faint") : name;
-  if (more) track.setAttribute("aria-disabled", "true");
+  track.title = off ? t("Background image is hidden") : more ? t("Increase contrast keeps the picture faint") : name;
+  if (locked) track.setAttribute("aria-disabled", "true");
   else track.tabIndex = 0;
+  const pct = el("span", "wall-show-pct");
+  pct.setAttribute("aria-hidden", "true");
   const rail = el("span", "rail");
   rail.append(el("span", "fill"));
-  track.append(rail, el("span", "knob"));
+  track.append(pct, rail, el("span", "knob"));
   const last = SHOWS.length - 1;
   const cur = s.wallpaperShow || 16;
   let saved = SHOWS.reduce((best, v, i) => (Math.abs(v - cur) < Math.abs(SHOWS[best] - cur) ? i : best), 0), at = saved;
@@ -183,6 +187,7 @@ function wallShow(s) {
     track.style.setProperty("--p", i / last);
     track.setAttribute("aria-valuenow", String(SHOWS[i]));
     track.setAttribute("aria-valuetext", SHOWS[i] + "%");
+    pct.textContent = SHOWS[i] + "%";
   };
   const see = (i) => { show(i); body.setProperty("--wall-veil", `color-mix(in srgb,var(--bg) ${100 - SHOWS[i]}%,transparent)`); };
   let saving = Promise.resolve();
@@ -200,10 +205,15 @@ function wallShow(s) {
     const r = rail.getBoundingClientRect();
     return Math.round(Math.max(0, Math.min(1, (x - r.left) / r.width)) * last);
   };
-  if (!more) {
-    track.onpointerdown = (e) => { track.setPointerCapture(e.pointerId); track.classList.add("drag"); see(stopAt(e.clientX)); };
+  if (!locked) {
+    track.onpointerdown = (e) => {
+      track.setPointerCapture(e.pointerId);
+      track.classList.toggle("pct-above", track.getBoundingClientRect().left < 52);
+      track.classList.add("drag");
+      see(stopAt(e.clientX));
+    };
     track.onpointermove = (e) => { if (track.classList.contains("drag")) see(stopAt(e.clientX)); };
-    track.onpointerup = track.onpointercancel = () => { if (!track.classList.contains("drag")) return; track.classList.remove("drag"); commit(); };
+    track.onpointerup = track.onpointercancel = () => { if (!track.classList.contains("drag")) return; track.classList.remove("drag", "pct-above"); commit(); };
     track.onkeydown = (e) => {
       const to = { ArrowLeft: at - 1, ArrowDown: at - 1, ArrowRight: at + 1, ArrowUp: at + 1, Home: 0, End: last }[e.key];
       if (to === undefined) return;
@@ -290,7 +300,8 @@ function drawWallpaper(s) {
       if (state) state.settings = prefs;
       applyPrefs(prefs);
       renderSettings();
-    } catch (e) { statusErr(e); }
+      return true;
+    } catch (e) { statusErr(e); return false; }
   };
   file.onchange = async () => {
     const f = file.files[0];
@@ -309,12 +320,50 @@ function drawWallpaper(s) {
   choose.type = "button";
   choose.onclick = () => file.click();
   if (!s.wallpaper) { box.replaceChildren(folder, choose, file); return; }
+  const off = !!s.wallpaperOff;
+  const wrap = el("span", "wall-thumb-wrap" + (off ? " off" : ""));
+  wrap.setAttribute("role", "button");
+  wrap.tabIndex = 0;
+  wrap.setAttribute("aria-pressed", String(off));
+  const tip = t(off ? "Click to enable background image" : "Click to hide background image");
+  wrap.title = tip;
+  wrap.setAttribute("aria-label", tip);
   const thumb = el("img", "wall-thumb");
   thumb.alt = "";
   thumb.src = "api/appearance/wallpaper?v=" + s.wallpaper;
-  thumb.onerror = () => thumb.remove(); // a stamp whose file is gone (another computer's settings)
+  thumb.onerror = () => wrap.remove(); // a stamp whose file is gone (another computer's settings)
+  wrap.append(thumb);
+  if (off) {
+    const x = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    x.setAttribute("class", "wall-thumb-x");
+    x.setAttribute("viewBox", "0 0 40 26");
+    x.setAttribute("aria-hidden", "true");
+    // Dark halo under vivid yellow diagonal X so muted state reads clearly on any image (chen B15)
+    x.innerHTML = '<path class="halo" d="M3 3L37 23M37 3L3 23"/><path class="mark" d="M3 3L37 23M37 3L3 23"/>';
+    wrap.append(x);
+  }
+  let toggling = false;
+  const toggleOff = async () => {
+    if (toggling) return;
+    toggling = true;
+    try {
+      const nextOff = !off;
+      if (await send({ off: nextOff })) {
+        status(t(nextOff ? "Background image hidden" : "Background image enabled"), "ok", 5000);
+      }
+    } finally {
+      toggling = false;
+    }
+  };
+  wrap.onclick = toggleOff;
+  wrap.onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggleOff();
+    }
+  };
   const remove = el("button", "text", t("Remove"));
   remove.type = "button";
   remove.onclick = () => send({ remove: true });
-  box.replaceChildren(wallShow(s), thumb, folder, choose, remove, file);
+  box.replaceChildren(wallShow(s), wrap, folder, choose, remove, file);
 }

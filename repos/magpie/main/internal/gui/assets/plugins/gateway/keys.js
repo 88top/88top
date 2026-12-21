@@ -807,6 +807,37 @@ const groupOptions = (groups, out) => (groups || []).map((g) => ({ v: (out ? "!@
 // providers' poll) doesn't drop the click
 let keyModelsLoading = null;
 
+// foldMenu folds the open menu's models unticked in their provider's
+// editor (o.folded, the provider) behind that provider's Show all row
+// (o.unfolds): a click shows them in place, the focus on the first, and a
+// search finds them, the Show all rows gone while it searches (ati121 on
+// GitHub, #10932). openProtoMenu draws a .pm-item per option, in order,
+// and its own search shows what matches first.
+function foldMenu(opts) {
+  const box = document.querySelector(".proto-menu"), q = box?.querySelector(".sc-q");
+  if (!box || !opts.some((o) => o.folded)) return;
+  const items = [...box.querySelectorAll(".pm-item")], opened = new Set();
+  const show = () => items.forEach((b, i) => {
+    const o = opts[i], s = q?.value.trim();
+    if (o.unfolds) b.hidden = !!s || opened.has(o.unfolds);
+    else if (o.folded && !s) b.hidden = !opened.has(o.folded);
+  });
+  items.forEach((b, i) => {
+    const o = opts[i];
+    if (!o.unfolds) return;
+    b.setAttribute("role", "menuitem");
+    b.setAttribute("aria-expanded", "false");
+    b.addEventListener("click", () => {
+      b.setAttribute("aria-expanded", "true");
+      opened.add(o.unfolds);
+      show();
+      items.find((m, j) => opts[j].folded === o.unfolds)?.focus({ preventScroll: true });
+    });
+  });
+  q?.addEventListener("input", show);
+  show();
+}
+
 // gatewayModelsBadge picks the models and the accounts a key may use, in
 // the app's menu: "All models" on hover when it may use any, else which
 // it may, always shown. A pick is sent when the menu closes.
@@ -870,7 +901,13 @@ function gatewayModelsBadge(k) {
       ofProvider.set(under, [...(ofProvider.get(under) || []), o]);
     }
     let listed = "";  // the provider whose models the list is in
+    // a model unticked in its provider's editor folds away behind a Show
+    // all row after the provider's models, unless the key has it
+    // (ati121 on GitHub, #10932); a search finds it all the same
+    let folded = 0;
     const endBlock = () => {
+      if (folded) opts.push({ v: "\x00", unfolds: listed, name: "Show all", note: t(folded === 1 ? "{n} model" : "{n} models", { n: folded }) });
+      folded = 0;
       for (const o of ofProvider.get(listed) || []) opts.push(o);
       ofProvider.delete(listed);
       listed = "";
@@ -899,7 +936,9 @@ function gatewayModelsBadge(k) {
       // asks it whatever the key may use, and the key may ask it itself
       // (/v1/systemone, another magpie's list) only when it is picked
       // (Kautism on Discord)
-      opts.push({ v: m.id, find: m.id, name: m.name, note: m.decides ? m.id + " · " + t("Decision model: a routing group asks it whatever this key may use; pick it so the key may ask it itself") : m.id, literalName: true });
+      const fold = m.unticked && !ms.some((v) => v.toLowerCase() === m.id.toLowerCase());
+      if (fold) folded++;
+      opts.push({ v: m.id, find: m.id, name: m.name, note: m.decides ? m.id + " · " + t("Decision model: a routing group asks it whatever this key may use; pick it so the key may ask it itself") : m.id, literalName: true, folded: fold ? m.provider : undefined });
     }
     endBlock();
     // a provider serving no model now can still be allowed whole, for the
@@ -944,6 +983,7 @@ function gatewayModelsBadge(k) {
         }
       })();
     }, "Models this key may use", "sess-menu", "right", false, "Search models, or type re: and a pattern");
+    foldMenu(opts);
     // "re:^gpt-" and Enter adds the pattern (a regular expression the
     // gateway checks every model id against); the server refuses a bad one
     const q = document.querySelector(".proto-menu .sc-q");
@@ -1720,16 +1760,27 @@ function gatewayLimitEditor(k) {
     if (!models.isConnected || gatewayLimit !== d) return;
     const opts = [{ v: "", name: "All models", note: "" }];
     const seen = new Set();
+    // a model unticked in its provider's editor folds away as in the key's
+    // own list (#10932), unless the limit counts it
+    let folded = 0, listed = "";
+    const fold = () => {
+      if (folded) opts.push({ v: "\x00", unfolds: listed, name: "Show all", note: t(folded === 1 ? "{n} model" : "{n} models", { n: folded }) });
+      folded = 0;
+    };
     // a routing group isn't one: what it picks is counted by the model
     // that served the call
     for (const m of list || []) {
       if (m.group) continue;
+      if (m.provider !== listed) { fold(); listed = m.provider; }
       if (!seen.has(m.provider)) {
         seen.add(m.provider);
         opts.push({ v: m.provider + "/*", find: m.provider + "/*", name: t("Every {provider} model", { provider: m.providerName }), note: m.provider + "/*", literalName: true });
       }
-      opts.push({ v: m.id, find: m.id, name: m.name, note: m.id, literalName: true });
+      const away = m.unticked && !d.models.some((v) => v.toLowerCase() === m.id.toLowerCase());
+      if (away) folded++;
+      opts.push({ v: m.id, find: m.id, name: m.name, note: m.id, literalName: true, folded: away ? m.provider : undefined });
     }
+    fold();
     for (const v of d.models) if (!opts.some((o) => o.v === v)) opts.push({ v, name: v, note: "Not served now", literalName: true });
     // a relay's hundreds are narrowed as the key's own list is (Norharbor_
     // on X): by a model's name or its id
@@ -1738,6 +1789,7 @@ function gatewayLimitEditor(k) {
       paintModels();
       update();
     }, "Models this limit counts", "sess-menu", "left", false, "Search models");
+    foldMenu(opts);
   };
   days.oninput = () => { d.days = days.value; update(); };
   hours.oninput = () => { d.hours = hours.value; update(); };
@@ -1882,11 +1934,14 @@ const restShown = (r) => !!r && (r.notice && !(Date.parse(r.until) > 0) || new D
 // its card (.hint-row); a touch screen keeps the vendor's words in place.
 // An account its vendor disabled for its terms (by "disabled", Rest.Vendor)
 // says so, with no time: it is out until Check again or Remove (canlee886
-// on X: one of two agy accounts banned, and no row said which).
+// on X: one of two agy accounts banned, and no row said which). A ChatGPT
+// API account OpenAI won't let share its plan (by "ineligible") says that
+// the same way, with Add as ChatGPT: the way that account works (zyh6036
+// on X).
 function restLineOf(r, model, title, name, lifted) {
-  const e = Date.parse(r.until) > 0, why = (r.status ? r.status + " " : "") + t(keyFail(r)), time = restBack(r.notice && !e ? r.at : r.until), off = r.by === "disabled" && !r.notice;
-  const s = el("span", "key-rest" + (off ? " off" : ""), off ? t("Disabled by {vendor}", { vendor: r.vendor || t("the vendor") }) : r.notice ? (model ? model + " " : "") + t(e ? "{why} · resets at {time}" : "{why} since {time}", { why, time }) : (model ? t("{model} resting · {why} · back at {time}", { model, why, time }) : t("Resting · {why} · back at {time}", { why, time })) + (r.probed ? " · " + t("checked in the background, back as soon as it answers") : ""));
-  if (off) title = t("The gateway leaves this account out until you check it again or remove it. Appeal with {vendor} first.", { vendor: r.vendor || t("the vendor") });
+  const e = Date.parse(r.until) > 0, why = (r.status ? r.status + " " : "") + t(keyFail(r)), time = restBack(r.notice && !e ? r.at : r.until), nope = r.by === "ineligible" && !r.notice, off = r.by === "disabled" && !r.notice || nope;
+  const s = el("span", "key-rest" + (off ? " off" : ""), nope ? t("Not eligible for subscription sharing") : off ? t("Disabled by {vendor}", { vendor: r.vendor || t("the vendor") }) : r.notice ? (model ? model + " " : "") + t(e ? "{why} · resets at {time}" : "{why} since {time}", { why, time }) : (model ? t("{model} resting · {why} · back at {time}", { model, why, time }) : t("Resting · {why} · back at {time}", { why, time })) + (r.probed ? " · " + t("checked in the background, back as soon as it answers") : ""));
+  if (off) title = nope ? t("The gateway leaves this account out until you check it again or remove it.") : t("The gateway leaves this account out until you check it again or remove it. Appeal with {vendor} first.", { vendor: r.vendor || t("the vendor") });
   const go = el("button", "text key-unrest", t(off ? "Check again" : "Try now"));
   go.onclick = async (e) => {
     e.stopPropagation();
@@ -1901,11 +1956,17 @@ function restLineOf(r, model, title, name, lifted) {
   // its .hint lines: .key-rest-said, then .key-rest-why (what the rest
   // means, and what Try now does)
   const line = el("div", "key-rest-line hint-row", s), add = (c, x) => line.append(el("span", "hint key-rest-" + c, x));
-  if (r.error) add("said", r.error);
+  // the vendor's words, magpie's hint after them in the reader's language
+  if (r.error) add("said", tHint(r.error));
   add("why", r.notice ? t(e ? "The gateway asks it again; this shows until the limit resets" : "The gateway asks it again; this shows until a request on it is answered") : title);
   // a key reaches the card: a notice has no Try now to stop on
   if (r.notice) s.tabIndex = 0;
   else line.append(go), add("why", t(off ? "The next request asks it again. Refused again, it stays out." : "Ends the rest: the next request asks it again. Refused again, it rests again."));
+  if (nope) {
+    const as = el("button", "text key-as-chatgpt", t("Add as ChatGPT"));
+    as.onclick = (e) => { e.stopPropagation(); pluginSignIn("codex", e); };
+    line.append(as);
+  }
   return line;
 }
 

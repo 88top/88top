@@ -778,6 +778,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	profileSvc := profile.New(st, coreAPI, log)
 	subsSvc := subs.New(st, nil)
 	groupsSvc := nodegroups.New(st, groupsCore, subsSvc, nodegroups.ChainsFromProfile(profileSvc))
+	groupsSvc.SetNameInfo(nodegroups.NameInfoFromProfile(profileSvc))
 	profileSvc.SetNameGuard(func(ctx context.Context, next map[string]any) error {
 		nodes, err := subsSvc.PoolNodes(ctx)
 		if err != nil {
@@ -1020,12 +1021,21 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	pendingWatch := hotapply.PendingWatch{Base: applied, Busy: hotSvc.Busy}
 	// 511:基础设施类改动(dns.mode / DNS 基础设置 / TUN、监听或系统入口)不做在线热更新,
 	// 回 ok:false + reason + message(如「DNS 接管方式变化需要重新部署」),等用户重新部署。
-	hotSvc.Infra = func(ctx context.Context) (string, string) {
+	infraGate := func(ctx context.Context) (string, string) {
 		p, err := pendingWatch.Pending(ctx)
 		if err != nil || !p.Pending {
 			return "", ""
 		}
 		return singbox.InfraChange(p.Details)
+	}
+	hotSvc.Infra = infraGate
+	// 511 只有 dns.mode 接管方式变化压过坏链 generate 失败;其余基础设施类排在 generate 之后。
+	hotSvc.InfraEarly = func(ctx context.Context) (string, string) {
+		p, err := pendingWatch.Pending(ctx)
+		if err != nil || !p.Pending {
+			return "", ""
+		}
+		return singbox.InfraChangeEarly(p.Details)
 	}
 	serviceapi.Register(srv.Mux(), serviceapi.Deps{
 		Services:    svcCtl,
@@ -1084,9 +1094,16 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Profile: profileSvc,
 		Apply: func(ctx context.Context) profileapi.ApplyResult {
 			r := hotSvc.RunNow(ctx)
-			return profileapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message, Reason: r.Reason}
+			return profileapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message, Reason: r.Reason, ChainInvalid: r.ChainInvalid}
 		},
 		Pending: pendingRestartDetails,
+		// 511:基础设施类待重启时坏链 generate 失败排在 dns.mode 之后、其余基础设施类之前。
+		ChainInvalid: func(ctx context.Context) bool {
+			if k, err := kernelOf(); err != nil || k != system.KernelMihomo {
+				return false
+			}
+			return hotSvc.Mihomo.ChainInvalid(ctx)
+		},
 	})
 	// 列表接口要算「本订阅有多少节点还没进内核」:直接从**已部署的配置文件**解析出站 tag。
 	// 不用 KernelProxies(那个要问正在运行的内核的 Clash API,内核没在跑就读不到,而
@@ -1144,9 +1161,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		// 462 groups PUT:存完节点组同步做一轮在线换出站,响应带 applied(以及 dangling/renamed)。
 		Apply: func(ctx context.Context) groupsapi.ApplyResult {
 			r := hotSvc.RunNow(ctx)
-			return groupsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+			return groupsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message, Reason: r.Reason, ChainInvalid: r.ChainInvalid}
 		},
-		Pending: pendingRestart,
+		Pending: pendingRestartDetails,
 	})
 
 	// 节点测速和 DNS 上游测试共用的临时目录:临时配置放在数据目录下的 tmp(0700),用完即删
@@ -1901,8 +1918,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	peSvc := policyentries.New(profileSvc, peCore, lists).WithGeo(geoLib)
 	policiesapi.Register(srv.Mux(), policiesapi.Deps{Entries: peSvc})
-	// 连接页「改分流」:按目标查命中的目标分流、在站点集里增删手写规则。只改档案,不自动重启内核(applied 用同一个待重启判断)
-	targetroutingapi.Register(srv.Mux(), targetroutingapi.Deps{Service: targetrouting.New(peSvc, profileSvc), Pending: pendingRestart})
+	// 连接页「改分流」:按目标查命中的目标分流、在站点集里增删手写规则。增删后同步跑一轮在线热更新(511:响应带 changed),
+	// 不自动重启内核;applied 用同一个待重启判断。
+	targetroutingapi.Register(srv.Mux(), targetroutingapi.Deps{
+		Service: targetrouting.New(peSvc, profileSvc), Pending: pendingRestart,
+		Apply: func(ctx context.Context) targetroutingapi.ApplyResult {
+			r := hotSvc.RunNow(ctx)
+			return targetroutingapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+		},
+	})
 
 	// DNS 域名过滤:设置读写、名单预览、下载名单并应用(应用 = 编规则集 + 走一次完整部署:校验 → 原子替换 → 重启 → 健康检查 → 失败回滚)。
 	// 内核没在运行时只更新名单、不部署,不会为了应用名单把代理启动起来。
@@ -2049,6 +2073,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 交给重启(见 hotapply.MihomoSwap 的说明)。
 	hotSvc.Mihomo = &hotapply.MihomoSwap{
 		ConfigFile: cfg.MihomoConfigFile(),
+		Profile:    profileSvc.Get,
+		Infra:      infraGate,
 		// mihomo 只允许加载 -d 工作目录(/data/mihomo)或 SAFE_PATHS 内的文件;放在 etc/ 会被它的
 		// 路径校验直接拒绝(HTTP 400 path is not subpath ...),刷新订阅就永远留下「待重启」。
 		HotFile: filepath.Join(cfg.MihomoHome(), "mihomo.hot.yaml"),
@@ -3157,15 +3183,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				Profiles: profileSvc.Get,
 				Groups:   groupsSvc.Groups,
 				Catalog:  subsSvc.Catalog,
+				// 511:source.selections 取保存的选择快照(openbox/selections),与内核种类无关
 				Selections: func(ctx context.Context) map[string]any {
-					if k, err := kernelOf(); err != nil || (k != "" && k != "sing-box") {
-						return nil
-					}
-					sel, err := singbox.KernelSelections(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
-					if err != nil {
-						return nil
-					}
-					return sel
+					return selectionsStore.Get()
 				},
 				Normalize: func(ctx context.Context, routing map[string]any) (clientbuild.Routing, error) {
 					var out clientbuild.Routing
@@ -3199,6 +3219,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				Kernel:     func(ctx context.Context) string { return singbox.ReadKernelVersion(ctx, cfg.SingBox).Version },
 				GeoDir:     cfg.GeoDir,
 				RulesetDir: filepath.Join(cfg.DataDir, "rulesets"),
+				SingBox:    cfg.SingBox,
+				TmpDir:     os.TempDir(),
 			}).Build(ctx)
 			if err != nil {
 				return nil, err

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/dnsfilter"
+	"github.com/timeflysoon/Open-Box/backend/internal/hotapply"
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
 	"github.com/timeflysoon/Open-Box/backend/internal/profile"
 	"github.com/timeflysoon/Open-Box/backend/internal/singbox"
@@ -23,6 +24,8 @@ type ApplyResult struct {
 	Skipped string
 	Message string
 	Reason  string
+	// ChainInvalid:这次失败是 511 的链式代理上游无效 / 成环(mihomo),待重启原因按 511 报 system。
+	ChainInvalid bool
 }
 
 // ApplyFunc 是保存档案后同步跑的一轮在线热更新(511:基础设施类改动之外走这一步)。
@@ -36,12 +39,16 @@ type Deps struct {
 	Profile *profile.Service
 	Apply   ApplyFunc
 	Pending PendingFunc
+	// ChainInvalid 报告当前档案在 mihomo 下有没有上游无效 / 成环的启用链式代理(只在基础设施类
+	// 待重启时用:511 里坏链 generate 失败排在 dns.mode 之后、其余基础设施类之前)。
+	ChainInvalid func(ctx context.Context) bool
 }
 
 type handlers struct {
-	p       *profile.Service
-	apply   ApplyFunc
-	pending PendingFunc
+	p            *profile.Service
+	apply        ApplyFunc
+	pending      PendingFunc
+	chainInvalid func(ctx context.Context) bool
 }
 
 type pendingRestart struct {
@@ -61,7 +68,7 @@ type applied struct {
 
 // Register 把本分组的接口挂到 mux 上。
 func Register(mux *http.ServeMux, d Deps) {
-	h := &handlers{p: d.Profile, apply: d.Apply, pending: d.Pending}
+	h := &handlers{p: d.Profile, apply: d.Apply, pending: d.Pending, chainInvalid: d.ChainInvalid}
 	mux.HandleFunc("/api/openbox/profile", httpx.Methods(map[string]http.HandlerFunc{
 		http.MethodGet: h.get,
 		http.MethodPut: h.put,
@@ -85,6 +92,9 @@ func withLegacyTopLevel(p map[string]any) map[string]any {
 		return p
 	}
 	for _, k := range []string{"custom", "fallbackDefault", "fallbackIcon", "fallbackName", "policies"} {
+		if _, has := p[k]; has {
+			continue
+		}
 		if v, ok := routing[k]; ok {
 			p[k] = v
 		}
@@ -127,17 +137,35 @@ func (h *handlers) appliedAfterPatch(ctx context.Context) *applied {
 		}
 	}
 	if pending {
+		// 511 实测(.5):dns.mode 接管方式变化在生成配置之前就拦住,压过坏链 generate 失败;
+		// 其余基础设施类(DNS 基础设置 / 入口类)排在坏链检查之后。
+		if reason, msg := singbox.InfraChangeEarly(details); reason != "" {
+			ap.OK = false
+			ap.Reason = reason
+			ap.Message = msg
+			ap.PendingRestart = pendingRestart{Pending: true, Reasons: singbox.InfraReasons(details), Details: details}
+			return &ap
+		}
+		if h.chainInvalid != nil && h.chainInvalid(ctx) {
+			ap.OK = false
+			ap.Reason = "generate"
+			ap.Message = hotapply.MihomoChainInvalidMessage
+			ap.PendingRestart = pendingRestart{Pending: true, Reasons: []string{"system"}, Details: details}
+			return &ap
+		}
 		if reason, msg := singbox.InfraChange(details); reason != "" {
 			ap.OK = false
 			ap.Reason = reason
 			ap.Message = msg
-			ap.PendingRestart = pendingRestart{Pending: true, Reasons: reasons, Details: details}
+			ap.PendingRestart = pendingRestart{Pending: true, Reasons: singbox.InfraReasons(details), Details: details}
 			return &ap
 		}
 	}
+	chainInvalid := false
 	if h.apply != nil {
 		r := h.apply(ctx)
 		ap.OK, ap.Changed, ap.Skipped, ap.Message, ap.Reason = r.OK, r.Changed, r.Skipped, r.Message, r.Reason
+		chainInvalid = r.ChainInvalid
 	}
 	if h.pending != nil {
 		pending, reasons, details = h.pending(ctx)
@@ -148,6 +176,12 @@ func (h *handlers) appliedAfterPatch(ctx context.Context) *applied {
 		if pending {
 			ap.PendingRestart.Details = details
 		}
+	}
+	// 511 实测(.5):mihomo 下链式代理上游无效 / 成环时 applied{ok:false, reason:"generate",
+	// message:"有链式代理的上游无效或存在循环，无法切换到 mihomo"} 的 pendingRestart 只报
+	// reasons:["system"](明细照旧,如 ["chain_proxies"]),不报 nodes。
+	if chainInvalid && ap.PendingRestart.Pending {
+		ap.PendingRestart.Reasons = []string{"system"}
 	}
 	return &ap
 }
