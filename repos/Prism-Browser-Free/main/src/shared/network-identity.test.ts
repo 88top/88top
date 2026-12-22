@@ -8,6 +8,15 @@ describe('proxy-derived network identity', () => {
     expect(localeForCountry('US')).toEqual({ language: 'en-US', acceptLanguages: 'en-US,en' })
   })
 
+  it('covers countries beyond the original shortlist and ignores unknown codes', () => {
+    expect(localeForCountry('PL')).toEqual({ language: 'pl-PL', acceptLanguages: 'pl-PL,pl,en-US,en' })
+    expect(localeForCountry('ae')).toEqual({ language: 'ar-AE', acceptLanguages: 'ar-AE,ar,en-US,en' })
+    expect(localeForCountry('UA')).toEqual({ language: 'uk-UA', acceptLanguages: 'uk-UA,uk,en-US,en' })
+    expect(localeForCountry('GH')).toEqual({ language: 'en-GH', acceptLanguages: 'en-GH,en' })
+    expect(localeForCountry('XK')).toEqual({ language: 'sq-XK', acceptLanguages: 'sq-XK,sq,en-US,en' })
+    expect(localeForCountry('XX')).toBeUndefined()
+  })
+
   it('uses verified proxy geography as one atomic identity', () => {
     const fingerprint = defaultFingerprint(1)
     const identity = effectiveNetworkIdentity(fingerprint, {

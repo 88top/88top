@@ -1,0 +1,2 @@
+# 内核补丁按字节做 SHA-256 校验（tools/kernel-lock.json），任何平台检出都必须保持 LF。
+*.patch -text

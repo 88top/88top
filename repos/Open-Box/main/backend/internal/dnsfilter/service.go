@@ -3,6 +3,7 @@ package dnsfilter
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -50,6 +51,8 @@ type listState struct {
 	UnsupportedExamples []string `json:"unsupportedExamples,omitempty"`
 	UpdatedAt           int64    `json:"updatedAt"` // 毫秒
 	Error               string   `json:"error,omitempty"`
+	FailedAt            int64    `json:"failedAt,omitempty"`
+	FailedUrl           string   `json:"failedUrl,omitempty"`
 }
 
 type state struct {
@@ -67,9 +70,12 @@ type ProfileReader interface {
 type Service struct {
 	Profiles ProfileReader
 	Store    *store.Store
-	CacheDir string  // 名单原文缓存目录
-	RulesDir string  // 规则集目录(过滤产物的 .srs 放这里)
-	Fetch    Fetcher // 下载名单;nil 时只能用缓存
+	CacheDir string // 名单原文缓存目录
+	RulesDir string // 规则集目录(过滤产物的 .srs 放这里;511 与缓存同在 data/dns-filter)
+	// MihomoDir 是 mihomo 的 -d 目录(<DataDir>/mihomo):过滤产物写 filter-<key>.json,配置用
+	// openbox-dns-policy.filter 指过去。空 = 不写(测试/旧调用)。
+	MihomoDir string
+	Fetch     Fetcher // 下载名单;nil 时只能用缓存
 	// Write 把各组编成 <dir>/<tag>.srs(已有的跳过,不删任何文件)。
 	Write func(ctx context.Context, dir string, groups []Group) error
 	// Prune 删掉 dir 里不在 groups 里的 dns-filter-*.srs;只在新配置已成功应用后调用,可为 nil。
@@ -147,16 +153,17 @@ func (sv *Service) Status(ctx context.Context) (Status, error) {
 		return Status{}, err
 	}
 	out := BuildStatus(s)
-	for _, l := range s.Lists {
-		if ls, ok := st.Lists[l.ID]; ok && ls.URL == l.URL {
-			path, hash := ls.Path, ls.Hash
-			if path == "" || hash == "" {
-				if _, p, h, ok := sv.readListCache(l.ID, ls); ok {
-					path, hash = p, h
-				}
+	out.Lists = map[string]ListStat{}
+	for id, ls := range st.Lists {
+		path, hash := ls.Path, ls.Hash
+		if ls.URL != "" && (path == "" || hash == "") {
+			if _, p, h, ok := sv.readListCache(id, ls); ok {
+				path, hash = p, h
 			}
-			out.Lists[l.ID] = ListStat{URL: l.URL, Path: path, Hash: hash, Count: ls.Count, Unsupported: ls.Unsupported, UnsupportedExamples: ls.UnsupportedExamples, UpdatedAt: ls.UpdatedAt, Error: ls.Error}
 		}
+		out.Lists[id] = ListStat{URL: ls.URL, Path: path, Hash: hash, Count: ls.Count, Unsupported: ls.Unsupported,
+			UnsupportedExamples: ls.UnsupportedExamples, UpdatedAt: ls.UpdatedAt, Error: ls.Error,
+			FailedAt: ls.FailedAt, FailedUrl: ls.FailedUrl}
 	}
 	out.Pending = pending(s, st.Applied)
 	out.Applied = st.Applied
@@ -296,6 +303,12 @@ func (sv *Service) apply(ctx context.Context, update bool, listID string) error 
 			if p != nil {
 				parsed[l.ID] = p
 			}
+			if err != nil && p == nil && force {
+				// 511 prepareDnsFilter:点名更新 / 更新全部时,新名单下载或解析失败(没有旧缓存可用)直接抛错:
+				// 先把这份失败状态(以及前面已成功的名单状态)落库,再回 400 "<名单名>: <原因>"。
+				_ = sv.update(func(st *state) { mergeStats(st, stats) })
+				return &InputError{Msg: l.Name + ": " + err.Error()}
+			}
 		}
 		art = Compile(s, parsed)
 		if len(art.Blocks) == 0 {
@@ -309,6 +322,11 @@ func (sv *Service) apply(ctx context.Context, update bool, listID string) error 
 			return ctx.Err()
 		}
 		return fmt.Errorf("编译名单规则集失败: %w", err)
+	}
+	if s.Enabled && sv.MihomoDir != "" {
+		if err := writeMihomoFilterArtifact(sv.MihomoDir, art); err != nil {
+			return fmt.Errorf("写 mihomo 过滤产物失败: %w", err)
+		}
 	}
 	var core map[string]any
 	if s.Enabled {
@@ -326,12 +344,44 @@ func (sv *Service) apply(ctx context.Context, update bool, listID string) error 
 	if sv.Prune != nil {
 		sv.Prune(sv.RulesDir, art.Groups)
 	}
+	sv.pruneMihomoFilters(art.Key)
 	uerr := sv.update(func(st *state) { st.Applied = &Applied{Enabled: s.Enabled, Key: art.Key} })
 	sv.mc.invalidate() // 刚应用完:查询记录的「被拦截」判断马上按新名单来,不等 TTL
 	if uerr != nil {
 		return fmt.Errorf("已应用,但记录状态失败: %w", uerr)
 	}
 	return nil
+}
+
+// writeMihomoFilterArtifact 把过滤产物写成 511 的 mihomo 过滤文件 <MihomoDir>/filter-<key>.json。
+func writeMihomoFilterArtifact(dir string, a *Artifact) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(a.ForMihomo())
+	if err != nil {
+		return err
+	}
+	return store.WriteFileAtomic(filepath.Join(dir, "filter-"+a.Key+".json"), data, 0o600)
+}
+
+// pruneMihomoFilters 删掉 mihomo 目录里不再引用的旧 filter-*.json(只在本次已成功应用之后调用)。
+func (sv *Service) pruneMihomoFilters(key string) {
+	if sv.MihomoDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(sv.MihomoDir)
+	if err != nil {
+		return
+	}
+	keep := "filter-" + key + ".json"
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || name == keep || !strings.HasPrefix(name, "filter-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		_ = os.Remove(filepath.Join(sv.MihomoDir, name))
+	}
 }
 
 func mergeStats(st *state, stats map[string]listState) {
@@ -365,12 +415,14 @@ func (sv *Service) loadList(ctx context.Context, l List, force bool) (*Parsed, l
 		return cached, prev, nil
 	}
 	fail := func(msg string) (*Parsed, listState, error) {
+		failedAt := sv.now().UnixMilli()
 		if cached != nil {
 			prev.Error = msg + "(沿用上次下载的内容)"
 			prev.Path, prev.Hash = cachedPath, cachedHash
+			prev.FailedAt, prev.FailedUrl = failedAt, l.URL
 			return cached, prev, errors.New(msg)
 		}
-		return nil, listState{URL: l.URL, Error: msg}, errors.New(msg)
+		return nil, listState{Error: msg, FailedAt: failedAt, FailedUrl: l.URL}, errors.New(msg)
 	}
 	if sv.Fetch == nil {
 		return fail("没有配置名单下载服务")
@@ -383,9 +435,10 @@ func (sv *Service) loadList(ctx context.Context, l List, force bool) (*Parsed, l
 	if err != nil {
 		return fail("名单解析失败:" + err.Error())
 	}
-	if len(p.Entries) == 0 {
-		// 内容不是名单(比如返回了网页)或者全是不支持的写法:不能拿它覆盖缓存、也不能当成一份空名单
-		return fail(fmt.Sprintf("名单里没有一条能用的规则(%d 条写法不支持)", p.Unsupported))
+	if p.RuleCount() == 0 {
+		// 511/462:没有任何识别出的规则(空正文、评论、网页或二进制字节宽松解码后全是 unsupported):
+		// 不覆盖缓存、不当作空名单;点名更新时接口直接回 400 "<名单名>: <这句话>"。
+		return fail("名单没有可用的 DNS 规则（不接受网页或空正文）")
 	}
 	hash := contentHash16(body)
 	path := sv.cachePathWithHash(l.ID, hash)
@@ -398,7 +451,7 @@ func (sv *Service) loadList(ctx context.Context, l List, force bool) (*Parsed, l
 		}
 	}
 	return p, listState{
-		URL: l.URL, Path: path, Hash: hash, Count: len(p.Entries), Unsupported: p.Unsupported,
+		URL: l.URL, Path: path, Hash: hash, Count: p.RuleCount(), Unsupported: p.Unsupported,
 		UnsupportedExamples: p.UnsupportedExamples, UpdatedAt: sv.now().UnixMilli(),
 	}, nil
 }

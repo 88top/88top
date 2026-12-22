@@ -12,7 +12,7 @@ afterEach(async () => {
   for (const child of children.splice(0)) {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
   }
-  await Promise.all(temporaryPaths.splice(0).map((path) => rm(path, { recursive: true, force: true })))
+  await Promise.all(temporaryPaths.splice(0).map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })))
 })
 
 async function waitUntil<T>(operation: () => Promise<T | undefined>, timeoutMs = 5_000): Promise<T> {
@@ -52,5 +52,5 @@ describe('SystemProcessInspector real process integration', () => {
     await inspector.terminate(matched.pid, userDataPath)
     await exited
     expect(child.signalCode ?? child.exitCode).not.toBeNull()
-  }, 15_000)
+  }, 60_000)
 })

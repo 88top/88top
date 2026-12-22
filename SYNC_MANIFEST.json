@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "4cae3d3a131930299715ed1e3844019c47c5994a"
+      "remote_sha": "3e924804c317bb3577dc3312c9b9744a3d518e85"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "553e5de0c0e2a811836d5234fb393bc4d566fff6"
+      "remote_sha": "eaf2e5fe2419d0aabd601b3c728d339d95f5fceb"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -328,7 +328,7 @@
   },
   "timeflysoon/rule": {
     "main": {
-      "remote_sha": "9218f08bd3c803add9f1168abd43cf5db821860b"
+      "remote_sha": "7d356addcca3faa08f18ec82397fe81399bdf376"
     },
     "release": {
       "remote_sha": "522671a42444d3cc10b0a05d4064a8764cdb62dc"
@@ -353,7 +353,7 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "1f9a023128f9f4236a8511e1e0f321647361252a"
+      "remote_sha": "370e83616cf11b70076729267982be4c0476f628"
     }
   },
   "timeflysoon/store": {
@@ -408,7 +408,7 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "8ab934edeec7ff53dab78f0e7212c983996258dc"
+      "remote_sha": "f586c23efa96d941649cab82f4ab830e664cc702"
     }
   },
   "timeflysoon/weasel": {
@@ -444,7 +444,7 @@
   },
   "timeflysoon/Prism-Browser-Free": {
     "main": {
-      "remote_sha": "09c74e3d3f89c533d6b02c62c1939bf14319e030"
+      "remote_sha": "27182a4e2f810eb5a876326822aff4857f3ff8ec"
     }
   },
   "timeflysoon/ungoogled-chromium-windows": {
@@ -464,10 +464,10 @@
   },
   "timeflysoon/Open-Box": {
     "catch-up-upstream": {
-      "remote_sha": "39855a39f6bb6588f4ed4351bcc2efc36db310ea"
+      "remote_sha": "d2b2e2cba21c842d72d24376f4831cd85df4d0c7"
     },
     "main": {
-      "remote_sha": "6bca6df2c45a477cddd2a0d5b8569b9d7152bedb"
+      "remote_sha": "6b094b8b96fcea408ac48eb7f9940be18d15a859"
     },
     "backup": {
       "remote_sha": "75eaa877c975575a25d11f7e297042036ff63c57"
@@ -483,7 +483,7 @@
   },
   "timeflysoon/honk": {
     "main": {
-      "remote_sha": "9ca740debd39db84d4f8e3a337d8eb8c0b8e42da"
+      "remote_sha": "d35bc83d35b378a1a748e4ba7af0bd8f376dbbca"
     }
   },
   "timeflysoon/RunFilesBuilder": {
@@ -498,7 +498,7 @@
   },
   "timeflysoon/magpie": {
     "main": {
-      "remote_sha": "757c20deefb6a63d4462174c5f91a192145c65c5"
+      "remote_sha": "d6f224b544d2d48613c9e9dcd8c6a7697589e0ce"
     }
   }
 }

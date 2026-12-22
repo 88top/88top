@@ -221,7 +221,7 @@
 
 > 实现约定(M2):`dns/flush-cache` 只接受 POST,回 `{ kernel, dnsmasq, resolved }`(每层是否清成功,各层独立);至少一层成功是 200,全都没清掉是 503 加 `error`。内核层走 sing-box 的 `POST /cache/dns/flush`,dnsmasq 层发 SIGHUP,resolved 层 `resolvectl flush-caches`;只让缓存失效,不改配置、不重启。
 
-> 实现约定(M2):`dns/upstream-test` 只接受 POST,请求 `{ side: "direct" | "proxy", server, protocol, port? }`:`server` 只收 IPv4 / IPv6 或 `wan`(不收域名),`protocol` 只有 `udp` / `tcp`(缺省:直连 udp、代理 tcp),`port` 缺省 53;不合法回 400 加 `error`,没有 sing-box 或核心不可用回 503。测了但没通是 200、`ok: false` 加 `error`(超时、上游回错误码、内核起不来都在里面)。做法:起临时 sing-box,只开 127.0.0.1 的 direct 入站并把进来的 DNS 查询劫持给内核自己的 DNS 模块,内核 DNS 里只有被测的这一台,后端发一个 A 查询并计时,所以测的是内核按所选协议、经所选线路真的去问。`wan` 固定直连、固定 UDP 53,测系统上游 DNS 的第一台(读不到按地区退回 223.5.5.5 / 1.1.1.1,并写进 `note`),`wan` 为真。代理侧经生成配置的兜底出站(`route.final`)去连,`policy` 是这个出口的名字,`via` / `chain` 是它当前默认选中的节点和逐跳线路(链首在前);出口是自动选择组时内核按延迟挑,`via` 只能写组名并在 `note` 里说明;兜底出口是直连时 `via` 为空。测试域名取档案:代理侧 `testUrl` 的主机、直连侧 `directTestUrl` 的主机。`warning` 暂不出现:解析之后再请求测速地址那一步没有做。
+> 实现约定(511 对齐):`dns/upstream-test` 只接受 POST,请求 `{ side: "direct" | "proxy", server, protocol, port?, bootstrap? }`。`side` 只认 `direct` / `proxy`;`protocol` 必填且区分大小写,只认 `udp` / `tcp` / `tls` / `https`(不再按 side 缺省);`port` 缺省按协议 `udp/tcp=53`、`tls=853`、`https=443`,显式值必须 1~65535(`null` 当缺省)。`server=wan` 固定直连 UDP 53 并测系统上游 DNS 第一台(读不到按地区退回并在 `note` 说明)。其它地址按协议 511 校验:`udp/tcp` 只收裸 IP;`tls` 收 IP / 域名(含单标签)/ `tls://host[:port]`;`https` 只收完整 `https://` URL(不带查询串、用户信息、片段,端口以 URL 内嵌优先)。`bootstrap` 为 `{server(IP|wan), protocol(udp|tcp), port}` 时作为解析 DoT/DoH 主机名的解析器(未指定用本机解析),`null`/省略忽略。不合法回 400 加 `error`,没有 sing-box 或核心不可用回 503。做法按 462 `api/dns-upstream-test.mjs` 与 511 实测:写临时配置跑 `sing-box tools fetch -c <配置> <directTestUrl>`(15s 上限),`describeFetchFailure` 从 stderr 取 `lookup <host>:` 原因并映射 511 文案;DNS 成功但取测速地址失败回 `ok:true` + `warning:"解析成功,但取测速地址失败:<原因>"`,`ms` 是完整进程耗时;直连失败回 `ok:false` 和真实 `ms`(拒绝约 90ms、静默超时约 10s)。配置含候选上游(DoH URL 拆主机/端口/路径,主机名用 bootstrap 或本机解析器,`ipv6` 决定 strategy,Linux 带 `route.default_mark=0x2024`);代理侧按 `penetration.QueryWithOptions` 以 udp/tcp 与端口做目标分流:拒绝直接报错,命中直连/站点集选直连写 `按目标分流,<server> 走直连(「owner」)` 并从路由器直连测,走节点则取该线路节点出站与节点 DNS 解析器并把候选上游 detour 到节点,输出 `via`(逐跳 ` → `)/`chain`/`policy`。
 
 ## `/api/openbox/dns-filter`
 
@@ -236,7 +236,9 @@
 
 实现约定(M2):`apply` 请求体可空,`{ update?: bool, listId?: string }`:`update` 为真重新下载启用的名单(带 `listId` 只重下那一份),否则只下载没有缓存的;之后编成规则集并走一次完整部署,成功返回新的状态。关闭过滤时也走 `apply`(把规则撤下来),不下载名单。错误码:409 = 已有应用在进行,或内核没在运行(名单已更新保存但没应用,不会替用户启动内核);400 = 没有这份名单 / 一份能用的名单都没有;500 = 部署失败(`error` 里写着回滚情况);503 = 没接应用服务。GET 返回的 `lists[id].error` 是上次下载 / 解析失败的原因(失败时沿用上次的缓存),`pending` 表示设置与已应用的不一致。
 
-实现约定(M2,`records` / `summary`):数据来自 dnsmasq 的查询日志文件(启动参数 `-dns-query-log` / 环境变量 `OPENBOX_DNS_QUERY_LOG`,默认空 = 不读;后端只读这个文件,不改 dnsmasq 配置)。没有日志来源时两个接口照常回 200:`records` 是空页,`summary` 的各项数字为 0、`averageMs` 为 `null`、`hourly` 仍是 24 项、`connected` 为假;`DnsFilterStatus.connected` 同样取自日志是否在读。`records`:新的在前,`result` 为空是全部、`dnsmasq` 是 dnsmasq 自己答的(`cached` + `local`)、其余按 `blocked` / `allowed` / `error` / `unknown` / `cached` / `local` 精确匹配,`search` 在域名、来源地址、名单名里找子串(不分大小写),每页最多 100 条(默认 20),页码超出时收回到最后一页;`via` 恒为 `dnsmasq`,`elapsed` 只有上游应答的才有(毫秒,按后端读到 query 行和 reply 行的时间差算,没有就是 `null`),`list` 只有 `blocked` 的有。`blocked` 的判断:dnsmasq 日志里被拦的域名和真不存在的域名一样是 NXDOMAIN,所以应答是 NXDOMAIN 时再拿域名对一遍已应用的名单(规则与 core 的 `dnsFilter` 一致),对上才标 `blocked`;过滤没启用、没应用过、读不到名单缓存时一律不标。`summary`:最近 24 个整点小时(含当前这一小时,旧的在前),`hourly[].hour` 是该小时开始的毫秒时间戳,`elapsed` 是耗时总和(毫秒)、`timed` 是有耗时的条数,`topDomains` 取前 10。记录在内存里最近 2000 条,统计保留 48 小时,每 30 秒有变化就落盘到数据目录的 `dns-query-log.json`。
+实现约定(M2,`records` / `summary`):数据来自 dnsmasq 的查询日志文件(启动参数 `-dns-query-log` / 环境变量 `OPENBOX_DNS_QUERY_LOG`,默认空 = 不读;后端只读这个文件,不改 dnsmasq 配置)。没有日志来源时两个接口照常回 200:`records` 是空页,`summary` 的各项数字为 0、`averageMs` 为 `null`、`hourly` 仍是 24 项、`connected` 为假;`DnsFilterStatus.connected` 同样取自日志是否在读。`records`:新的在前,`result` 为空是全部、`dnsmasq` 是 dnsmasq 自己答的(`cached` + `local`)、其余按 `blocked` / `allowed` / `error` / `unknown` / `cached` / `local` 精确匹配,`search` 在域名、来源地址、名单名里找子串(不分大小写),每页最多 100 条(默认 20),页码超出时收回到最后一页;`via` 恒为 `dnsmasq`,`elapsed` 只有上游应答的才有(毫秒,按后端读到 query 行和 reply 行的时间差算,没有就是 `null`),`list` 只有 `blocked` 的有。`blocked` 的判断:dnsmasq 日志里被拦的域名和真不存在的域名一样是 NXDOMAIN,所以应答是 NXDOMAIN 时拿域名和配对查询记录的 `QType` 对一遍已应用的名单(规则与 core 的 `dnsFilter` 一致,含 `$dnstype`/`$denyallow` 条件),对上才标 `blocked`;过滤没启用、没应用过、读不到名单缓存时一律不标。`summary`:最近 24 个整点小时(含当前这一小时,旧的在前),`hourly[].hour` 是该小时开始的毫秒时间戳,`elapsed` 是耗时总和(毫秒)、`timed` 是有耗时的条数,`topDomains` 取前 10。记录在内存里最近 2000 条,统计保留 48 小时,每 30 秒有变化就落盘到数据目录的 `dns-query-log.json`。
+
+> 511 对齐补充:过滤产物与名单缓存同在 `<DataDir>/dns-filter/`,规则集 tag 按 511 命名 `dns-filter-<名单id>-block|important|allow|allow-important`(分片追加 `-2`/`-3`…)、用户放行 `dns-filter-user-allow`(不再带内容哈希);`applied.key` / 部署元数据 `dnsFilter.key` / core 期望 key 统一用 511 `filterKey`(`SettingsKey511`,默认档案 `9c84f4ffb8b87c31`)。`apply` 同时写 mihomo 过滤产物 `<DataDir>/mihomo/filter-<key>.json`(`{names, rules, sets}`,成功部署后清理旧文件),mihomo 装配在有该文件且过滤开启时把路径写进 `dns.openbox-dns-policy.filter`。`/api/openbox/config/preview` 在档案开了过滤但对应产物未就绪时按 511 返回 500 `{"message":"域名过滤名单尚未准备好,请更新名单后应用 DNS 设置"}`(不再悄悄当作关闭)。解析器对齐 462/511 语法:支持 `||`/`|`、`^`、通配符 `*`→`domain_regex`、`/regex/`、`$important`、`$dnstype=A|AAAA`(含 `~` 取反)、`$denyallow=...`、`$dnsrewrite=0.0.0.0|::`、hosts 仅 `0.0.0.0`/`127.0.0.1`/`::`;分组保序去重、单行 UTF-16 >4096 或识别行数 >250000 拒绝、`chunkRules` 每份 25000 条且大规则切段保留附加条件;正文按 JS `Buffer.toString('utf8')` 宽松解码(二进制字节→U+FFFD/控制字符,不整份拒绝),预览对空/注释/二进制均返回 200 解析结果,0 条规则在 `apply` 点名更新/更新全部时返回 400 `<名单名>: 名单没有可用的 DNS 规则（不接受网页或空正文）` 并记失败状态 `{count:0,unsupported:0,updatedAt:0,error,failedAt,failedUrl}`;预览返回 511 `ruleCount`/`count`/`unsupported`/`unsupportedExamples`;用户 `allowDomains` 编成单条规则集(精确/泛域名,泛域名只匹配子域),mihomo sets 仅 `domain`/`domain_suffix` 排序去重。
 
 ## `/api/openbox/factory-reset`
 
@@ -472,6 +474,8 @@
 | POST | `/api/openbox/site-latency` | `testSiteLatency` (api/openbox.ts) | OpenboxSiteLatencyRun | (sites: OpenboxSiteInput[]) |
 | GET | `/api/openbox/site-latency/history` | `fetchSiteLatencyHistory` (api/openbox.ts) | Partial<OpenboxSiteLatencyHistory> | () |
 
+实现约定(511 对齐):GET 不带参数按面板设置 `config/test-sites` 里的站点(缺项/整条缺失用默认四站)经当前分流真实测一轮,POST 用请求体 `{sites:[{id,url}]}`;站点 1–8 个、id 为小写字母数字横线、URL 必须是 http(s) 且主机非空,非法请求体统一 400 `站点表不合法(1–8 个,id 为小写字母数字横线)`(坏 JSON/数组/null/元素非对象同样处理);响应 `{sites, testedAt, history, timeoutMs}`,每个站点带 `id/name/url/icon`,结果含 `delay/node/ok`,history 按 id 保留最近记录。前端测试站点输入框红框与 `v-tip` 提示只按同一 URL 规则校验,空/非法地址不提交测速。`config/test-sites` 同时经 `/client/v1/:routerId/regions` 的 `testSites`(含 `iconSvg`)与 `testSettings`(speedtest-url/direct-test-url/timeout/low/medium 阈值)下发给 App。
+
 ## `/api/openbox/subscription-shares`
 
 实现约定(M2,管理部分):记录存 `subscription-shares.json`;列表 `{ shares }`,新建 / 修改 / 换 token `{ share }`,删除 `{ ok: true }`。新建带的 `token` 合格(32–128 位字母数字 `-` `_`)且没被占用才用,否则换新;PATCH 只改传了的字段,`regenerate: true` 才换 token,不收客户端指定的 token;新选的订阅必须存在,这条分享里已有的订阅 id 照旧保留。对外的 `GET /sub/<token>` 已实现:按 User-Agent 或 `?format=` 选 base64/singbox/clash;token 存 SHA-256 查找;失败统一 404;IP 限速 429;ETag/304;`Subscription-Userinfo`;`Cache-Control: no-store`。
@@ -559,6 +563,9 @@
 |---|---|---|---|---|
 | GET | `/api/storage` | `fetchRemoteSnapshot` (helper/persistentStorage.ts:85) | `{ entries: Record<string,string> }` | — |
 | PUT | `/api/storage` | `saveRemoteSnapshot` (helper/persistentStorage.ts:108) | `{ ok, count }`(前端不读响应体) | `{ entries }`,整体替换;只保留 `config/` 开头的字符串条目 |
+| PATCH | `/api/storage` | —(511 对齐,前端预留) | `{ ok, updated, removed }` | `{ entries?, removed? }`;合并 entries 并删除 removed,同样过滤非法条目 |
+
+实现约定(511 对齐):设置按 `config/<键>` 一行一条存 `app_storage`(裸键,不存 `openbox/` 前缀);PUT/PATCH 只接受字符串值,`config/access-password-authenticated` 丢弃,单个请求最多 2000 条、键最长 256 字节、请求体上限 4 MiB;`entries`/`removed` 不是合法形状回 400 `entries must be an object with string values` / `entries must be an object with string values and removed must be an array of keys`。前端 `persistentStorage.ts` 启动时先 GET 全量快照到 `localStorage`(只读成功后才允许回传),之后 `config/` 下写入经 400ms 防抖 PUT 全量快照;`config/test-sites`(测试站点 JSON 数组,id 固定 `baidu/google/openai/telegram`,字段 icon/name/url)随该链路持久化。`/api/background-image` 为单独一行 `__background_image__`(PUT 必须是 `data:image/` 开头,上限 12 MiB;DELETE 清空后 GET 返回空串)。备份导出的 `panelSettings` 只含 `config/` 开头的非 password 键,导入时整体替换且保留本机已有的名字含 password 的键;全新安装/恢复出厂由 `internal/panelseed` 播种 511 随包默认(`corner-radius=16`、`dashboard-transparent=75`、`blur-intensity=7`、`custom-background-image=local-image-1788361724032`)与默认背景图,老库无背景时按 `openbox/repair/panel-defaults-20261209` 补一次且不动用户调过的值。
 
 ## 已知缺口(前端在调、后端还没有,2026-11-23 对账)
 
@@ -600,6 +607,6 @@
 ### App 公开路由(对齐上游,已实现)
 
 - `GET /client/v1/home/:routerId` → `{ok:true}`。
-- `GET /client/v1/:routerId/regions` → `{groups, nodes, server, background, testSites}`。
+- `GET /client/v1/:routerId/regions` → `{groups, nodes, server, background, testSites, testSettings, version}`:其中 `testSites` 取面板设置 `config/test-sites`(缺省为随包四站 `baidu/google/openai/telegram`,每项补 `iconSvg`),`testSettings` 取 `config/speedtest-url` / `config/direct-test-url` / `config/speedtest-timeout` / `config/low-latency` / `config/medium-latency`(缺省 `http://www.gstatic.com/generate_204`、华为 connectivitycheck、5000/500/1000)。
 - `GET /client/v1/:routerId/background`:面板背景图(与 `config/:token/background` 同一张),只校验 routerId。
 - `GET /client/v1/:routerId/geodata/:tag`:规则库文件,只校验 routerId,不要求 token。

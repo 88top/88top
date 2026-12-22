@@ -28,7 +28,26 @@ if (process.env.PRISM_E2E === '1' && process.env.PRISM_E2E_USER_DATA && isAbsolu
   app.setPath('userData', process.env.PRISM_E2E_USER_DATA)
 }
 
+function isSafeExternalUrl(url: string): boolean {
+  try {
+    const { protocol } = new URL(url)
+    return protocol === 'https:' || protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+function isSameOrigin(url: string, allowedBase: string | undefined): boolean {
+  if (!allowedBase) return false
+  try {
+    return new URL(url).origin === new URL(allowedBase).origin
+  } catch {
+    return false
+  }
+}
+
 function createWindow(): BrowserWindow {
+  const devRendererUrl = !app.isPackaged ? process.env.ELECTRON_RENDERER_URL : undefined
   const window = new BrowserWindow({
     width: 1320,
     height: 820,
@@ -56,13 +75,18 @@ function createWindow(): BrowserWindow {
   window.webContents.on('did-fail-load', (_event, code, description, url) => {
     logger?.error('Renderer load failed', { code, description, url })
   })
+  window.webContents.on('will-navigate', (event, url) => {
+    if (isSameOrigin(url, devRendererUrl)) return
+    event.preventDefault()
+    logger?.info('已阻止主窗口导航到外部页面', { url })
+  })
   window.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url)
+    if (isSafeExternalUrl(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
 
-  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
-    void window.loadURL(process.env.ELECTRON_RENDERER_URL)
+  if (devRendererUrl) {
+    void window.loadURL(devRendererUrl)
   } else {
     void window.loadFile(join(__dirname, '../renderer/index.html'))
   }

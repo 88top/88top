@@ -54,15 +54,13 @@ jobs:
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
 
       - name: 安装依赖
-        # 用 npm install 而不是 npm ci：
-        # package.json 改过依赖但 lock 文件未在本地同步更新时，
-        # npm ci 会因为二者不一致直接报错退出；npm install 会自动
-        # 重新解析依赖树并就地更新 lock 文件后继续安装。
-        run: npm install
+        # 严格按 package-lock.json 安装，保证发布构建可复现；
+        # 修改依赖后请在本地执行 npm install 并提交 lock 文件。
+        run: npm ci
 
       - name: 同步版本号
         if: needs.resolve-version.outputs.version != ''
@@ -114,13 +112,11 @@ jobs:
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
 
       - name: 安装依赖
-        # 同上：用 npm install 代替 npm ci，避免 lock 文件与
-        # package.json 不同步时报错退出
-        run: npm install
+        run: npm ci
 
       - name: 同步版本号
         if: needs.resolve-version.outputs.version != ''
