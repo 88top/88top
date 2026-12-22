@@ -82,7 +82,7 @@
 
 ### 9.1 路径与选择
 - 选择文件 `<root>/etc/router-kernel`,内容 `sing-box` / `mihomo`,没有或认不出 = sing-box。
-- Mihomo 的可执行文件在 `<root>/bin/mihomo`,配置在 `<root>/etc/mihomo.yaml`,`-d` 目录 `<root>/data/mihomo`;入口旁路规则 `<root>/etc/mihomo-entry-bypass.nft`(存在时服务脚本导出 `OPENBOX_MIHOMO_ENTRY_BYPASS=1`);dnsmasq 模式的判断看 `etc/mihomo-dnsmasq`;装配用的输入快照在 `etc/mihomo.inputs`。
+- Mihomo 的可执行文件在 `<root>/bin/mihomo`,配置在 `<root>/etc/mihomo.yaml`,`-d` 目录 `<root>/data/mihomo`;入口旁路规则 `<root>/etc/mihomo-entry-bypass.nft`(存在时服务脚本导出 `OPENBOX_MIHOMO_ENTRY_BYPASS=1`);dnsmasq 模式的判断看 `etc/mihomo-dnsmasq`;装配用的输入指纹(64 位小写 hex,算法同 511 `kernel.MihomoInputsFingerprint`)在 `etc/mihomo.inputs`。
 - `GET /api/openbox/kernel/version` 回 `{kernel, version, raw, ok, mihomoAvailable}`:`mihomoAvailable` 只看 `bin/mihomo` 在不在,Mihomo 的版本取 `mihomo -v` 首行(`Mihomo Meta v1.x.y …`),`service/status` 的 `core.kernel` 同源。
 
 ### 9.2 生成分层:core 4 个方法 + 后端装配
@@ -119,3 +119,57 @@
 - 面板设置（`config/*`）经 `/api/storage` 存取：GET 返回 `{entries}`，PUT 整体替换、PATCH 合并 entries/删除 removed；后端只接受 `config/` 前缀字符串条目，丢弃 `config/access-password-authenticated` 与非法值，请求体上限 4 MiB/条目上限 2000/键长 256 字节。前端启动先读全量快照，之后 `localStorage` 写入 400ms 防抖回传全量快照（只改 `config/`）；`config/test-sites` 为固定四站（`baidu/google/openai/telegram`）的 `{id,icon,name,url}` JSON，面板测试站点卡片编辑/重置后随该链路落到后端，缺字段/缺项由前端 computed 与后端 `clientapp.TestSites` 回退默认四站。
 - 背景图由 `/api/background-image` 单独存（`__background_image__`，必须是 `data:image/`、≤12 MiB）；备份导出 `panelSettings` 只带 `config/` 且名字不含 password 的键、导入整体替换并保留本机 password 键；新装/恢复出厂由 `internal/panelseed` 播种 511 随包默认并执行一次性 `Repair`（默认背景、仅在仍为前端 90/10 时改 75/7）。
 - 测试站点对外链路：`/api/openbox/site-latency` GET（按设置站点或默认四站实测）/POST（`{sites:[{id,url}]}` 校验 1–8 个、id 小写字母数字横线、URL http(s)）与 `/history`；`/client/v1/{routerId}/regions` 的 `testSites`（每项补 `iconSvg`）与 `testSettings`（speedtest/directTest URL、5000ms 超时、500/1000ms 阈值）取自同一批 `config/*` 设置。前端面板页「前端面板」三卡按 `settingsMenuOrder` + 剩余项渲染，`item-<key>` 供 `?scrollTo=` 定位；测试站点名称输入框占位符只取品牌图标名/域名（不看自定义 name），URL 空或非 http(s) 时红框并 `v-tip` 提示。
+
+## 11. 后端设置页链路（v0.1.511 对齐补充）
+- 前端「后端设置」页签由 KernelPage 组织：顶部 KernelServiceCard（内核版本/服务控制/更新计划/内核切换/RouterKernelSwitch 预检弹窗）+ 三组设置卡（DirectBypass、BlockQuic、BypassPorts、MihomoTlsSniffPorts、Ipv6、TunOptions；TestUrl、BandwidthSettings、TrafficRetention、Timezone；Backup、Diagnostics）。状态/档案通过 /api/openbox/profile GET/PUT 补丁读写；服务控制走 /api/openbox/service/*；内核切换走 /api/openbox/kernel/switch/preflight(可 NDJSON 流式) + /api/openbox/kernel/switch；恢复出厂走 /api/openbox/factory-reset。
+- 档案字段：directBypass（默认 true）、rejectQuic、bypassPorts/bypassPortsWhitelist/bypassPortsMode、mihomoTlsSniffPorts、ipv6/ipv6Proxy、tun.{stack,mtu,tcpMss}、testUrl/directTestUrl/testExpectedStatus、bandwidth（intervalHours/intervalUnit/maxDownloadMB/startHour/endpoint/customUrl）、nodeScoreWeights（latency/download/jitter 合计 100）、traffic.keepMonths、updates.openbox（auto/hour/days，不再保存 channel）。后端校验/规整见 internal/profile 与 internal/bandwidth；sing-box 配置由 core/internal/config 生成，Mihomo 由 internal/mihomo 装配（包含入口 nft bypass ports/tcpMss、sniffer 端口等）。
+- 辅助接口：GET /api/openbox/bandwidth 回 settings/节点统计等；GET/PUT /api/openbox/system/timezone 读改系统时区并返回 zones/countries；GET /api/openbox/diagnostics 回脱敏诊断快照；GET/POST /api/openbox/backup(/import) 导出/导入档案、订阅、节点、节点组、panelSettings（排除 password 键）与背景图，导入先全量校验后写入。测试站点/时区/带宽/诊断/备份相关数据与密钥不写入日志。
+
+### 11.1 后端设置页全量矩阵验证与修复（2026-12-22）
+- 带宽：`bandwidth.Settings.MarshalJSON` 按 511 的字段顺序输出（`intervalHours, intervalUnit?, startHour?, maxDownloadMB, endpoint, customUrl?`），`startHour` 只在 `intervalUnit=days` 时输出；`profile.normalizeBandwidth` 在补丁显式带 `customUrl`（含空串）时写回，支持从自定义站点切回内置时清空旧地址。
+- sing-box 节点解析器：`core/internal/config.WithNodeResolverFor` 按 `profile.ipv6` 选择 `domain_resolver` 形态——关闭时 `{server, strategy:"prefer_ipv4"}`，开启时纯 tag 字符串（511 三种 ipv6Proxy 模式均如此）；`WithNodeResolver` 保持原对象形态供旧向量使用。
+- 入口 nft（`internal/mihomo/entrynft.go` / `entrynftprofile.go`）：`tcpMss` 对齐 511 的双 `tcp_mss_out` 规则（`meta mark and 0x02000024 == 0x02000024` 与 `meta skgid 20260`，带 `ct mark` 与 `maxseg size 1361-65535`）+ `tcp_mss_in` 回程链；sing-box 入口 nft 在 tun 无 `dns_address` 时回退固定 TUN DNS（`172.19.0.2` / `fdfe:dcba:9876::2`），纯 TUN 也输出 `terminal_dns_forward/egress` 防泄露链；`LANDevices` 跳过 `openbox-tun`/`openbox-probe` 等带 tun 的隧道口；mihomo 的 dnsmasq `terminal_dns` 改道链仅在 `autoRedirect && dnsMode=="dnsmasq"` 时写。
+- mihomo 组：`openbox.node_score_weights` 只在组开启带宽择优时写权重对象，否则为 `null`（511 行为）；`yaml.sortedOrdered` 保留来自 core/JSON 的显式 null 键，避免序列化时吞掉 `node_score_weights:null`。
+- 前端非功能收口：`GithubIcon` 显式绑定 `:class="$attrs.class"` 得到 511 的 SVG 属性顺序；`main.css` `@theme` 定义 `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)`；`ProxyGroupRulePenetrationDialog` 提升到 App 根（`appMounted` 后挂载）并从 ProxiesPage 移除，使后端设置页隐藏弹窗与 511 的差异只剩例外 A 的教程弹窗。时区弹出层实测与 511 同为 384×320、距触发器 4px、动画计算值一致（页面纵向 113px 偏移来自例外 C 业务优选表单）。
+
+### 11.2 剩余基线差异对齐（2026-12-22 追加）
+- `backend/internal/mihomo/buildconfig.go`：`dnsProxyHosts` = 代理服务器域名（proxies 顺序）+ `HostsOf` 的节点/订阅直连域名（`directForNodes=false` 不追加），供 `fake-ip-filter` real-ip 与 `nameserver-policy` inline provider 使用。
+- `core/internal/mihomo/proxies.go`：hysteria2 对齐 511：`udp:true`、默认 `openbox-chrome-parrot:true`（disable_chrome_parrot 时省略）、`openbox-hop-interval` 用 Go duration 字符串、不再写标准 `hop-interval`。
+- `backend/internal/mihomo/yaml.go`：`MarshalYAML` 输出 511 的单行紧凑 JSON（递归键字典序、无结尾换行），仍可被 `ParseYAML` 读回；`provider.go` 文件名哈希用纯文本 items 载荷；`kernelgen.go` 在 `.srs` 存在时重新转换 provider 并允许新增 tag。
+- 已对齐：`mihomo.inputs` 按 511 `kernel.MihomoInputsFingerprint` 写 64 位小写 hex 输入指纹（x 18 键 + 规整嗅探端口 + `nodeDirectResolved`、节点+订阅直连主机保序、节点 DNS 有序条目、Go 规范 JSON 后 SHA-256；部署/切换/热更新成功时写，降级 warning 走部署响应、`nodeDirectResolution` 等元数据走 `config.meta.json`）。未改限制：例外 C `business_preference` 不补（main 档案服务会丢弃该键，指纹按 511 缺键写 null）；geo-cache 数据版本差异导致的 provider 路径不同属设备数据差异。
+
+
+## 12. 概览页链路（v0.1.511 对齐补充，2026-12-22）
+
+- 页面结构：`OverviewPage` 顺序为硬件负载 → 网络状态（站点延迟 + 六项汇总 + 四张实时图）→ DNS 过滤概览 → 流量洞察（`!isMiddleScreen`）→ 节点评分（`!isMiddleScreen`）；业务优选/激活弹窗按例外 A~C 不补，顶栏按例外 B 显示 `Open-Box <版本>` + 当前内核版本（`kernelVersionText`），不请求 `overview-links`。
+- 参数与状态：站点自动测速开关写 `config/auto-connection-check`；流量「统计直连流量」写 `config/traffic-count-direct` 并触发当月/当天重拉；站点表写 `config/test-sites`（默认四项与 511 一致）；概览进入时并发请求的 `/api/openbox/profile` 共用一次在途请求并把 `dns.rewrite` 喂给 `helper/domainRewrite.ts`。
+- 事件与刷新：`api/openbox.ts` 的 `requestJson` 对 `/profile|groups|subscriptions|dns-filter|backup|rulesets` 的非 GET 成功请求广播 `openbox:settings-saved`；节点评分卡监听该事件重取 `nodeScoreWeights.download`。节点评分轮询 60 秒（隐藏/加载中跳过），评分条宽度用 `ResizeObserver` 监听 `.quality-score-bars`。
+- 节点评分柱状图：`NodeQualityCard` 对每个订阅渲染 `scoreHistory`（最多 60 点）的 `detection-bar` 槽位，条数 `min(60, floor((宽-1+3)/(6+3)))`（无宽度默认 10，宽 <7 为 0），空槽灰底；高度失败/空/≤0 为 2px 且红色，否则 `max(3, 2 + min(100,分)/100*(34-2))` 保留两位小数 px；悬停显示 `MM-DD HH:mm:ss · N分/检测失败`。节点表按 511 的六列 grid/CSS、`LatencyTag`（延迟|评分胶囊/带宽模式）与评分历史浮层对齐。
+- 流量洞察：卡片按 511 的 ValueUnit 拆分数字/单位、通知替代内联错误、月份切换预取+高亮块/高度动画+标签页动画、小时选中即时汇总、明细表按 `ipaddr.isValid` 重命名并通过 `traffic-drill-error` 通知报错；`HourlyTrafficChart` 注册 `MarkPointComponent`，选中小时画圆点+虚线并用 selected probe 读主题色。
+- 后端：`nodequality.Query` 的订阅/节点按评分降序（无分最后、稳定排序）；`traffic.Store` 读取节点维度时把 `DIRECT`/`REJECT` 与当前内核 direct 类型出站（如 `dnsmasq`）归并到主直连展示名，`Drill` 的节点 key 用别名集合匹配历史行。
+
+
+## 13. 代理页链路（v0.1.511 对齐补充，2026-12-22）
+
+- 页面与布局：`ProxiesPage` 保留 511 三页签（策略/节点/订阅）、`EmptyState` 空态（例外 B 无 MarketLink/后缀）、订阅更新长轮询、15 秒延迟历史版本轮询、滚动位置恢复、页面可见时的自动刷新计划、`useProxySwipe` 三页签滑动切换、订阅刷新失败通知；`ProxiesCtrl` 页签用 `vSegmented`，工具条保留例外 E 的节点端口按钮/抽屉，测速全部按钮同时显示 spinner 与闪电，完成后强刷 `loadNodeScores(true)`。
+- 策略/节点/订阅卡片：`CollapseCard` 对齐 511 的 `lazy-content/fade-content/disable-collapse`、IntersectionObserver 懒挂载、320ms 延迟卸载、高度缓存占位、`anchorScroll`；`ProxyPreview` 圆点为静态 span（无交互）；`ProxyNodeCard` 默认 `autoScroll=false`、hover 用 `--app-interactive-hover`、测速沿 selector 追踪目标；`ProxyGroup`/`ProxyGroupForMobile`/`ProxyGroupTitle`/`ProxyName`/`RouteChainHops`/`ProxyChainLayers`/`ProxyGroupMembers`/`ProxyEmbeddedGroup`/`ProxyPenetrationSection`/`FailoverLaneDetail`/`ProxiesContent`/`ProxiesByProvider`/`ProxyCategorySection` 按 511 结构与 class 重写；`ProxyIcon` 支持 currentColor 自定义 SVG。
+- 数据/渲染：`renderProxies` 对齐 511 隐藏不可用过滤、搜索匹配 raw+`outboundDisplayName`、smart 排序、评分/延迟排序与平局回退；`store/settings.ts` 默认 `proxyPreviewType=dots`、`groupProxiesByProvider=true`；`handlerProxySelect` 返回是否切换成功。
+- 测速与内核链路：`proxyNodesLatencyTest` 对应 511 `Be/Rx`（队列探测、`Ne/wz/tL` 任务展开、组期望状态、40/批 NDJSON、IPv6 附加 job、历史应用、原因汇总）；`proxyGroupLatencyTest` 对应 511 `Pl`（故障转移 `rL`、策略组 `aL/pz` 当前路径、selector/loadbalance/smart 全成员、urltest/fallback 后置 `group/<name>/delay?force=false`）；`proxyLatencyTest` 对应 511 `nL`；`repairStaleUrlTestGroups` 使用 `getLatencyByName` 判定并在后台补测带 `force=false&priority=background`。
+- 订阅弹窗：`AddSubscriptionDialog` 来源/内容页签、定期更新、订阅 DNS、带宽检查+帮助弹窗、重命名规则（拖拽模板/地区词典/特征词/排除词/序号步进器）、节点预览与保存进度底栏按 511；`CustomDnsFields` 保持单条（例外 G：无「添加 DNS」/无备用 DNS，`customDnsAdd` 三语不出现），行布局/步进器/删除占位与 511 单条样式一致。
+- 后端：`nodegroups.Service.Get` 的 `availableGroups` 仅包含启用的用户组（过滤内置直连/拒绝的 `kind` 组），与 511 `/api/openbox/groups` 一致。
+
+## 14. 连接工作区（路由 / 连接 / 日志）链路（v0.1.511 对齐补充，2026-12-22）
+
+- 页面结构：ConnectionsPage 三页签 routing/connections/logs；切页隐藏 tooltip、非 routing 页切页/可见时 15s 轮询延迟历史版本后刷新 proxies + loadNodeScores（visibility 隐藏跳过）；支持 swipe 切换；controls min-width routing 30rem / connections 56rem / logs 0；CSS 768/420 断点与 connection-workspace-logs 类、lang 属性对齐 511。
+- 连接数据：store/connections 保留 live activeConnections，暂停只冻结展示快照（displayConnections），ws 始终刷新 live 并过滤 metadata.origin；搜索字段包含域名重写后的原始 host、fakeIP、设备标签；排序 CHAINS/OUTBOUND 用 511 链排序值，连接时间 Date.parse；disconnectByIdAPI 404 静默（ignoreNotFoundNotification）；connectionGroups 不分组时 sectionKey=连接自身 key（展开组为组 id），routing 子分组名来自 layout 的 siteSetNames 链尾并以 target-routing?first=1 并发 pLimit=2 查询 host（settings-saved/切分组/筛选时重置中止），与 511 一致。
+- 卡片/表格/详情：ConnectionCard/CardList/Table/Details 使用 511 helpers（host/sniff 域名重写、直连 remoteDestination、share- 前缀 network、proxyHops 插链、policy 仅链尾在 siteSetNames、Reverse 方向、叶子节点带宽/延迟/评分胶囊）；ConnectionTable 关闭列桌面恒 pin 左（移动端解除），列宽/表头/固定列 class、row frame 计算、preserveRowPosition 滚动锚点、右键复制设备标签、colgroup 宽度、行内/独立 subgroup tabs 对齐；ConnectionDetails 三列格式化行（LogLabel）、Location、Outbound ConnectionChain、JSON VueJsonPretty、hideTip；ConnectionTargetRoutingDialog 用 anchored dropdown 传送 #app-content 的 listbox popover（无已选项标记/键盘/焦点恢复/policy 去重/usedPolicyIds 禁用），支持 full lookup 与 changed 事件，错误 key target-routing-error。
+- 日志：LogsCtrl 搜索占位符 420px 响应式、TextInput 历史菜单、level select 简单 select、action 按钮顺序设置/下载/暂停/清空；LogsContent/LogTable/VirtualScroller avoidDock=false 与 preserveRowPosition；groupRows 用 siteSetNames 策略判定并保留 outboundChain 完整链；LogGroupHeading LogLabel+ConnectionRoutingIcon+rename/target 按钮、count class；LogDetailDialog focus 原文/hideTip；LogSettingsDialog 对齐 511；表格 group frame/expanded class 与 511 一致。
+- 路由页：RulesContent padding（普通 0/0、虚拟 -12/0）、RuleCard 展开 ProxyGroup（无 compact-icon）、路由链 ProxyName 不传 showLatency/bandwidth、fallback hide-bandwidth（latency !== NOT_CONNECTED）、追加独立 LatencyTag shadow pill bg-base-200/50；ProxyName 的 LatencyTag bandwidthOnly 按 !showLatency。
+- 延迟历史后端：Sync 只在读到内核代理时对齐：排除 GLOBAL/内置 direct/reject 与内置出站组样本；当前不存在名字归档到 Archive（不 API 暴露，同名恢复）；节点/自动测速组补 url/expected（GroupTest 读内核 urltest 定义，NodeTest 读 profile testUrl/testExpectedStatus，普通 selector 不带）；旧样本缺字段回填；API 仍只回 History；手动测速 record 样本带实际 url/expected。
+- 穿透/目标分流：policyentries.CustomEntries 只列手写字段；targetrouting.Source 可选快路径（*policyentries.Service 实现）避免展开 geosite/规则集，存在 rulesets/ruleUrls 标 incomplete；routedecide.publicRule 摊平 core noDomain 守卫 logical（positive 子规则键合并到顶层、去掉 guard/type/mode/rules/invert，不摊平普通 invert）；penetration.ownerOf 的 policy 分支接受 ip_cidr 命中，修复 IP 目标 owner/首跳剥离。
+
+## 15. 前端面板背景参数与全局圆角（v0.1.511 对齐补充，2026-12-22）
+
+- `ZashboardSettings.vue` 背景行：`customBackgroundURL` 非空才显示 `AdjustmentsHorizontalIcon` 按钮，点击切换 `displayBgProperty`；`customBackgroundURL && displayBgProperty && 可见性` 时在 `.settings-grid` 中插入「透明度」`input[type=range][min=0][max=100]` 与「毛玻璃强度」`[min=0][max=40]` 两个 `setting-item`（`range max-w-64`，touch 事件 stop）；`watch(customBackgroundURL)` 在 URL 变为非空时展开，刷新后默认收起并在点击按钮后恢复值；storage key 为 `config/dashboard-transparent`（默认 90）和 `config/blur-intensity`（默认 10）。无背景时按钮/滑块不渲染，测试时需先配置背景图。
+- `App.vue` 根节点：背景图存在且 blur>0 且非缩放时挂 `blur-intensity-${blurIntensity}`，背景启用且存在时挂 `custom-background-${dashboardTransparent} custom-background bg-cover bg-center` 与 `background-image` 内联样式；根 CSS 变量严格按 511 `hR`：`--app-radius-field: Rpx`、`--app-radius-card: (R+1)px`、`--app-radius-panel: (R+3)px`、`--radius-box: var(--app-radius-panel)`、`--radius-selector/--radius-field: var(--app-radius-field)`、`--app-radius-nav: var(--app-radius-field)`、`--app-radius-bar: ((R+3)*0.04).toFixed(1)px`、`--app-radius-round: 9999px`。
+- `assets/main.css` 的 `@for` 生成 `.custom-background-$(i)`（0–100）与 `.blur-intensity-$(i)`（0–40）覆盖卡片/侧栏/菜单/模态等半透明与 backdrop-filter；后端 `/api/background-image`（PUT/GET/DELETE data:image）与 storage 持久化保持与 511 一致。三语键 `transparent` / `blurIntensity` 保留。

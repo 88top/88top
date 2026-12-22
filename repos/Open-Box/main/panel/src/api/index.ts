@@ -51,6 +51,12 @@ axios.interceptors.response.use(
       return Promise.reject(error)
     }
 
+    // 511 的 ignoreNotFoundNotification:关连接 / 后台清理时目标已经不在了是正常竞态,不弹错误
+    const requestConfig = error.config as (typeof error.config & { ignoreNotFoundNotification?: boolean }) | undefined
+    if (requestConfig?.ignoreNotFoundNotification && responseStatus === 404) {
+      return Promise.reject(error)
+    }
+
     if (!ignoreNotificationUrls.some((url) => error.config?.url?.endsWith(url))) {
       const errorMessage = error.response?.data?.message || error.message
       // 请求路径里的组名 / 节点名是 encodeURIComponent 过的,原样弹出来就是一串
@@ -129,11 +135,19 @@ export const fetchProxyProviderLatencyAPI = (
   )
 }
 
-export const fetchProxyGroupLatencyAPI = (proxyName: string, url: string, timeout: number) => {
+export const fetchProxyGroupLatencyAPI = (
+  proxyName: string,
+  url: string,
+  timeout: number,
+  options?: { force?: boolean; priority?: string },
+) => {
   return axios.get<Record<string, number>>(`/group/${encodeURIComponent(proxyName)}/delay`, {
     params: {
       url: kernelTestUrl(url),
       timeout,
+      // 对齐 511 dr():显式 force=false 与后台优先级只在调用方要求时才带上
+      ...(options?.force === false ? { force: false } : {}),
+      ...(options?.priority ? { priority: options.priority } : {}),
     },
   })
 }
@@ -199,7 +213,7 @@ export const blockConnectionByIdAPI = (id: string) => {
 }
 
 export const disconnectByIdAPI = (id: string) => {
-  return axios.delete(`/connections/${id}`)
+  return axios.delete(`/connections/${id}`, { ignoreNotFoundNotification: true } as object)
 }
 
 export const disconnectAllAPI = () => {

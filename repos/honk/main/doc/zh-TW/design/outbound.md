@@ -772,7 +772,7 @@ raw socket。random-mode Direct 每次 write 最多確認並複製 8 KiB。Heade
 
 TUIC、Juicity、Hysteria2、DoQ 和 DoH3 使用 `Glassyiris/quiche` 與 BoringSSL。`DirectUdp` 透過 `honk-io` 驅動帶有 mark 的 socket；代理 DNS 使用選定的 `PacketTransport`。DoH3 使用內建的 `quiche::h3`。Hysteria2 保留專用的 `hysteria2/h3.rs` 認證交換，省略 `SETTINGS_H3_DATAGRAM`，以相容於官方 quic-go 伺服器。WireGuard 的外層 UDP 收送也使用 `honk-io`。
 
-`client_config(node, alpn, QuicClientOptions)` 準備 ECH、保活、壅塞控制、接收視窗和路徑 MTU。`bbr` 使用帶有 BBRv3 參數的 `Bbr2Gcongestion`；設定 `HONK_QUIC_BBR=v1` 時記錄一次警告，仍使用同一控制器。Hysteria2 設定正值上傳速率時改用 Brutal。見 [QUIC socket 調校](../reference/cli.md#honk_quic_gso)。
+`client_config(node, alpn, QuicClientOptions)` 準備 ECH、保活、壅塞控制、接收視窗和路徑 MTU。`bbr` 使用帶有 BBRv3 參數的 `Bbr2Gcongestion`；設定 `HONK_QUIC_BBR=v1` 時記錄一次警告，仍使用同一控制器。追蹤的已傳送封包數接近 65,536 時，quiche 暫停傳送資料，為控制封包預留空間。見 [QUIC socket 調校](../reference/cli.md#honk_quic_gso)。
 
 ### BoringSSL crypto backend
 
@@ -811,7 +811,7 @@ replacement，現有流可以在舊 clone 上完成。移除最後一份 warm �
 | --- | --- | --- | --- |
 | TUIC v5（`src/proxy/tuic.rs`） | uni stream 上的 TLS-exporter 認證；每個流一條 TCP bi stream | QUIC datagram、分片，以及沒有 datagram 時的 uni-stream fallback | 10 秒 heartbeat；預設 8 MiB stream 與 8 MiB connection 接收視窗，後者自動調整至最多 32 MiB，可由節點覆蓋 |
 | Juicity（`src/proxy/juicity.rs`，已驗證與 juicity-rs 伺服器互通） | ALPN `h3`；TLS-exporter 認證；bi-stream header `[network][trojanc metadata]` | 每個用戶端來源一條 bi stream；開啟時寫一次 `[network=3][metadata]`，之後雙向均為 `[metadata][u16 length][payload]` record，每條各自標明目的地或來源 | 上游 juicity/juicity-rs 預設 BBR；8 MiB stream 與 8 MiB connection 接收視窗，後者自動調整至最多 32 MiB |
-| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功狀態 `233` | Native Hysteria2 QUIC datagram 與分片 | 正值 `hy2_up_mbps` 選擇 此分支的定速 Brutal 控制器，否則 BBR；`hy2_down_mbps` 按 bytes/s 寫入 `Hysteria-CC-RX`；同樣預設 8/8 MiB 接收視窗，connection 視窗同樣自動調整 |
+| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功狀態 `233` | Native Hysteria2 QUIC datagram 與分片 | 連線從 BBR 開始，驗證成功後、共用連線前只套用一次[協商的上傳速率](../reference/nodes.md#hysteria2)。在 Brutal 模式下，quiche 最多提高速率 25% 以補償封包遺失，壅塞視窗為 `max(2 × 傳送速率 × 平滑 RTT, 10 × MSS)`。預設接收視窗為 8/8 MiB，連線視窗自動調整。 |
 
 Go 版 `juicity-server` v0.4.3 有一個實作層面的 UDP relay 限制。它申請 1,500 位元組
 buffer，池會把它擴成 2,048 位元組，於是伺服器會截斷更大的分幀封包。互通實測中，
@@ -1058,8 +1058,8 @@ UDP 為 `WgUdpTransport`）直接加鎖呼叫 `tcp_read`/`tcp_write`/`udp_send`�
 registry 歸 runtime 的所有者：control plane 的第一個 `OutboundRuntimeRegistry` 建立它，其重載後繼代（`build_reusing*`）、DNS fork（`fork_for_dns`）與冷探測 runtime 繼承它，
 所以在單一 plane 內，共享方式與過去的行程級表相同。同一行程中的兩個 plane（嵌入方、測試）互不可見，也不會關閉對方的隧道；不帶 runtime 的撥號（honk-tool、手工建構的節點）共用一個獨立的行程級 registry。
 下方記憶體預算仍是行程級的，隧道數量上限則按 registry 計算。訂閱清單常在許多端點間重用同一對金鑰（WARP 風格），它們是不同的 peer，各有自己的隧道。runtime 取得隧道時，設定完全相同就共用現有隧道，
-否則取代它：舊隧道被關閉，其上的流看到 `RuntimeClosed` 而不是 `NodeFailure`（只改 MTU 或 keepalive 的重載保持節點 ID，
-上一代還在排空的流不應記到該節點上）。設定是除 `network`（只限制 UDP 流）以外的全部內容：端點、金鑰、位址、MTU、keepalive、reserved 位元組與 allowed IPs。
+否則取代它：舊隧道被關閉，其上的流看到 `RuntimeClosed` 而不是 `NodeFailure`（只改 MTU、keepalive 或 `wg_tcp_congestion_control` 的重載保持節點 ID，
+上一代還在排空的流不應記到該節點上）。設定是除 `network`（只限制 UDP 流）以外的全部內容：端點、金鑰、位址、MTU、keepalive、reserved 位元組、allowed IPs 與 TCP 壅塞控制。
 
 這裡刻意包含重載後繼代與 DNS fork runtime（它們對其他協定擁有全新的協定狀態）：fork 另開工作階段會使業務 runtime 原有隧道的握手失效。
 owner 任務屬於 registry 而不屬於任何節點的 task owner（無論是否啟用 `owned-tasks`）：它在失敗、被取代、該 plane 的 `shutdown_wireguard_tunnels`、

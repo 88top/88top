@@ -129,6 +129,8 @@ type BuildResult struct {
 	Selections map[string]string
 	// Warnings 是装配时「跳过了什么」的说明(不让内核起不来,但也不能让用户以为全部生效)。
 	Warnings []string
+	// Fingerprint 是这次装配输入对应的 mihomo.inputs 64 位输入指纹(对齐 511 kernel.MihomoInputsFingerprint)。
+	Fingerprint string
 	// Nodes / Subscriptions 是这次装配用到的节点与订阅:校验失败时 DescribeConfigError 用它们把
 	// 内核的编号报错说成「节点「X」，订阅「Y」，原名「Z」」(与 singbox.Built 的同名字段同义)。
 	Nodes         []map[string]any `json:"-"`
@@ -195,7 +197,15 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 
 	// 节点的「节点 DNS」:域名节点补一条 openbox-node-dns。
 	proxies := withNodeDNS(model.Proxies, in.Nodes, in.Subscriptions)
-	proxyHosts := proxyServerHosts(proxies)
+	directHostsEnabled := true
+	if v, ok := profile["directForNodes"].(bool); ok && !v {
+		directHostsEnabled = false
+	}
+	directHosts := Hosts{Domains: []string{}, CIDRs: []string{}}
+	if directHostsEnabled {
+		directHosts = HostsOf(in.Nodes, in.Subscriptions)
+	}
+	proxyHosts := dnsProxyHosts(proxies, directHosts.Domains, directHostsEnabled)
 
 	directTag := targetOf(model, "direct", "DIRECT")
 	blockTag := targetOf(model, "block", "REJECT")
@@ -286,10 +296,7 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 	}
 
 	// 节点与订阅要直连解析的主机(上游 hn / U)。
-	hosts := Hosts{Domains: []string{}, CIDRs: []string{}}
-	if v, ok := profile["directForNodes"].(bool); !ok || v {
-		hosts = HostsOf(in.Nodes, in.Subscriptions)
-	}
+	hosts := directHosts
 	directCIDRs := filterDirectCIDRs(hosts.CIDRs)
 	var nodeDirect any
 	if d.ResolveDirectHosts && d.LookupHost != nil && len(hosts.Domains) > 0 {
@@ -400,8 +407,9 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 			FakeIPCidrs:  FakeIPCidrs{V4: []string{mihomoPoolV4, mihomoRejectV4}, V6: []string{mihomoPoolV6, mihomoRejectV6}},
 			AdmitDNSPort: pickInt(admitDNS, mihomoAdmitDNSPort), ProxyTerminals: proxyTerminals,
 			TunDNSAddresses: defaultTunDNS, ProtectTunDNS: true,
-			// 511 的 dnsmasq 兜底:局域网终端的对外 53 改回本机 53。hijack 模式不写(实测 511 同样)。
-			LANRedirectDNS: dnsMode == "dnsmasq",
+			// 511 的 dnsmasq 兜底:auto_redirect 下把局域网终端发往非私网的 53 改回本机 53。
+			// 实测 511:纯 TUN(auto_redirect 关闭)或 hijack 模式都不写这条 terminal_dns 链。
+			LANRedirectDNS: autoRedirect && dnsMode == "dnsmasq",
 		})
 	}
 
@@ -807,6 +815,16 @@ func membersOf(publicTags []string, b BuiltinNames) []string {
 		return []string{b.Direct}
 	}
 	return out
+}
+
+// dnsProxyHosts 是 fake-ip-filter / nameserver-policy 的代理域名列表：先按 proxies 里的出现顺序取代理
+// 服务器域名，再按 511 的顺序追加节点 / 订阅直连域名（directForNodes 关闭时不追加）。
+func dnsProxyHosts(proxies []any, directDomains []string, directEnabled bool) []string {
+	hosts := proxyServerHosts(proxies)
+	if directEnabled {
+		hosts = normalizeProxyHosts(append(append([]string{}, hosts...), directDomains...))
+	}
+	return normalizeProxyHosts(hosts)
 }
 
 // proxyServerHosts 取 proxies 里的 server 字段(按出现顺序)。IP 字面量与重复项交给

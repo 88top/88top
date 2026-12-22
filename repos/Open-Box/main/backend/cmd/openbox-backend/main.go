@@ -1331,6 +1331,19 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		}
 		return "", ""
 	}
+	// 511 的节点样本带当前全局测速地址 / 期望状态(自动组在 GroupTest 里按组覆盖)。
+	nodeHistory.NodeTest = func(string) (string, string) {
+		p, err := profileSvc.Get(context.Background())
+		if err != nil {
+			return profile.DefaultTestURL, ""
+		}
+		u, _ := p["testUrl"].(string)
+		if strings.TrimSpace(u) == "" {
+			u = profile.DefaultTestURL
+		}
+		exp, _ := p["testExpectedStatus"].(string)
+		return strings.TrimSpace(u), strings.TrimSpace(exp)
+	}
 	bandwidthSvc := &bandwidth.Service{
 		Store:   st,
 		Profile: func(ctx context.Context) (map[string]any, error) { return profileSvc.Get(ctx) },
@@ -2082,6 +2095,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		},
 		WriteHot: func(data []byte) error {
 			return store.WriteFileAtomic(filepath.Join(cfg.MihomoHome(), "mihomo.hot.yaml"), data, 0o600)
+		},
+		WriteInputs: func(data []byte) error {
+			return store.WriteFileAtomic(cfg.MihomoInputsFile(), data, 0o600)
 		},
 		Controller: func() (string, string, error) {
 			return mihomo.ControllerFromFile(cfg.MihomoConfigFile())

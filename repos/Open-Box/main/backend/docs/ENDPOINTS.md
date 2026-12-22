@@ -274,7 +274,7 @@
 
 相关的校验和字段(不在这三个接口里,但配套):
 
-- **档案 `bandwidth`**:`{intervalHours, intervalUnit, maxDownloadMB, startHour}`,`intervalHours` 是 1~720 的整数(最长 30 天;面板可按「天」输入,折成小时存)、`intervalUnit` 是 `hours` / `days`(只决定面板怎么显示,默认 `hours`)、`maxDownloadMB` 是 1~1024 的整数,`startHour`(对齐上游)是 0~23 的整数、按天测试时每天几点开始(本地时间,默认 4,按小时测试时不起作用);默认 12 小时、64 MB、4 点(取上游面板的缺省显示);缺哪个键就补默认;不是对象、单位不认得、`startHour` 不是 0~23 的整数或其它项超出范围回 400。保存时会规整成这四个键。上限 720 小时是按「面板有天单位」推断的,上游的实际上限未核实。这个键是测速参数,不进 sing-box 配置,已列入 `profileKeyIgnored`,改它不会让服务状态误报「需要重启」。
+- **档案 `bandwidth`**:`{intervalHours, intervalUnit, maxDownloadMB, startHour, endpoint, customUrl}`,`intervalHours` 是 1~720 的整数(最长 30 天;面板可按「天」输入,折成小时存)、`intervalUnit` 是 `hours` / `days`(只决定面板怎么显示,默认 `hours`)、`maxDownloadMB` 是 1~1024 的整数,`startHour`(对齐上游)是 0~23 的整数、按天测试时每天几点开始(本地时间,默认 4,按小时测试时不起作用);默认 12 小时、64 MB、4 点、endpoint cloudflare。511 实测规整口径:`intervalUnit`/`startHour` 只在补丁显式提供时落盘;`endpoint` 取 cloudflare/apple/cachefly/custom,`customUrl` 只收公开 https 且 endpoint=custom 时必填;补丁显式带 `customUrl:""` 时清空旧值(切回内置站点用),不带则保留旧值。`GET /api/openbox/bandwidth` 的 `settings` 键序为 `intervalHours, intervalUnit?, startHour?, maxDownloadMB, endpoint, customUrl?`:未显式设置的单位不输出,`startHour` 仅在单位为 `days` 时输出(单位 hours 时即使档案存了 startHour 也不回)。不是对象、单位不认得、`startHour` 不是 0~23 的整数或其它项超出范围回 400。这个键是测速参数,不进内核配置,已列入 `profileKeyIgnored`,改它不会让服务状态误报「需要重启」。
 - **档案 `nodeScoreWeights`**:`{latency, download, jitter}`,节点评分三项权重(百分点)。三项必须齐全,每项 0~100 的数(可以是 0、可以有小数,按 10 位小数规整),合计 100(容许 1e-6 的浮点误差);没设就是 40 / 30 / 30;缺项、越界、合计不是 100 或不是对象回 400。`/api/openbox/node-quality` 的节点与订阅分数按它算:某项权重为 0 就不计入,测到的项权重全是 0 时按等权重算。同时它也写进内核配置:档案整份交给 core,core 把它写成开着带宽择优的 urltest / loadbalance(含故障转移多节点自动页签的内部 urltest)的 `node_score_weights`(补丁版 sing-box 的字段,`{latency, download, jitter}`);没开带宽、`disableBandwidth` 的客户端配置、权重不合法时不写,内核用固定的 40 / 30 / 30。所以改它会在 `pendingRestart` 里记「节点」(`bandwidth` 档案键仍不进配置、不提示重启)。
 - **节点组 `bandwidth`**:必须是布尔(启用带宽择优),可以不带;其他类型回 400「节点组 … 的 bandwidth 必须是布尔」。组上为真时由 core 把 `bandwidth: true` 写进 urltest / loadbalance 出站(和故障转移多节点自动页签里的内部 urltest),内核自己择优,**后端不改组成员顺序**。客户端配置的 `disableBandwidth` 选项不写。
 - **订阅 `bandwidthCheck`**:创建和修改订阅时落盘,只决定自动入队,不进 sing-box 配置。
@@ -293,7 +293,7 @@
 
 ## `/api/openbox/groups`
 
-实现约定(M1):组存 `groups.json`(经 core `normalizeGroups` 补全,含内置直连 / 拒绝),没存过时 GET 返回默认节点组(不落盘)。PUT 整份覆盖:名字留空由核心补「分组-N」;组与组重名、与节点(含启用的链式代理)重名返回 400;按 id 对比旧档,改名的组在 `renamed` 里返回,其它组(含故障转移页签)对它的引用自动迁移;`dangling` 是既不是节点也不是组的成员;`dropped` 是核心 `emitGroups` 判定要丢弃的组(成环,`reason: "cycle"`)。`availableNodes` = 已启用订阅的节点(带订阅名 / id、改名识别出的地区名)+ 启用的链式代理(`chain: true`、`upstream`);`subscriptions` 含停用的订阅;`availableGroups` = 已启用的组名(含内置直连 / 拒绝)。核心不可用返回 503。 动态组可带 `subscriptionIds`(订阅范围,只对动态组保留):只在这些订阅的节点里按关键词挑,留空 = 所有非链式节点;范围里写 `chain-proxy` 时链式代理节点也是候选(`availableNodes` 里链式节点的 `subscriptionId` 就是 `chain-proxy`),链式节点的上游线路绕回这个组就不收;老记录的单个 `subscriptionId` 读入时折进数组。
+实现约定(M1):组存 `groups.json`(经 core `normalizeGroups` 补全,含内置直连 / 拒绝),没存过时 GET 返回默认节点组(不落盘)。PUT 整份覆盖:名字留空由核心补「分组-N」;组与组重名、与节点(含启用的链式代理)重名返回 400;按 id 对比旧档,改名的组在 `renamed` 里返回,其它组(含故障转移页签)对它的引用自动迁移;`dangling` 是既不是节点也不是组的成员;`dropped` 是核心 `emitGroups` 判定要丢弃的组(成环,`reason: "cycle"`)。`availableNodes` = 已启用订阅的节点(带订阅名 / id、改名识别出的地区名)+ 启用的链式代理(`chain: true`、`upstream`);`subscriptions` 含停用的订阅;`availableGroups` = 已启用的**用户组**名;内置直连 / 拒绝(`kind=direct/block`)不计入(2026-12-22 对齐 511 实测 `.5` 仅返回 `所有-自动`/`所有-手动`)。核心不可用返回 503。 动态组可带 `subscriptionIds`(订阅范围,只对动态组保留):只在这些订阅的节点里按关键词挑,留空 = 所有非链式节点;范围里写 `chain-proxy` 时链式代理节点也是候选(`availableNodes` 里链式节点的 `subscriptionId` 就是 `chain-proxy`),链式节点的上游线路绕回这个组就不收;老记录的单个 `subscriptionId` 读入时折进数组。
 
 | 方法 | 路径 | 前端函数(文件:行) | 响应类型 | 参数 |
 |---|---|---|---|---|
@@ -324,6 +324,8 @@
 
 实现约定(M4,定时采集):后端每 30 秒自己读一次内核,把自动择优组测出的新结果合进历史(与 `POST /sync` 是同一段逻辑),浏览器没开着也不丢样本;内核没起来时不记、不报错;没有新结果时不写盘、`updatedAt` 不变。
 
+> **2026-12-22 511 对齐补充**:样本形状新增可选 `url` / `expected` / `src` / `reason` / `node`（节点与自动测速组样本带 url/expected；普通 selector 组样本带 node 不带 url/expected；手动测速样本 `src:"probe"` 且带实际 url/expected）。`sync` 只在读内核成功时同步维护当前名字集合：当前不存在的名字移入 `archive`（API 不返回，同名回来取回），跳过 GLOBAL/内置直连/拒绝/带内置 node 的组样本，回填旧样本字段；`samples` 仍接受 500 条/请求、非法整批 400。
+
 ## `/api/openbox/node-info`
 
 | 方法 | 路径 | 前端函数(文件:行) | 响应类型 | 参数 |
@@ -347,7 +349,7 @@
 | GET | `/api/openbox/node-quality` | `fetchNodeQuality` (api/openbox.ts) | OpenboxNodeQuality | (query: { allSubscriptions?: boolean; search?: string; details?: string; nodePageSize?: number; allNodes?: boolean; node?: string };后端另认 page / pageSize / nodePage) |
 
 实现约定(M3,概览页「节点质量」卡,**2026-11-10 起对齐上游**,原先依据 `zh.ts` 说明文字自己定的刻度和分档已换成上游的):
-- **参数**:`page`(默认 1)、`pageSize`(默认 20,1 – 100)、`allSubscriptions`(一页给全部订阅)、`search`(不分大小写,**只按订阅名**,不看节点)、`details`(要展开节点的订阅 id,只有它带 `nodes` / `nodePage` / `nodePageSize`)、`nodePage`(默认 1)、`nodePageSize`(默认 20,1 – 100)、`allNodes`(一页给全部节点)、`node`(要带 `charts` 的节点 tag,要和 `details` 一起给、且在这一页里)。数字参数不认得当没传,越界夹取(页码夹到 1 – 总页数),不报 400;布尔只认 `true` / `1`。订阅和节点都按可用率从高到低排(没有可用率排最后,同分保持原顺序)。
+- **参数**:`page`(默认 1)、`pageSize`(默认 20,1 – 100)、`allSubscriptions`(一页给全部订阅)、`search`(不分大小写,**只按订阅名**,不看节点)、`details`(要展开节点的订阅 id,只有它带 `nodes` / `nodePage` / `nodePageSize`)、`nodePage`(默认 1)、`nodePageSize`(默认 20,1 – 100)、`allNodes`(一页给全部节点)、`node`(要带 `charts` 的节点 tag,要和 `details` 一起给、且在这一页里)。数字参数不认得当没传,越界夹取(页码夹到 1 – 总页数),不报 400;布尔只认 `true` / `1`。订阅和节点都按评分从高到低排(没有分排最后,同分保持原顺序;511 实测 `.5` 节点顺序为 96/86/85/… 后接无分失败节点,2026-12-22 起 main 已从可用率排序改为评分排序)。
 - **响应**:`{at, windowHours:24, periodHours, total, page, pageSize, subscriptions}`(`periodHours` 是档案 `bandwidth.intervalHours`,取不到 12)。订阅含全部订阅(**停用的也在**,`enabled:false`,节点只有启用的订阅才有、停用的订阅 `total` 为 0):`id` / `name` / `mode` / `enabled` / `bandwidthCheck` / `total` / `usable` / `failed` / `unknown` / `assessed` / `coverage` / `score` / `grade` / `checks` / `provisional` / `availability` / `latency` / `jitter` / `download` / `upload` / `bandwidthCount` / `up` / `down` / `activeMs`,展开时再加 `nodes` / `nodePage` / `nodePageSize`;**订阅没有 `lastAt`**(和上游一致)。节点:`availability` / `latency` / `jitter` / `download` / `upload` / `state` / `score` / `provisional` / `checks` / `firstAt` / `lastAt`(没检测过是 0)/ `downloadAt` / `lowerBound` / `downloadStale` / `activeMs` / `up` / `down` / `tag` / `protocol` / `region` / `inactive`。可空的数值给 `null` 不省略键,数值不取整(上游同样)。`charts` = `{latency: [{at, value, failed?}], bandwidthEnabled, bandwidth?: [{at, value, failed?, lowerBound?}]}`:延时图是本地攒的最近 60 条探测并上延迟历史里同一节点自己的样本(同一时刻以本地攒的为准);订阅启用时才有数据,`bandwidthEnabled` = 订阅开了「定期带宽检查」或这个节点已有测速历史,为真时才带 `bandwidth`。
 - **统计(24 小时,按整点存)**:每个整点记成功 / 失败次数、第一次和最近一次检测的时刻、最近一次是否成功、最多 60 条探测 `[时刻, 延时]`、上 / 下行字节、活跃槽位。探测只收「时刻在最近 24 小时内且不晚于现在 1 分钟、延时不为负、比这个整点里最近一次更晚」的,延时 0 记失败。可用率 = 成功 / 检测;延时 = 最近最多 10 次成功探测的**中位数**;抖动 = 最近最多 10 个「连续两次成功探测(相隔不到 10 分钟)的延时差」的平均;下载 = 最近最多 10 次成功测速(`mbps>0`)的**平均**,最近一次要晚于现在往前两个周期才算,超过一个周期标 `downloadStale`,`lowerBound` 是这 10 次里有任一次是下限;**上传没有测速来源,恒为 `null`**。
 - **状态**:没检测过 `unknown`;最近一次比现在早超过 10 分钟(或在将来)`stale`;最近一次失败 `down`;其余 `healthy`。
@@ -367,7 +369,7 @@
 实现约定(M3,延迟历史):已保存节点的测速(请求体带 `jobs`,含 `progress` 的 NDJSON)测完后按每个 job 的 `record`(不传按默认记,`false` 只测不记)写进延迟历史,响应(NDJSON 是最后一行)带回**整份** `history`;全都不记时不带 `history`。通了记耗时(至少 1),超时 / 被拒 / 失败记 0,`invalid` / `not-found`(根本没测)不记;预览(带 `url` / `urls` / `content` / `loginId`)和链式代理测速不记。记历史失败不影响测速本身。节点组经临时实例测出的样本不带 `node`。
 
 
-另有 `GET /api/openbox/nodes/latency/queue`(前端没有调用,对齐上游;上游界面在手动测速前用它提示「已排队」):回 `{ busy, running, waiting }`。向内核控制接口的 `GET /openbox/probes`(3 秒时限,带 secret)取 `running` / `interactive` / `background` / `limit`,`waiting` = `interactive` + `background`,`busy` = `waiting > 0` 或(`limit > 0` 且 `running >= limit`)。内核没在跑 / 读不到控制接口 / 超时 / 非 2xx / 回的不是 JSON 对象(老内核没有这个接口)一律回 `{ busy:false, running:0, waiting:0 }`,状态码仍是 200;只有 GET(HEAD 兼容),其它方法 405。
+另有 `GET /api/openbox/nodes/latency/queue`(前端 `fetchLatencyQueue` 在每次手动测速/组测速开始前调用,按 `busy` 决定提示「已排队」`latencyQueuedTip` 还是普通进度;对齐 511 `eL()`):回 `{ busy, running, waiting }`。向内核控制接口的 `GET /openbox/probes`(3 秒时限,带 secret)取 `running` / `interactive` / `background` / `limit`,`waiting` = `interactive` + `background`,`busy` = `waiting > 0` 或(`limit > 0` 且 `running >= limit`)。内核没在跑 / 读不到控制接口 / 超时 / 非 2xx / 回的不是 JSON 对象(老内核没有这个接口)一律回 `{ busy:false, running:0, waiting:0 }`,状态码仍是 200;只有 GET(HEAD 兼容),其它方法 405。
 
 > 实现约定(M1):请求体有 `url` / `urls` / `urlEntries` / `content` / `loginId` 之一 = 预览(拉取、解析、改名后按 `tags` 测,不落盘,测速地址取档案 `testUrl`),否则按 `jobs` 测已保存节点(`url` 缺省取档案 `testUrl`)。`loginId` 与订阅预览同一套登录来源:错误回 400(站点那头出错 / 凭据失效),不再回 501。`results` 与 `tags` / `jobs` 一一对应。`reason`:`not-found`(是组或已不在订阅里)、`invalid`(地址不合法或 sing-box 起不来,`error` 带原因)、`timeout`、`failed`。`timeoutMs` 默认 5000,上限 30000;一次最多 500 个,同时测 16 个。`progress:true`(仅 jobs)回 NDJSON:每测完一个 `{"done":[下标]}`,最后 `{"results":[...]}`,出错 `{"error":"..."}`。找不到 sing-box 返回 503。延迟历史已实现:`record` 默认记,响应带 `history`;另有 `/api/openbox/latency-history*` 四个接口。预览和链式代理测速不记。
 
@@ -378,6 +380,8 @@
 | POST | `/api/openbox/penetration` | `queryPenetration` (api/openbox.ts) | OpenboxPenetrationResult | (target: string) |
 
 > 实现约定(M3,第一部分):请求 `{"target":"域名或 IP"}`,目标不合法 400,读不到已部署配置 500。按已部署 `config.json` 的 `route.rules` 推算(`internal/routedecide`)。已给:`matched`(`index` / `rule` / `outbound` / `action`)、`owner`(只认得出的)、`assumed`(`needs` / `leaf` / `sameOutcome`)、`preResolve`、`dns`、`chain`(永远是数组,reject 时为空)、`finalOutbound`(拿不到为 null)、`chainError`、`matchError`(规则集没能检查:`matched` 为 null、不给线路)、`routingStale`。`matched.entries`(最多 20 条,来源是规则集名或 `custom`)/ `entriesTotal` 已做。`resolved` 和 `matched.viaIp` 已做:域名目标先经内核的 DNS 入站解析(档案开了 IPv6 才再问 AAAA),响应里 `resolved` 是 `{fakeIp?, addresses, error?}`(`addresses` 永远是数组;解析失败不算接口错误,原因写在 `error`;IP 目标不解析、没有这个字段)。推算时把「第一个真实 IPv4(没有就第一个 IPv6)」当终端会连的目的 IP:终端自己解析后按真实地址连进内核、内核再嗅探出域名,连接同时带域名和目的 IP,所以 `ip_is_private`、`ip_cidr`、`ip_version` 和规则集里的 IP 条目按这个地址判;core 给「看 IP 的规则」带了「连接没有域名」的前提(`domain_regex` 取反),有域名的连接不会被它们命中,这一点推算里照样成立。靠地址命中的规则,`matched.viaIp` 是那个地址,`entries` 也把规则集里命中它的 IP 条目列出来。解析到的是占位地址(`fakeIp: true`,连接进内核后按域名找回目标)或解析失败时没有目的 IP,IP 条件仍记成 `assumed` 的前提(与原来一致)。前置自定义分流的归属已做:命中的规则落在自定义分流那一段(core 生成顺序固定:bypass → sniff → DNS 劫持 → tun 防回环 → 前置自定义分流 → `ip_is_private` 私网直连,开头那串基础规则之后、第一条私网直连之前就是它)时,`owner` 是 `{kind:"custom", name}`,`matched.ownerName` 同名;名字取档案路由经 core `normalizeRouting` 规范化后的 `custom.name`,只在命中这一段时才取;位置优先于形状(自定义分流的 IP 段拒绝版带 `ip_cidr`,不会被认成内核占位段 `kernel`);取不到名字(核心不可用 / 名字为空)就不给 `owner`,不猜。没有启用前置自定义分流时这一段是空的,其它规则的认法不变。**不做**:`preMatch`、`firstLayer`(DESIGN 第 8 节已定)。
+
+> **2026-12-22 511 对齐补充**:`matched.rule` / `assumed[].rule` 会把 core 生成的 noDomain 守卫逻辑规则（`logical and` 的 domain_regex invert 守卫）摊平为 511 的普通规则形状；selector/urltest/loadbalance 出站且命中 `ip_cidr` 规则时 `owner` 也返回 `{kind:"policy",name}`。
 
 ## `/api/openbox/policies`
 
@@ -413,6 +417,8 @@
 > - `POST {target,type,policyIds}`:把规整后的那条加进每个选中站点集(`domain` / `domainSuffix` / `ipCidr` 键);已有的跳过(IP 段按规整后比较)。站点集不存在、已停用、没选、超过 64 个都 `400` 且一份都不写。
 > - `DELETE`(请求体是前端发来的整条 match,只认 `source` / `policyId` / `type` / `value`):`source` 必须是 `policy`;`type` 下划线和驼峰写法都认;条目已不在时不算错(幂等);删除时一并清掉档案 `notes` 里 `类型:值` 那条备注。
 > - 响应 `{applied:{ok, skipped?, pendingRestart:{pending, reasons}}}`:只改档案,**不自动重启内核**(重启会断开连接),内核在跑且配置待重启时 `ok:false`、`pending:true`(面板提示「内核尚未应用」);档案没变 `skipped:"unchanged"`。**不用 404**:前端把 404 当成「后端不支持此操作」,所以站点集不存在等都回 `400`;核心不可用 `503`。
+
+> **2026-12-22 511 对齐补充**:目标分流 GET 走 `policyentries.Service.CustomEntries` 快路径，只匹配站点集手写条件；站点集带 rulesets/ruleUrls 时不再展开 geosite/规则集，直接标 `incomplete:true`（响应时间与 .5 同量级，匹配项仅手写规则）。
 
 ## `/api/openbox/rollback`
 
@@ -542,7 +548,7 @@
 | GET | `/api/openbox/traffic/usage` | `fetchTrafficUsage` (api/openbox.ts) | OpenboxTrafficUsage | () |
 
 > 实现约定(M3):四个接口都只接受 GET、响应 no-store。参数不合法回 400 加 `error`:`month` 要 `YYYY-MM`(缺省本月);`day` 必填 `YYYY-MM-DD`;`limit` 缺省 500(drill 前端传 200),范围 1 到 5000;`hour` 0 到 23(不给是整天);drill 的 `kind` / `by` 取 `client` / `node` / `host` 且不能相同,`key` 必填;`direct=0` 表示不统计直连,其余都统计。没有数据的日子 / 月份回空榜单和 0,不是 404。
-> 数据来源:后台每 10 秒读一次内核的 `/connections`(sing-box 官方 Clash API),总量取累计总量的增量(含已关闭的短连接),终端 / 节点 / 访问目标来自各连接的增量,所以 `other` = 总量 − 各节点之和 = 没采样到的短连接;节点取出站链第一项(实际出口),访问目标取域名、没有则取目的 IP。启动后第一次、以及内核断开重连后的第一次只建基线,不记数。「走直连」指走 `direct` 类型出站的连接,`direct.tag` 是配置里第一个 direct 出站的名字。终端的 `name` 取 DHCP 租约主机名,没有就不带;`self`(路由器自己的地址)暂不带。
+> 数据来源:后台每 10 秒读一次内核的 `/connections`(sing-box 官方 Clash API),总量取累计总量的增量(含已关闭的短连接),终端 / 节点 / 访问目标来自各连接的增量,所以 `other` = 总量 − 各节点之和 = 没采样到的短连接;节点取出站链第一项(实际出口),访问目标取域名、没有则取目的 IP。启动后第一次、以及内核断开重连后的第一次只建基线,不记数。「走直连」指走 `direct` 类型出站的连接,`direct.tag` 是配置里第一个 direct 出站的名字(mihomo 的 `DIRECT` / `REJECT` 展示为本地化的「直连」/「拒绝」)。节点维度会把内置 `DIRECT`/`REJECT` 与当前内核所有 direct 类型出站(如 `dnsmasq`)归并到主直连展示名,下钻按归并后的 key 可查到历史别名行;`self`(路由器自己的地址)由接口层按地址补 `lan`/`wan`/`other`。终端的 `name` 取 DHCP 租约主机名,没有就不带。
 > 存储:数据目录下 `traffic/`,每天一个 `YYYY-MM-DD.json`(24 小时合计加「终端 × 节点 × 访问目标」三维表)、最近 7 天另有 `YYYY-MM-DD.hours.json`(每小时各自的三维表,只看某个小时时用)、`index.json`(每天摘要与文件大小)。超过 30 天的日子只留访问量最大的 200 个访问目标,其余并入「其他」;超过档案 `traffic.keepMonths`(缺省 12,最多 36)个月的整天删除;只看某个小时、而那天的小时明细已过期时,榜单为空、小时合计仍在。`usage` 只读索引:`rows` 是三维表条数,`perDay` / `hourPerDay` / `oldPerDay` 取最近 14 天的平均文件大小。
 
 ## `/api/openbox/update`
@@ -610,3 +616,12 @@
 - `GET /client/v1/:routerId/regions` → `{groups, nodes, server, background, testSites, testSettings, version}`:其中 `testSites` 取面板设置 `config/test-sites`(缺省为随包四站 `baidu/google/openai/telegram`,每项补 `iconSvg`),`testSettings` 取 `config/speedtest-url` / `config/direct-test-url` / `config/speedtest-timeout` / `config/low-latency` / `config/medium-latency`(缺省 `http://www.gstatic.com/generate_204`、华为 connectivitycheck、5000/500/1000)。
 - `GET /client/v1/:routerId/background`:面板背景图(与 `config/:token/background` 同一张),只校验 routerId。
 - `GET /client/v1/:routerId/geodata/:tag`:规则库文件,只校验 routerId,不要求 token。
+
+## 后端设置页字段与接口补充（v0.1.511 对齐）
+
+- `GET/PUT /api/openbox/profile`：后端设置页使用/校验的字段包括 `directBypass`（默认 true）、`rejectQuic`、`bypassPorts` / `bypassPortsWhitelist` / `bypassPortsMode`、`mihomoTlsSniffPorts`、`ipv6` / `ipv6Proxy`（node/ipv4/bypass）、`tun.{stack,mtu,tcpMss}`、`testUrl` / `directTestUrl` / `testExpectedStatus`、`bandwidth.{intervalHours,intervalUnit,maxDownloadMB,startHour,endpoint,customUrl}`、`nodeScoreWeights.{latency,download,jitter}`（合计 100）、`traffic.keepMonths`、`updates.openbox.{auto,hour,days}`。`updates.openbox` 保存自动更新计划时不写 `channel`（下载通道固定 auto，由 `POST /api/openbox/update/run` 的 `channel` 参数表达）；`tun`、`bandwidth` 等对象的校验/规整规则见 `internal/profile`、`internal/bandwidth`。
+- `GET /api/openbox/bandwidth`：响应 `{dailyBytes,lastError,measurements,nodes,pendingBySubscription,running,settings,updatedAt}`；`settings` 按 511 口径省略未显式设置的 `intervalUnit`，且 `startHour` 仅在 `intervalUnit=days` 时返回；字段顺序 `intervalHours、intervalUnit、startHour、maxDownloadMB、endpoint、customUrl`；自定义 URL 只收公开 https；PUT profile 显式 `customUrl:""` 会清空旧地址（保留 customUrl 字段为 `""`）。
+- `GET/PUT /api/openbox/system/timezone`：返回/设置 `{zone,offset,zones,countries,local,platform}`；GET 的 `zones`/`countries` 与 511 列表一致（OpenWrt 调 `uci` + `/etc/init.d/system reload`，systemd 用 `timedatectl`）。
+- `GET /api/openbox/diagnostics`：`format=open-box-diagnostics` 的脱敏诊断快照，顶层 `dnsPort53/format/generatedAt/kernel/lastDeploy/logs/measurements/settings/subscriptions/system/versions`，`kernel` 含 `config/configMeta/flip/nftTables/processes/status`。
+- `GET /api/openbox/kernel/version` 返回 `{kernel,version,raw,ok,mihomoAvailable,mihomoInstalled}`；`GET /api/openbox/kernel/switch/preflight?kernel=` 返回 `{kernel,checks}` 或 `Accept: application/x-ndjson` 流式 8 项；`POST /api/openbox/kernel/switch` 始终 200 `{ok,code,stderr,warning?}`；`POST /api/openbox/factory-reset` 清空用户数据/密码后重新播种并停内核。
+- 备份 `GET /api/openbox/backup` 的 `panelSettings` 导出 `config/` 开头且名字不含 password 的键（含 `config/test-sites` 等）；`POST /api/openbox/backup/import` 先全量校验再按顺序写入，保留本机名字含 password 的设置；`panelSettings` 导入经前端 `normalizeManagedStorageSnapshot` + `stabilizeManagedStorageSnapshot` 后应用。

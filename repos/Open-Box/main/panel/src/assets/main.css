@@ -7,6 +7,9 @@
 }
 
 @theme {
+  /* 511 的全局缓动变量(与上游 dist 的 :root 一致) */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
   --font-MiSans-NotoEmoji: 'MiSans-VF', 'NotoEmoji', system-ui;
   --font-SarasaUI-NotoEmoji: 'SarasaUiSC-Regular', 'NotoEmoji', system-ui;
   --font-PingFang-NotoEmoji: 'PingFangSC-Regular', 'NotoEmoji', system-ui;
@@ -1097,6 +1100,17 @@ textarea::-webkit-scrollbar-thumb:hover {
 [data-theme] {
   --app-traffic-in: var(--color-primary);
   --app-traffic-out: var(--color-secondary);
+  --app-traffic-in-selected: var(--app-traffic-in);
+  --app-traffic-out-selected: var(--app-traffic-out);
+  --app-traffic-in-ring: var(--color-base-100);
+  --app-traffic-out-ring: var(--color-base-100);
+}
+@supports (color: color-mix(in lab, red, red)) {
+  :root,
+  [data-theme] {
+    --app-traffic-in-selected: color-mix(in oklab, var(--app-traffic-in) 64%, #000);
+    --app-traffic-out-selected: color-mix(in oklab, var(--app-traffic-out) 62%, #000);
+  }
 }
 
 [data-theme='forest'] {
@@ -1190,11 +1204,13 @@ dialog .overflow-y-scroll,
      变成「无效的计算值」,浏览器把 border-style 回退成 none、宽度回退成 0,于是所有非 link 按钮都没有
      描边(比上游窄 2px),徽标用的还是 daisyUI 自己的浅灰描边。 */
   --app-card-border: #cbd2dc;
+  --app-interactive-hover: #f1ead6;
 }
 
 [data-theme='emerald'],
 [data-theme='forest'] {
   --app-card-border: color-mix(in srgb, var(--color-base-content) 14%, transparent);
+  --app-interactive-hover: #264b3d;
 }
 
 /* 浅色主题(emerald)的 neutral 换成浅蓝灰,按钮 / 胶囊 / 页签 / 客户端顶栏文字更清楚(对齐上游 v0.1.396) */
@@ -1680,4 +1696,72 @@ body[data-theme] #app-content .btn.btn-ghost.btn-circle.system-alert-trigger:hov
   color: var(--system-alert-fg);
   background-color: var(--system-alert-bg-hover) !important;
   border-color: var(--system-alert-border);
+}
+
+@keyframes ob-pop-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+
+/* 511 折叠卡片过渡与淡入(ProxyCollapseCard / CollapseCard):grid-template-rows 动画 + fade 模式关过渡 */
+#app-content .collapse {
+  transition: grid-template-rows 0.3s var(--ease-drawer, cubic-bezier(0.32, 0.72, 0, 1));
+  overflow-anchor: none;
+}
+#app-content .collapse.collapse-fade-content {
+  transition: none;
+}
+@keyframes ob-fade-in {
+  0% { opacity: 0; }
+}
+
+/* 连接 / 日志表格:展开的组与连接行连成一块(511 的 table-group-* 边框与悬停色) */
+#app-content .connection-table-shell tbody td {
+  border-radius: 0 !important;
+}
+#app-content .connection-table-shell tbody tr:not(:last-child, .connection-table-spacer) > :is(th, td) {
+  border-bottom: 1px solid
+    var(--app-table-divider, var(--app-divider-color, color-mix(in srgb, var(--color-base-content) 14%, transparent)));
+}
+#app-content :is(.connection-table-shell .table-group-expanded, .card.card-group-expanded) {
+  background-color: var(--color-base-200);
+}
+.connection-table-shell tbody tr:not(.connection-table-spacer) > td {
+  box-shadow:
+    inset 0 var(--table-frame-top, 0px) var(--color-neutral),
+    inset var(--table-frame-left, 0px) 0 var(--color-neutral),
+    inset var(--table-frame-right, 0px) 0 var(--color-neutral),
+    inset 0 var(--table-frame-bottom, -1px) var(--table-bottom-color, var(--app-table-divider));
+  border-bottom: 0;
+}
+.connection-table-shell .table-group-frame > td:first-child {
+  --table-frame-left: 3px;
+}
+.connection-table-shell .table-group-frame > td:last-child {
+  --table-frame-right: -3px;
+}
+.connection-table-shell .table-group-start > td {
+  --table-frame-top: 1px;
+}
+.connection-table-shell .table-group-end > td {
+  --table-frame-bottom: -1px;
+  --table-bottom-color: var(--color-neutral);
+}
+@media (hover: hover) {
+  #app-content .connection-table-shell tbody tr.cursor-pointer:not(.table-group-expanded):hover {
+    background-color: var(--app-interactive-hover) !important;
+  }
+}
+/* 连接卡片列表 / 日志卡片列表:边框与圆角拼接(511) */
+#app-content :is(.connection-list-card, .log-list-card) {
+  border: 1px solid var(--app-card-border);
+}
+#app-content :is(.connection-list-card, .log-list-card)[class~="rounded-t-none!"]:not(.card-title-divider) {
+  border-top-width: 0;
+}
+#app-content :is(.connection-list-card, .log-list-card)[class~="rounded-b-none!"] {
+  border-bottom-width: 0;
 }
