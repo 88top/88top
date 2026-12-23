@@ -321,9 +321,11 @@
             "bottom": "底部"
         },
         "positionFine": "纵向微调",
+        "positionX": "横向位置",
         "fontSize": "字号",
         "textColor": "文字颜色",
-        "backgroundOpacity": "背景透明度"
+        "backgroundOpacity": "背景透明度",
+        "textShadow": "文字阴影"
     },
     "playbackNotification": {
         "favorite": "收藏",
@@ -483,8 +485,12 @@
     },
     "currentEffectBar": {
         "noneTitle": "无附加音效",
-        "noneHint": "仅应用均衡器设置。",
         "adjust": "调节"
+    },
+    "volumeBoostRow": {
+        "title": "音量提升",
+        "hint": "音量小的歌更响，原本就响的变化不大",
+        "summary": "音量 {value}"
     },
     "audioEffectQuickPanel": {
         "equalizer": "均衡器",
@@ -1781,7 +1787,10 @@
                 "system": "跟随系统（白底 / 深色底）",
                 "cover": "封面取色并压暗（无封面时用深色）"
             },
-            "saveFailed": "背景风格保存失败"
+            "backgroundOpacity": "背景不透明度",
+            "backgroundOpacityHint": "封面方块不受影响",
+            "saveFailed": "背景风格保存失败",
+            "opacitySaveFailed": "背景不透明度保存失败"
         },
         "plugin": {
             "section": "插件",

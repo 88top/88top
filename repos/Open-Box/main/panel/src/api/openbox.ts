@@ -38,6 +38,10 @@ export interface OpenboxRoutingPolicy {
   ports?: string[]
   // 每条规则的备注:键是「类型:值」(geosite-cn 这类规则集记成 ruleset:geosite-cn),值是备注文字
   notes?: Record<string, string>
+  // 目标分流解锁条件(对齐上游 v0.1.514):只有账本里解锁通过的平台匹配条件的节点才会进入派生组;
+  // 无匹配节点时该分流严格拒绝(__uf:block),不会回落到直连。
+  unlockFilter?: string[]
+  unlockFilterMode?: 'and' | 'or'
 }
 
 // 前置自定义分流:固定置顶、删不掉的一条,排在所有站点集之前。
@@ -237,12 +241,19 @@ export interface OpenboxServer {
   // 指定出口:从这个共享入口进来的连接都走它(节点 / 节点组 / 直连等);不填就按现有分流规则
   outbound?: string
   password?: string
+  // 档案接口不再返回明文密码:hasPassword/passwordMask 表示已保存但脱敏;写回时带占位表示保持原值
+  hasPassword?: boolean
+  passwordMask?: string
+  clearPassword?: boolean
   method?: string
   uuid?: string
   // 仅 VLESS:是否套自签 TLS
   tls?: boolean
   // 仅 Hysteria2:salamander 混淆密码
   obfs?: string
+  hasObfs?: boolean
+  obfsMask?: string
+  clearObfs?: boolean
   // 仅 mixed:可选的认证用户名(和 password 成对)
   username?: string
 }
@@ -340,6 +351,8 @@ export interface OpenboxProfile {
   bandwidth?: OpenboxBandwidthSettings
   // 节点评分权重(百分点,三项合计 100,可以为 0);没设置时是 40 / 30 / 30
   nodeScoreWeights?: OpenboxNodeScoreWeights
+  // 目标分流解锁定时复测(对齐上游 v0.1.514):intervalDays 1/3/7,startHour 0..23
+  unlockSchedule?: { intervalDays: number; startHour: number }
   // 客户端直连 DNS 使用当前网络(默认开):关掉后导给 App 的分组 DNS 换成这里配置的直连上游
   clientSystemDns?: boolean
   rulesetDir?: string
@@ -620,6 +633,7 @@ const requestJson = async <T>(input: string, init?: RequestInit): Promise<T> => 
   if (!response.ok) {
     throw Object.assign(new Error(extractErrorMessage(data) || `request failed: ${response.status}`), {
       status: response.status,
+      code: data && typeof data === 'object' && 'code' in data ? (data as { code?: string }).code : undefined,
     })
   }
 
@@ -2278,6 +2292,16 @@ export interface OpenboxPortCheck {
 export const checkServerPort = (port: number, id: string) =>
   requestJson<OpenboxPortCheck>(`/api/openbox/servers/port-check?port=${port}&id=${encodeURIComponent(id)}`)
 
+// 共享网络 · 查看某台服务器的明文密码/混淆密码与分享链接(仅 Web 会话,同源 CSRF;API Key 禁止)
+export interface OpenboxServerSecret {
+  id: string
+  obfs: string
+  password: string
+  shareLink: string
+}
+export const revealServer = (id: string) =>
+  requestJson<OpenboxServerSecret>(`/api/openbox/servers/${encodeURIComponent(id)}/reveal`, { method: 'POST' })
+
 // 终端分流选来源用:DHCP 租约里的设备 + 今天流量里出现过的来源 IP
 export const fetchKnownClients = () => requestJson<{ clients: Array<{ ip: string; name: string; mac?: string }> }>('/api/openbox/clients')
 
@@ -2528,6 +2552,52 @@ export const fetchNodeUnlock = (tag: string, refresh = false, signal?: AbortSign
     signal: signal ?? AbortSignal.timeout(55_000),
   })
 
+// ===== 目标分流解锁调度(对齐上游 v0.1.514) =====
+export interface OpenboxUnlockSchedulePolicyStatus {
+  policyId?: string
+  status?: 'active' | 'inactive_builtin' | 'inactive_manual' | 'blocked' | 'blocked_untested'
+  logicalTarget?: string
+  effectiveOutbound?: string
+  filter?: string[]
+  filterMode?: 'and' | 'or'
+  matchedCount?: number
+  totalCount?: number
+  untestedCount?: number
+  matchedNodes?: string[]
+  untestedNodes?: string[]
+  excludedManualLanes?: boolean
+  updatedAt?: number
+}
+export interface OpenboxUnlockScheduleStatus {
+  active: boolean
+  running: boolean
+  progress: { done: number; total: number }
+  schedule: { intervalDays: number; startHour: number }
+  lastRunAt: number
+  nextRunAt: number
+  dedupedNodes: number
+  dedupedChecks: number
+  correlatedHoldPlatforms: string[]
+  lastError: string
+  hotApplyPending?: boolean
+  hotApplyState?: string
+  policies: Record<string, OpenboxUnlockSchedulePolicyStatus>
+}
+export interface OpenboxUnlockScheduleRunResponse {
+  ok: boolean
+  reason?: string
+  started?: boolean
+  status: OpenboxUnlockScheduleStatus
+}
+export const fetchUnlockScheduleStatus = (signal?: AbortSignal) =>
+  requestJson<OpenboxUnlockScheduleStatus>('/api/openbox/unlock-schedule/status', { signal })
+export const runUnlockSchedule = (force = true, signal?: AbortSignal) =>
+  requestJson<OpenboxUnlockScheduleRunResponse>('/api/openbox/unlock-schedule/run', {
+    method: 'POST',
+    body: JSON.stringify({ force }),
+    signal,
+  })
+
 // ===== 节点质量(概览页「节点质量」卡,对齐上游 v0.1.391) =====
 export type OpenboxQualityState = 'healthy' | 'down' | 'unknown' | 'stale'
 export type OpenboxQualityGrade = 'pending' | 'attention' | 'fair' | 'good' | 'excellent'
@@ -2657,6 +2727,8 @@ export type OpenboxTargetRoutingType = 'domain' | 'domain_suffix' | 'ip' | 'ip_c
 export interface OpenboxTargetRoutingPolicy {
   id: string
   name: string
+  // 526:策略对应可探测出站(缺省用 name)
+  probeOutbound?: string
 }
 
 export interface OpenboxTargetRoutingMatch {
@@ -2679,6 +2751,8 @@ export interface OpenboxTargetRoutingLookup {
   incomplete: boolean
   // 511 响应里的顶层 policyId 字段（当前为 null）
   policyId?: string | null
+  // 526:连通性测试探测目标(域名或单个 IP;IP 段取不出单个地址时为空串)
+  probeTarget?: string
 }
 
 // 增删之后的应用结果:没应用上(内核没跑 / 待重启)时界面提示「已保存,内核尚未应用」
@@ -2711,3 +2785,41 @@ export const removeTargetRouting = (match: OpenboxTargetRoutingMatch) =>
     method: 'DELETE',
     body: JSON.stringify(match),
   })
+
+// 526:目标连通性测试(POST /api/open/probe/url)。模式 full 才返回状态码/证书/非 TLS 等细节;
+// 方法:https 用 TLS(只握手),http 用 HEAD;expected "*" 接受任意 HTTP 状态。
+export interface OpenboxProbeURLItemResult {
+  outbound: string
+  resolvedLeaf?: string
+  isDirect?: boolean
+  ok?: boolean
+  status?: number
+  delayMs?: number
+  error?: string
+  blocked?: boolean
+  certificateError?: boolean
+  nonTLSResponse?: boolean
+}
+
+export interface OpenboxProbeURLResult {
+  url: string
+  mode: string
+  results: OpenboxProbeURLItemResult[]
+}
+
+export const probeTargetURL = async (url: string, outbound: string, signal?: AbortSignal) => {
+  const { results } = await requestJson<OpenboxProbeURLResult>('/api/open/probe/url', {
+    method: 'POST',
+    body: JSON.stringify({
+      url,
+      outbounds: [outbound],
+      mode: 'full',
+      requireLive: true,
+      method: url.startsWith('https:') ? 'TLS' : 'HEAD',
+      expected: '*',
+      timeoutMs: 6000,
+    }),
+    signal,
+  })
+  return results.find((item) => item.outbound === outbound)
+}

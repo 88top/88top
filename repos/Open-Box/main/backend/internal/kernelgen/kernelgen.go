@@ -66,8 +66,9 @@ type Deps struct {
 	// ConfigDir 放证书(<ConfigDir>/certs/server.{crt,key} 给共享网络入口用)。
 	ConfigDir string
 
-	SystemDNS func() []string
-	LANIfaces func() ([]string, error)
+	SystemDNS    func() []string
+	LANIfaces    func() ([]string, error)
+	LocalSubnets func() []string
 	// Selections 是选中项快照({组名: 节点名});nil = 没有。
 	Selections func(ctx context.Context) map[string]any
 	// LiveSelections 问正在运行的内核要各组此刻的选择(Mihomo 的 GET /proxies);读不到返回 error,退到快照。
@@ -76,6 +77,8 @@ type Deps struct {
 	// LookupHost 注入「装配时现查节点域名」的解析器(测试用);nil 且 FS 是真实文件系统时用默认实现
 	// (直接问直连侧上游 DNS,见 lookupDirectHosts)。假 FS 的测试不联网,不会隐式开解析。
 	LookupHost func(ctx context.Context, hosts []string, servers []any) ([]string, error)
+	// UnlockTokens 返回解锁账本里的 tok​​en(tag → 已解锁平台),给 Mihomo 生成 __uf: 派生组用。
+	UnlockTokens func(ctx context.Context) map[string][]string
 }
 
 // selections 取装配用的选中项(对齐上游:实时选择优先,读不到用上次切换存下的快照,都没有就是空)。
@@ -463,6 +466,10 @@ func (g *Generator) mihomoBuild(ctx context.Context, profilePatch map[string]any
 	if g.d.LANIfaces != nil {
 		lanIfaces, _ = g.d.LANIfaces()
 	}
+	var localSubnets []string
+	if g.d.LocalSubnets != nil {
+		localSubnets = g.d.LocalSubnets()
+	}
 	selections := g.selections(ctx, groups)
 	groupMaps := make([]map[string]any, 0, len(groups))
 	for _, v := range groups {
@@ -503,6 +510,10 @@ func (g *Generator) mihomoBuild(ctx context.Context, profilePatch map[string]any
 		Secret:                secret,
 		ChainNodes:            chainNodes(prof),
 		LanIfaces:             lanIfaces,
+		LocalSubnets:          localSubnets,
+	}
+	if g.d.UnlockTokens != nil {
+		in.UnlockTokens = g.d.UnlockTokens(ctx)
 	}
 	deps := mihomo.BuildDeps{
 		FS:         g.d.FS,

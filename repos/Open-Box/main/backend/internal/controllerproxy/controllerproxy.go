@@ -14,8 +14,11 @@
 package controllerproxy
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -93,10 +96,24 @@ func fileResolver(configFile string, parse func(string) (string, string, error))
 	}
 }
 
+// SelectionHook 在用户通过控制接口成功切换 selector(PUT /proxies/<组> 返回 2xx)之后调用。
+// 后端用它把新的选择记进待生效选择区,再触发热更新 / 部署时原子提交。
+type SelectionHook func(ctx context.Context, group, choice string)
+
+// BeforeSelectionHook 在 selector PUT 解析出合法 name、转发给内核之前调用。
+// 主程序用它通知故障转移管理器取消命中的进行中轮次,保证用户手动选择最后落地。
+type BeforeSelectionHook func(ctx context.Context, group, choice string)
+
+// ForbiddenSelectionFunc 返回 true 表示拒绝这次 selector PUT(内部保留出站保护)。
+type ForbiddenSelectionFunc func(method, tag string) bool
+
 // Handler 是转发处理器,按前缀分别取 REST() 和 WS()。
 type Handler struct {
 	resolve   Resolver
 	transport *http.Transport
+	onSelect  SelectionHook
+	onBefore  BeforeSelectionHook
+	forbidden ForbiddenSelectionFunc
 }
 
 // New 创建处理器。
@@ -108,6 +125,24 @@ func New(resolve Resolver) *Handler {
 	return &Handler{resolve: resolve, transport: tr}
 }
 
+// OnSelectorSwitch 设置 selector 切换成功后的回调,返回 h 方便链式调用。
+func (h *Handler) OnSelectorSwitch(fn SelectionHook) *Handler {
+	h.onSelect = fn
+	return h
+}
+
+// OnSelectorSwitchBefore 设置 selector 切换转发前的回调,返回 h 方便链式调用。
+func (h *Handler) OnSelectorSwitchBefore(fn BeforeSelectionHook) *Handler {
+	h.onBefore = fn
+	return h
+}
+
+// OnForbiddenSelectorSwitch 设置内部保留出站拦截回调(返回 true 时回 403,不转发内核)。
+func (h *Handler) OnForbiddenSelectorSwitch(fn ForbiddenSelectionFunc) *Handler {
+	h.forbidden = fn
+	return h
+}
+
 // REST 处理 /api/controller/…。
 func (h *Handler) REST() http.Handler { return h.handler(PrefixREST, false) }
 
@@ -115,9 +150,13 @@ func (h *Handler) REST() http.Handler { return h.handler(PrefixREST, false) }
 func (h *Handler) WS() http.Handler { return h.handler(PrefixWS, true) }
 
 func badGateway(w http.ResponseWriter, msg string) {
+	writeJSONMessage(w, http.StatusBadGateway, msg)
+}
+
+func writeJSONMessage(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusBadGateway)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
 }
 
@@ -139,6 +178,32 @@ func (h *Handler) handler(prefix string, ws bool) http.Handler {
 		if err != nil || hasDotDot(path) {
 			http.Error(w, "路径不合法", http.StatusBadRequest)
 			return
+		}
+		var (
+			selectionGroup, selectionChoice string
+			selectionRecorder               *statusRecorder
+		)
+		if !ws && r.Method == http.MethodPut {
+			if g, ok := selectorPath(escaped, path); ok {
+				// 内部保留出站在解析前就拦:__fo: / __uf: / __ob: 只放行故障转移的手动选择页签子组,
+				// 拒绝时直接 403,不转发给内核、不触发任何持久化 / 热更新 / 轮次回调。
+				if h.forbidden != nil && h.forbidden(http.MethodPut, g) {
+					writeJSONMessage(w, http.StatusForbidden, "不允许直接切换内部保留出站")
+					return
+				}
+				if h.onBefore != nil || h.onSelect != nil {
+					if choice := readSelectorChoice(r); choice != "" {
+						selectionGroup, selectionChoice = g, choice
+						if h.onBefore != nil {
+							h.onBefore(r.Context(), g, choice)
+						}
+						if h.onSelect != nil {
+							selectionRecorder = &statusRecorder{ResponseWriter: w}
+							w = selectionRecorder
+						}
+					}
+				}
+			}
 		}
 		t, err := h.resolve()
 		if err != nil {
@@ -183,7 +248,81 @@ func (h *Handler) handler(prefix string, ws bool) http.Handler {
 			},
 		}
 		p.ServeHTTP(w, r)
+		if selectionRecorder != nil && selectionGroup != "" && selectionChoice != "" {
+			if code := selectionRecorder.statusCode(); code >= 200 && code < 300 {
+				h.onSelect(r.Context(), selectionGroup, selectionChoice)
+			}
+		}
 	})
+}
+
+// selectorPath 判断请求是不是单个 selector 的 PUT(/proxies/<组>),不是 /proxies/<组>/delay 这类子路径。
+func selectorPath(escaped, path string) (string, bool) {
+	const prefix = "/proxies/"
+	if !strings.HasPrefix(escaped, prefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(escaped, prefix)
+	if rest == "" || strings.Contains(rest, "/") {
+		return "", false
+	}
+	if !strings.HasPrefix(path, prefix) {
+		return "", false
+	}
+	group := strings.TrimPrefix(path, prefix)
+	if group == "" || strings.Contains(group, "/") {
+		return "", false
+	}
+	return group, true
+}
+
+// readSelectorChoice 读出并还原 PUT /proxies/<组> 的请求体,取出 {"name":"..."}。
+// 读不出来 / 没有 name 时返回空串,仍由反向代理按原样转发并交给内核报错。
+func readSelectorChoice(r *http.Request) string {
+	if r.Body == nil {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return ""
+	}
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	var body struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(data, &body) != nil {
+		return ""
+	}
+	return strings.TrimSpace(body.Name)
+}
+
+// statusRecorder 记录反向代理回给浏览器的状态码(只在 selector 切换路径上用)。
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return r.ResponseWriter.Write(b)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+func (r *statusRecorder) statusCode() int {
+	if r.status == 0 {
+		return http.StatusOK
+	}
+	return r.status
 }
 
 func hasDotDot(p string) bool {

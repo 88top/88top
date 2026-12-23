@@ -87,11 +87,26 @@
 |---|---|---|---|---|
 | GET | `/api/openbox/backup?subscriptions={x}&chainProxies={x}&clientRoutes={x}&servers={x}` | `fetchBackup` (api/openbox.ts) | OpenboxBackup | (opts: OpenboxBackupOptions) |
 
-实现约定(M5,导出部分):文件格式 `{format:"open-box-backup", version:1, exportedAt, openboxVersion, includes, profile, groups, subscriptions?, nodes?, panelSettings, backgroundImage}`;没勾的可选部分整个键不在文件里(档案的 `chainProxies` / `clientRoutes` / `servers`,以及 `subscriptions` / `nodes`),「没有这个键」表示导入时保持现状;`nodes` 是各订阅的节点摊平成一个数组、每项带 `subscription`(订阅 id);面板设置只含 `config/` 开头且名字不带 password 的键。没传的参数:`chainProxies` 按 1,其它按 0。实现约定(M5,导入部分):`POST /backup/import?subscriptions=replace|append`(不传 = `replace`,别的值 400),请求体是备份文件原样(上限 32 MiB,超出 413)。**先把整份文件全部校验一遍,任何一项不过就一个字都不写**:格式必须是 `open-box-backup`、`version` 是 ≥1 且不超过后端能读的版本(更新的文件 400 并提示升级后端)、必须有 `profile` 和 `groups`、有 `subscriptions` 就必须有 `nodes`(没有节点写 `[]`)、有 `nodes` 就必须有 `subscriptions`;档案走和 `PUT /profile` 同一套规整与校验;订阅 id 只能是 1–64 位字母数字 `_` `-` 且不重复、名称 / 来源 / 自动更新 / 节点 DNS / 改名规则按订阅接口同样的规则、节点必须属于文件里的订阅且节点名不重复(端口 0–65535、类型非空);节点组按 `PUT /groups` 同样的规则(含不能与节点或启用的链式代理重名;这一步要 core,没有 core 回 503);面板设置只收 `config/` 开头、值是字符串、名字不带 password 的键(不合规的丢弃);背景图必须是 `data:image/` 开头且不超过 12 MiB。通过之后按 档案 → 订阅和节点 → 节点组 → 面板设置 → 背景图 的顺序写;写的中途失败(磁盘问题等)回 500,信息里写明「哪一步出错、此前已写入哪些」,已写的**不自动撤销**。同一时刻只做一次导入(第二个 409)。
+实现约定(M5,导出部分):文件格式 `{format:"open-box-backup", version:1, exportedAt, openboxVersion, includes, profile, groups, subscriptions?, nodes?, panelSettings, backgroundImage}`;没勾的可选部分整个键不在文件里(档案的 `chainProxies` / `clientRoutes` / `servers`,以及 `subscriptions` / `nodes`),「没有这个键」表示导入时保持现状;`nodes` 是各订阅的节点摊平成一个数组、每项带 `subscription`(订阅 id);面板设置只含 `config/` 开头且名字不带 password 的键。没传的参数:`chainProxies` 按 1,其它按 0。实现约定(M5,导入部分):`POST /backup/import?subscriptions=replace|append`(不传 = `replace`,别的值 400),请求体是备份文件原样(上限 32 MiB,超出 413)。**先把整份文件全部校验一遍,任何一项不过就一个字都不写**:格式必须是 `open-box-backup`、`version` 是 ≥1 且不超过后端能读的版本(更新的文件 400 并提示升级后端)、必须有 `profile` 和 `groups`、有 `subscriptions` 就必须有 `nodes`(没有节点写 `[]`)、有 `nodes` 就必须有 `subscriptions`;档案走和 `PUT /profile` 同一套规整与校验;订阅 id 只能是 1–64 位字母数字 `_` `-` 且不重复、名称 / 来源 / 自动更新 / 节点 DNS / 改名规则按订阅接口同样的规则、节点必须属于文件里的订阅且节点名不重复(端口 0–65535、类型非空);节点组按 `PUT /groups` 同样的规则(含不能与节点或启用的链式代理重名;这一步要 core,没有 core 回 503);面板设置只收 `config/` 开头、值是字符串、名字不带 password 的键(不合规的丢弃);背景图必须是 `data:image/` 开头且不超过 12 MiB。通过之后在**同一个 SQLite 事务**里按 档案 → 订阅和节点 → 订阅分享 → 节点组 → 面板设置 → 内容过滤 → 背景图 的顺序写(订阅和节点、面板配置行与旧聚合行、密码键保留都在事务内),任一步失败整份回滚、不留半截状态,回 500 并说明失败步骤且「已全部回滚,没有写入任何内容」;事务提交成功后才触发存储变更通知。同一时刻只做一次导入(第二个 409)。
 
 文件里没有的部分保持现状:档案的 `chainProxies` / `clientRoutes` / `servers` 没有这个键 = 不动;没有 `subscriptions` / `nodes` = 不动现有订阅和节点(`imported.subscriptionsMode` 为 `null`);没有 `panelSettings` = 不动;`backgroundImage` 没有或是空串 = 不动(不会因为备份里没背景图就删掉现有的)。档案其余的键是**整体替换**:文件里没有的回到默认值,`null` 当作没有,`rulesetDir` 忽略,链式代理的只读摘要按链接沿用服务端自己的。面板设置是整体替换(文件里的 `panelSettings` 空对象 = 清空),但已保存的名字带 password 的键原样保留(备份里本来就没有它们)。订阅 `replace` = 清空现有订阅和节点后按文件里的 id 写入;`append` = 现有的不动,文件里的加在后面,id 冲突的换新 id、节点名与现有节点重名的在名字后面加序号(`originalTag` 不变)。订阅的节点数以文件里实际的节点为准;不联网、不重新解析、不套改名规则(文件里的节点就是导出前改完名的);账号登录来源的 `account` 不保存。导入只改存着的数据,**不部署、不重启内核**(节点和档案变了,服务状态的 `pendingRestart` 会提示)。
 
 响应 `{ok:true, imported:{profile:true, groups:N, subscriptions:N, nodes:N, subscriptionsMode:"replace"|"append"|null, panelSettings?:N, backgroundImage?:true, renamedNodes?:N}, warnings?:[中文]}`:`groups` 是写入后的节点组数(含内置的直连 / 拒绝);`append` 时 `subscriptions` / `nodes` 只算新加的;`renamedNodes` 和 `warnings` 是前端不读的额外字段——`warnings` 列出导入成功但需要留意的地方(追加时有节点改了名、节点组里有成员现在找不到、有节点组会因成环被丢弃)。节点组整份写入,**不做**保存接口里的「按 id 对旧档改名迁移」(备份里的引用本来就是自洽的)。
+
+## `/api/openbox/api-keys` / `/api/openbox/api-key-groups`
+
+| 方法 | 路径 | 前端函数(文件:行) | 响应类型 | 参数 |
+|---|---|---|---|---|
+| GET/POST | `/api/openbox/api-key-groups` | `fetchApiKeyGroups` / `createApiKeyGroup` (api/apiKeys.ts) | `{list, maxGroups, modules, passwordAuthEnabled}` / `{item}` | POST `{name, description?, accessMode, modules}` |
+| PATCH/DELETE | `/api/openbox/api-key-groups/{id}` | `updateApiKeyGroup` / `deleteApiKeyGroup` | `{item, revokedStreams}` / `{ok}` | 仍有密钥绑定时删除 409 `GROUP_IN_USE` |
+| GET/POST | `/api/openbox/api-keys` | `fetchApiKeys` / `createApiKey` | `{list, maxKeys, passwordAuthEnabled}` / `{item, secret}` | POST `{name, groupId} | {name, accessMode, modules}, expiresInDays?` |
+| PATCH/DELETE | `/api/openbox/api-keys/{id}` | `updateApiKey` / `deleteApiKey` | `{item, revokedStreams}` / `{ok, revokedStreams}` | 可改 name/enabled/groupId/accessMode/modules/expiresInDays(编辑时不传=保持) |
+| POST | `/api/openbox/api-keys/{id}/reveal` | `revealApiKey` | `{id, secret}` | 无请求体字段;响应 `Cache-Control: no-store` |
+| POST | `/api/openbox/api-keys/{id}/rotate` | `rotateApiKey` | `{item, revokedStreams, secret}` | 旧密钥立即失效 |
+| POST | `/api/openbox/api-keys/disable-all` | `disableAllApiKeys` | `{disabledCount, ok, revokedStreams}` | CLI 同契约:`open-box api-key disable-all` → `openbox-panel api-key disable-all` |
+| GET | `/api/openbox/api-keys/audit` | `fetchApiKeyAudit` | persistent:`{source,page,pageSize,total,items?}`;rejections:`{source,page,pageSize,total,rejections?}` | `source=persistent|rejections&keyId&groupId&event&q&page&pageSize` |
+
+实现约定(v0.1.517/526 对齐):16 个权限模块固定顺序 overview/proxies/routes/connections/logs/subscriptions/groups/routing/clients/chain/share/client_apps/dns/panel/kernel/backup,模块元数据含 category/supportsWrite/sensitive/highRisk/defaultNonSensitiveRead;modules 值为 `["read"]` 或 `["read","write"]`,写权限隐含读权限,仅读组/密钥不允许含 write。最多 32 个密钥、32 个权限组;密钥明文格式 `obk_<base64url 32 字节随机>`,列表只回 `obk_XXXX••••••••XXXX` 前缀;密文用数据目录 `.api-key-seal`(32 字节、0600)的 AES-256-GCM 封存,DB key `openbox/api-keys`/`api-key-groups`/`api-keys-usage`/`api-keys-audit`;审计持久化最多 300 条且不含完整密钥,拒绝遥测按 /24 网段仅存内存。API Key 认证头 `Authorization: Bearer <obk_...>`(不退回 Cookie 会话);始终拒绝 API Key 访问 `/api/auth/*`、激活/概览推广、API Key 管理、`/api/openbox/client-app/share-codes*`、`/api/openbox/client-config/file|rotate`、`/api/private` 等;/api/health 放行;/api/openbox/profile 等共享档案接口按 upstream 的任选 scope 规则校验;越权返回 403 `{code:"SCOPE_DENIED",message,requiredScopes}`,禁止路由返回 403 `{code:"ROUTE_HARD_BLOCKED",message,hardBlocked:true}`,失效/停用/过期返回 401 `API_KEY_INVALID`/`API_KEY_DISABLED`/`API_KEY_EXPIRED`,均 no-store。API Key 访问 client-config 时响应省略 pairCode/nonce;敏感接口不返回给 API Key。修改密码请求可带 `disableAllApiKeys:true`,成功响应带 `disabledApiKeys` 并停用全部密钥、断开活跃流。`/api/openbox/diagnostics` 的 `apiKeys` 段回 `{activeStreams,enabledCount,groupCount,keyCount}`。
 
 ## `/api/openbox/chain-proxies`
 
@@ -196,6 +211,10 @@
 | GET | `/api/openbox/deploy/state` | `fetchDeployState` (api/openbox.ts) | { state: OpenboxDeployState } | () |
 
 实现约定(M5):`POST /deploy` 做一次完整部署(生成配置 → 落盘本地规则集 → `sing-box check` → 备份并原子替换 → 重启 / 启动 → 健康检查 → 失败回滚,详见 `internal/singbox/deploy.go`),同一时刻只允许一次。响应体恒为 `{ok, stage, message, badTags}`(回滚过另带 `rolledBack: true`),`stage` 取 `running` / `conflict` / `validate` / `start` / `verify` / `error`;状态码:成功 200,`conflict`(内核没在运行、而别的代理服务正在运行,所以没启动)和「已有部署在进行」409,`validate` 422,`start` / `verify` 502,其它 500——前端 `deployNow` 不看状态码,只读响应体。`GET /deploy/state` 回 `{state: {stage, message, at, badTags}}`,是最近一次部署的结果(毫秒时间戳 `at`),存在数据目录的 `deploy-state.json`、重启后仍在,从没部署过是 `stage:"idle"`、`at:0`;「已有部署在进行」的拒绝不记。面板的「部署」和 DNS 过滤的应用都会记。**DNS 接管**(档案 `dns.mode = dnsmasq` 时 dnsmasq 把查询转给内核,见 `internal/system/dnstakeover.go`):校验通过后、替换配置并重启内核**之前**先撤销接管(内核重启的几秒里 dnsmasq 不能还指着它),撤销不成功就不动手(`stage:"error"`,配置和内核都没碰);内核健康之后(含回滚后旧配置又健康)按 `dns.mode` 对齐,等内核的 DNS 入站应答最多 20 秒。对齐的结果附在 `message` 后面(例如「dnsmasq 已改为把查询转发给内核」),对齐失败**不改变** `ok`——内核是好的,接管那边出错时已自动恢复原状,`message` 里说明「DNS 保持原样」。校验没过的部署不会碰接管。
+
+> **2026-12-23 526 入口旁路对齐**：`POST /deploy` 生成的 sing-box `config.meta.json` 中，`firstLayer.nativeBypass` 生效时 526 带 `via: "nft"|"route"`（`buildInputs.nativeBypass` 不带 `via`）；纯 TUN（`tun.autoRedirect=false` 或 `dns.mode=off`）`firstLayer.entryMode` 固定 `{mode:"blacklist",reason:"没有 nft 重定向(纯 tun),入口名单不能在线换,只用黑名单",needSets:[],needCidrs:0}`；`flip.bypassContent` 对裁剪过的集合写 `sha:<sha1(join(cidrs,"\n")) 前 16 位>`（未裁剪 `full`、未放行 `placeholder`）。纯 TUN 配置经两阶段把解析后的 nativeBypass 传回 core，tun `route_exclude_address_set` 与 `route.rule_set` 含 `obflip-byp-*` 动态集；原因文案用「目标分流」。
+
+> **2026-12-23 526 Mihomo FakeIP 关闭（仅 IP 规则）**：mihomo `config.meta.json` 在 `autoRedirect` 下始终带 `firstLayer.directIpBypassCount`（直连 IP 计划条数）；白名单入口另带 `sourceScopedFallback: true`。`entryMode.reason`/`nativeBypass.reason` 在 FakeIP 关闭、`directBypass=false`、白名单等情形分别使用 core 的 526 原文/固定说明；`directBypass=false` 时 `nodeDirectResolution` 保留 `{key,cidrs:null}` 且不解析节点直连 CIDR；DNS `split=false` 时 `mihomo.yaml` 不生成 `ob-dns-*` nameserver-policy/provider。
 
 ## `/api/openbox/diagnostics`
 
@@ -413,12 +432,15 @@
 > 实现约定(M1):`region` 取 `cn` / `intl`(缺省 `cn`,其它 400)。响应同时带 `defaults` 和 `dnsRewriteDefaults`(两个前端函数共用同一路径)。
 
 > **`profile/target-routing`(连接页「改分流」,`internal/targetrouting`)**:「目标分流」= 档案 `routing.policies` 的站点集。
-> - `GET`:`type` 取 `domain` / `domain_suffix` / `ip` / `ip_cidr`(别的、目标不合法 `400`);域名只收 ASCII(punycode),纯 IP 不算域名。回 `{policies, matches, addition, incomplete?}`:`policies` 是启用的站点集 `{id,name}`(停用的不参与命中也不能选);`matches` 按站点集先后、同集内 domain → domain_suffix → domain_keyword → ip_cidr → 规则集排列,最多 200 条;手写的 `source:"policy"`、`removable:true`,规则集链接 / 规则库分类里的 `source:"ruleset"`、只读;`type` 一律下划线写法,`outbound` 是站点集的默认出口;域名按精确 / 后缀(整段)/ 关键字 / 正则匹配,IP 要条目的网络把整个目标(IP 或 IP 段)包住才算命中;`addition` 是按当前输入添加时写进去的那一条(域名小写去尾点、后缀去前导点和 `*.`、IP 写成 `/32` `/128`、IP 段取网络地址);有规则集展开不了(规则库没有、链接拉不下来)或命中超过 200 条时 `incomplete:true`。`first=1`:忽略 `type`、按文本自动判断,只回第一个命中,不带 `addition`,响应多 `first`(没命中是 `null`,键始终在)。`original` 目前只接收、不参与匹配。
+> - `GET`:`type` 取 `domain` / `domain_suffix` / `ip` / `ip_cidr`(别的、目标不合法 `400`;`ip_cidr` 必须显式带 `/`);域名只收 ASCII(punycode),纯 IP 不算域名。回 `{policies, matches, addition, incomplete, policyId, probeTarget}`:`policies` 是启用的站点集 `{id,name}`(停用的不参与命中也不能选);命中顺序对齐 526:custom → targetOverrides → 各启用站点集(集内先规则集、再手写字段 domain → domain_suffix → domain_keyword → ip_cidr),最多 200 条;手写 `source:"policy"`、`removable:true`;规则集实际核对命中,`source:"ruleset"`、`removable:false`,`type` 为 `geosite` / `geoip` / `ruleUrl` / `ruleset`(ruleUrl 时 value 是原链接,其余是对应规则集名/tag);custom 命中 `source:"custom"` 带 `outbound`,`type` 保持规则原类型且规则集类不可删。域名按精确 / 后缀(整段,前导点只匹配子域)/ 关键字 / 正则匹配;IP 按单个目标地址核对(`ip_cidr` 取掩码后的网络地址,`original` 落在该段内时取 original 地址);`addition` 是按当前输入添加时写进去的那一条(域名小写去尾点、后缀去前导点和 `*.`、IP 写成 `/32` `/128`、IP 段取网络地址);`original` 与查询目标同类且被覆盖时(如 domain_suffix 查询 + 匹配该后缀的原始域名、ip_cidr + 段内 IP)参与命中核对;`probeTarget` 是 526 连通性测试目标(域名或单个 IP,非 /32 /128 的 CIDR 且无匹配 original 时为空串);规则集可全部核对时 `incomplete:false`,只有规则集缺失、解码/读取失败、非法 tag、存在无法展开核对的规则或命中超过 200 条时才 `incomplete:true`。`first=1`:校验 `type`(为空自动判断),只回第一个命中 `{name}`(没命中 `name:null`),不查后续规则集。
 > - `POST {target,type,policyIds}`:把规整后的那条加进每个选中站点集(`domain` / `domainSuffix` / `ipCidr` 键);已有的跳过(IP 段按规整后比较)。站点集不存在、已停用、没选、超过 64 个都 `400` 且一份都不写。
 > - `DELETE`(请求体是前端发来的整条 match,只认 `source` / `policyId` / `type` / `value`):`source` 必须是 `policy`;`type` 下划线和驼峰写法都认;条目已不在时不算错(幂等);删除时一并清掉档案 `notes` 里 `类型:值` 那条备注。
 > - 响应 `{applied:{ok, skipped?, pendingRestart:{pending, reasons}}}`:只改档案,**不自动重启内核**(重启会断开连接),内核在跑且配置待重启时 `ok:false`、`pending:true`(面板提示「内核尚未应用」);档案没变 `skipped:"unchanged"`。**不用 404**:前端把 404 当成「后端不支持此操作」,所以站点集不存在等都回 `400`;核心不可用 `503`。
 
 > **2026-12-22 511 对齐补充**:目标分流 GET 走 `policyentries.Service.CustomEntries` 快路径，只匹配站点集手写条件；站点集带 rulesets/ruleUrls 时不再展开 geosite/规则集，直接标 `incomplete:true`（响应时间与 .5 同量级，匹配项仅手写规则）。
+> **2026-12-23 526 修正**:上面 511 的「规则集不核对、一律 incomplete」已按 526 对齐替换——`policyentries.Service.RuleSetEntries` 实际读随包规则库（geosite/geoip，含压缩规则库解码）或规则集链接（list-* 按 URL），`targetrouting` 逐规则集核对命中并返回 `source:"ruleset"` 条目；可核对时 `incomplete:false`（无命中也不再误报），仅缺失/解码失败/无法展开/超过 200 条时 `incomplete:true`；规则集顺序在手写字段之前（462/526 实际顺序），新增 custom 规则命中、`original` 参与命中、`ip_cidr` 按网络地址核对、`type=ip_cidr` 必须带 `/`、`probeTarget` 顶层字段；响应键序与 `.5` v0.1.526 逐字节一致。
+
+> **POST `/api/open/probe/url`（526 目标连通性测试，`internal/urlprobe` + `internal/api/probeurl`）**：请求体 `{url, outbounds?, mode?, requireLive?, method?, expected?, timeoutMs?}`；成功 200 回 `{url, mode, results}`，results 每项 `{outbound, resolvedLeaf?, isDirect?, ok, status?, delayMs?, error?, blocked?, certificateError?, nonTLSResponse?}`。参数校验、默认值与失败文案对齐 526：`url` 空白 400 `url 不能为空`；URL 只收 http/https（无效/带 userinfo/非 http(s) 各有原文）；`outbounds` 去空白/去重后为空 400 `outbounds 不能为空`；`mode` 空默认 `fast`，只认 fast/full；`method` 空默认 `GET`，只认 HEAD/GET/TLS，TLS 仅允许 mode=full + 单个 https 出口（否则 400 `TLS 测试仅支持面板单个出口的完整探测`）；`expected` 空默认 `200-399`，支持 `*`、单码、`a-b`、`/`或`,` 分隔，非法 400 示例提示；`timeoutMs` 0/缺省 6000、下限 500、上限 10000。所有 400 形状为 `{code:"INVALID_REQUEST",message}`（响应不转义 `&` 等 HTML 字符）。`fast` 直接调用当前内核 Clash API `GET /proxies/<出站>/delay?expected=&force=true&interval=0&timeout=&url=`（`direct` 别名为直连内置标签），失败原文 `clash api GET <pathquery>: status <code>: <body>`；`full` 先经 `/proxies` 的 `now` 链解析叶子（代理出口不存在/循环/无当前选择都有原文；直连叶子 `resolvedLeaf` 统一显示 `直连`，`isDirect:true`；Reject/RejectDrop 记 `blocked`），直连走本进程 HTTP/TLS 探测，代理走临时 sing-box HTTP 代理（按 `auth_user` 路由到叶子，含依赖 outbound/endpoint/DNS）；HEAD/GET 返回状态码/延迟并按 expected 判 `HTTP n 不符合预期 x`，TLS 只做 TCP+TLS 握手并标 `certificateError`/`nonTLSResponse`；mihomo 下自动读取当前 mihomo Clash API 并在需要临时 sing-box 配置时按当前档案生成。
 
 ## `/api/openbox/rollback`
 
@@ -510,6 +532,8 @@
 | PATCH | `/api/openbox/subscriptions/{x}` | `updateSubscription` (api/openbox.ts) | — | ( id: string, payload: { name?: string; url?: string; urls?: string[]; content?: |
 | POST | `/api/openbox/subscriptions/{x}/refresh` | `refreshSubscription` (api/openbox.ts) | — | ( id: string, renameOptions?: OpenboxRenameOptions, ) |
 | GET | `/api/openbox/subscriptions/updates?since={x}` | `fetchSubscriptionUpdates` (api/openbox.ts) | OpenboxSubscriptionUpdates { revision, nodesRevision } | (since: string, signal?) |
+
+> **2026-12-23 512～513 修正**：订阅与节点的写入（`POST /subscriptions`、`PATCH/DELETE /subscriptions/{id}`、`/order`、刷新、恢复）在同一 SQLite 事务里原子提交，写库失败整体回滚并返回错误。刷新与需要重新拉取的更新按订阅串行代际执行：旧请求被更新的请求抢先返回 `409 {"error":"subscription was refreshed by a newer request"}`；刷新期间记录被改名/开关等修改返回 `400 {"error":"subscription was modified while refreshing; refresh it again"}`，不覆盖新记录；慢更新遇到并发元数据修改会合并保留；定时刷新被取代时跳过并按 `[schedule] subscription <id> superseded by a newer refresh` 记录。
 
 实现约定(M4,订阅定时更新):订阅的 `autoUpdate` 由后端调度器执行(没有对应的 HTTP 接口)。`mode` 为 `hours` 时是上次更新后每隔 `hours` 小时;否则是上次更新那天起每隔 `days` 天的 `hour` 点(进程本地时区)。只更新订阅里的节点,不自动部署、不重启内核;节点变了以后 `service/status` 的 `pendingRestart`(原因 `nodes`)会提示。停用的订阅、没开定时的订阅、只有粘贴内容没有地址的订阅不更新。失败后 10 分钟 / 30 分钟 / 1 小时退避重试。
 
@@ -624,4 +648,38 @@
 - `GET/PUT /api/openbox/system/timezone`：返回/设置 `{zone,offset,zones,countries,local,platform}`；GET 的 `zones`/`countries` 与 511 列表一致（OpenWrt 调 `uci` + `/etc/init.d/system reload`，systemd 用 `timedatectl`）。
 - `GET /api/openbox/diagnostics`：`format=open-box-diagnostics` 的脱敏诊断快照，顶层 `dnsPort53/format/generatedAt/kernel/lastDeploy/logs/measurements/settings/subscriptions/system/versions`，`kernel` 含 `config/configMeta/flip/nftTables/processes/status`。
 - `GET /api/openbox/kernel/version` 返回 `{kernel,version,raw,ok,mihomoAvailable,mihomoInstalled}`；`GET /api/openbox/kernel/switch/preflight?kernel=` 返回 `{kernel,checks}` 或 `Accept: application/x-ndjson` 流式 8 项；`POST /api/openbox/kernel/switch` 始终 200 `{ok,code,stderr,warning?}`；`POST /api/openbox/factory-reset` 清空用户数据/密码后重新播种并停内核。
-- 备份 `GET /api/openbox/backup` 的 `panelSettings` 导出 `config/` 开头且名字不含 password 的键（含 `config/test-sites` 等）；`POST /api/openbox/backup/import` 先全量校验再按顺序写入，保留本机名字含 password 的设置；`panelSettings` 导入经前端 `normalizeManagedStorageSnapshot` + `stabilizeManagedStorageSnapshot` 后应用。
+- 备份 `GET /api/openbox/backup` 的 `panelSettings` 导出 `config/` 开头且名字不含 password 的键（含 `config/test-sites` 等）；`POST /api/openbox/backup/import` 先全量校验，再在单个 SQLite 事务里整体写入（失败整份回滚），保留本机名字含 password 的设置；`panelSettings` 导入经前端 `normalizeManagedStorageSnapshot` + `stabilizeManagedStorageSnapshot` 后应用。
+
+## 选择持久化与热更新协作（v0.1.516～517）
+
+- `PUT /api/controller/proxies/{group}`（经 `/api/controller` 反向代理）返回 2xx 且请求体 `{"name":"..."}` 合法时，后端用 `SetChoice` 在同一事务写入 `selections` 快照并保留同值 `selections-pending` 保护、立即把选择写回档案 `routing.policies[].default` / `routing.fallbackDefault`，再排一次在线热更新；热更新/部署成功后会按当前配置 selector 成员表迁移并消费待生效项，默认出口变化不计入分流待重启指纹（忽略 `default/fallbackDefault/notes`）。
+- 组改名会同一事务迁移 `selections` 与 `selections-pending` 的旧组名（新名已有值不覆盖，支持链式改名），并同一存储写事务更新档案 `routing.policies[].default`、`routing.fallbackDefault`、`clientRoutes[].outbound`。
+- 热更新/部署/内核切换失败或取消不提交选择；热更新在写配置、迁移选择、写直连规则集或提交选择失败时会回滚已应用的内核出站与盘上配置（`RollbackFailed` 表示回滚本身失败）。
+
+## 故障转移与内部保留出站（v0.1.516～517）
+
+- `PUT /api/controller/proxies/{tag}`（经 `/api/controller` 反向代理）在解析 body 前检查内部保留出站：`__fo:` / `__uf:` / `__ob:` 前缀的 PUT 默认返回 403 `{"message":"不允许直接切换内部保留出站"}`（`Cache-Control: no-store`），不转发内核、不触发选择持久化/热更新/failover 回调；仅计划中 `mode=selector` 且 `subTag` 匹配的手动故障转移页签由 `failover.IsManualLane` 放行（`__fo:reject`、自动 urltest 子组、`__uf:`、`__ob:` 一律拒绝）。
+- 合法 selector PUT 在转发前通知 failover `CancelForTags(group, choice)`（等待进行中的切换收尾后作废旧轮次），2xx 后执行选择快照/默认出口持久化并按同一 tags `RefreshForTags`（取消旧轮次、设 `manualRecheckAt=now`、`nextRoundAt=0` 立即强制复查）。
+- 运行状态存于 app_storage 原样 key `openbox/failover-state`，JSON `{ "groups": { "<groupId>": { "laneId": string|null, "at": ms|null, "lastSwitch": Switch|null, "laneOrder": string[], "reorder": Reorder|null } } }`；派生组（`derived:true`/`id` 前缀 `uf:`）不落盘，移除的组/页签状态随下一次落盘清理，内容未变不重复写。
+- 自动切换成功后：mihomo 内核且目标非 `__fo:`/`__uf:` 时重排 `mihomo.yaml` 对应 select 组 members（目标置首位）并合并 selections 快照，再异步 POST 控制接口 `/openbox/failover/connections`（body `{group,previous,selected,url,expected,maxAgeMS,reason?}`，`lane-failed`/空 reason 省略，3 次重试、间隔 1s、每次 10s/总 30s，失败只记日志）；其它内核非内部目标直接将 `[group]=target` 合并进 selections 快照。
+- `GET /api/openbox/failover/status`：`paused` 可出现 `kernel-mismatch`/`parent-missing`（缺 ref/subTag/rejectTag/proxy 或内核成员与计划不符）；mihomo 下计划拒绝目标「拒绝」会解析到内核实际成员 `REJECT`。热更新/部署在配置无变化且无 `selections-pending` 时不迁移/写选择，有待生效选择仍提交消费；迁移选择优先级为快照 < 实时/本次 applied < pending。
+
+## v0.1.516 内部原子回滚行为（无新增 HTTP 端点）
+- 部署（`POST /api/openbox/deploy`、服务启动/重启、DNS 过滤应用）：hijack 模式在部署期间临时安装 `inet openbox_dns_transition`（LAN 53 端口防泄露，放行路由器内网目的与 bypass 终端），结束/取消后删除；失败按 `dnsSync` 快照/回滚到直连恢复。
+- 内核切换（`POST /api/openbox/kernel/switch` 及 `/preflight`）：切换前对 DNS 接管做快照，切换失败/取消按快照恢复原接管现场；`dnsGuard` 预检对过渡规则做 `nft -c -f` 校验，切换期间安装/清理同一张表。
+- 热切换/热更新（`FlipSyncer`、`hotapply`、`/api/openbox/profile|subscriptions|groups|nodes` 的 applied）：入口旁路与 dnsmasq 转发可在线更新；失败/取消时交换 flags、入口文件与 nft 表、DNS 接管文件/UCI、`config.meta.json` 与内核出站/配置全部回滚，下一轮自动重试。
+- 入口文件：`entry-bypass.nft` / `mihomo-entry-bypass.nft` 写入失败时连同配置成对恢复；`WriteArtifacts` 任一伴生文件失败恢复已写文件；启动失败恢复 `mihomo` 原配置/入口/`router-kernel`/`mihomo-dnsmasq`/`config.meta.json`/`firewall-startup.conf` 与 DNS 快照。
+
+## 解锁调度接口（v0.1.514～517）
+
+- `GET /api/openbox/unlock-schedule/status` → 200：
+  `{"active":bool,"running":bool,"progress":{"done":n,"total":n},"schedule":{"intervalDays":1|3|7,"startHour":0..23},"lastRunAt":ms,"nextRunAt":ms,"dedupedNodes":n,"dedupedChecks":n,"correlatedHoldPlatforms":[],"lastError":"","hotApplyPending"?:bool,"hotApplyState"?:"applied|pending|failed","policies":{策略名:{"policyId","status":"active|inactive_builtin|inactive_manual|blocked|blocked_untested","logicalTarget","effectiveOutbound","filter":[],"filterMode":"and|or","matchedCount","totalCount","untestedCount","matchedNodes"?[],"untestedNodes"?[],"excludedManualLanes":bool,"updatedAt":ms}}}`。基线无解锁策略时 `active=false`、`nextRunAt=0`、`policies={}`。
+- `POST /api/openbox/unlock-schedule/run`（body 可空，可选 `{"force":bool}` 或 `?force=1`）→ 200：
+  `{"ok":true,"reason":"queued|running","started":bool,"status":{同上 Status}}`；同轮已在执行时 `started=false, reason="running"`，不重复开轮次。
+- `POST /api/openbox/node-info/{tag}/unlock`：原有手动解锁接口，结果写入解锁账本并触发调度器热应用（不新增响应字段）。
+- 相关错误文案：Profile 校验（`unlockSchedule.*`、`routing.policies[].unlockFilter*`、`routing.custom does not support unlockFilter*`、`fallback target routing does not support unlockFilter*`、Netflix full/originals 互斥）；热应用结构变化返回 `applied:{"ok":false,"reason":"route","message":"目标分流解锁规则结构已变更，需要重启内核后生效"}`。
+
+## 升级事务状态与策略显示排序（v0.1.514，无新增 HTTP 端点）
+
+- 升级事务状态不在 HTTP 接口中暴露：由 `scripts/update.sh` 在 `$INSTALL_ROOT/.update-tx/` 持久化（`state` 阶段、`components`、`old_version`、`swapped`、`new_only`、`initd-backup/`），下次升级预检自动恢复；面板插件升级接口仍为既有 `/api/openbox/update/*`。
+- `PUT /api/openbox/profile` 的 `routing.displayOrder`：面板保存改为串行合并并采用服务端返回顺序；失败回滚到上次已确认顺序并向调用方抛错，后端字段与校验不变。

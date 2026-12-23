@@ -176,7 +176,11 @@ const detailKeyPrefix = "d:"
 // v2: dns.split 同时归进 dns_fakeip 与 dns_upstreams 两组(511 实测 details 两项都报);
 //
 //	tun 的原因从 inbounds 改成 system(511 实测 reasons 是 ["system"])。
-const detailSchemeVersion = 2
+//
+// v3: profile.routing 的哈希改用 core routingFingerprint(忽略 default/fallbackDefault/notes),
+//
+//	旧记录在 AdoptBaseline 时按当前口径重记。
+const detailSchemeVersion = 3
 
 // profileKeyReason:档案键 → 原因。依据是 core 实际读取的键(core/internal/config 里 jsx.Get(profile, …))
 // 加上后端自己读的 chainProxies。没列出的键一律归「系统」(见 profileReason)。
@@ -226,6 +230,8 @@ func subFingerprintNoDNS(r subs.Record, direct bool) subInput {
 
 var profileKeyIgnored = map[string]bool{
 	"updates": true, "traffic": true, "shareRegions": true, "serverInfo": true, "clashApiSecret": true, "bandwidth": true, "mihomoTlsSniffPorts": true,
+	// unlockSchedule 只在后端调度器里用,不进内核配置,改它不该提示重启。
+	"unlockSchedule": true,
 }
 
 func profileReason(key string) (reason string, ignored bool) {
@@ -453,7 +459,30 @@ func ComputeDetailFingerprint(in FingerprintInput) Fingerprint {
 	return fp
 }
 
-// Fingerprint 按当前已保存的数据算一份指纹。只读,不调 core、不联网。
+// profileWithRoutingFingerprint 把 profile.routing 换成 core 的规范化分流指纹:
+// routingFingerprint 会丢掉 default / fallbackDefault / notes / note(代理页每次切线路都会写回选择),
+// 所以只改默认出口不会触发 route 待重启;分流规则本身变了指纹仍会变。
+func profileWithRoutingFingerprint(ctx context.Context, prof map[string]any, fn func(context.Context, any) (string, error)) map[string]any {
+	if fn == nil || prof == nil {
+		return prof
+	}
+	routing, has := prof["routing"]
+	if !has {
+		return prof
+	}
+	fp, err := fn(ctx, routing)
+	if err != nil || fp == "" {
+		return prof
+	}
+	cp := make(map[string]any, len(prof))
+	for k, v := range prof {
+		cp[k] = v
+	}
+	cp["routing"] = map[string]any{"fingerprint": fp}
+	return cp
+}
+
+// Fingerprint 按当前已保存的数据算一份指纹。只读(分流指纹由注入的回调向 core 计算)。
 func (g *Generator) Fingerprint(ctx context.Context) (Fingerprint, error) {
 	prof, err := g.profiles.Get(ctx)
 	if err != nil {
@@ -467,8 +496,9 @@ func (g *Generator) Fingerprint(ctx context.Context) (Fingerprint, error) {
 	if err != nil {
 		return nil, err
 	}
-	in := FingerprintInput{Profile: prof, Groups: groups, Subs: recs, Nodes: cnodes}
 	// 与 BuildWith 一致:开了过滤、而且产物就绪(按当前设置应用过)才会写进配置
+	prof = profileWithRoutingFingerprint(ctx, prof, g.sys.RoutingFingerprint)
+	in := FingerprintInput{Profile: prof, Groups: groups, Subs: recs, Nodes: cnodes}
 	if dnsFilterEnabled(prof) && g.filter != nil {
 		_, key, _, ready, err := g.filter.CoreArtifact(ctx, prof)
 		if err != nil {
@@ -633,6 +663,51 @@ func (a *Applied) RecordNodes(ctx context.Context) error {
 		if k := detailKeyPrefix + c; cur[k] != "" {
 			rec.Fingerprint[k] = cur[k]
 		}
+	}
+	now := time.Now
+	if a.Now != nil {
+		now = a.Now
+	}
+	rec.At = now().UnixMilli()
+	return a.Store.Save(fileApplied, rec)
+}
+
+// RecordEntry 把「入口旁路在线应用」覆盖的系统明细(目前是 bypass_ports)记为已应用。
+// 只有本次变化的明细码全部落在 codes 里时才更新 ReasonSystem 与对应明细键;同时还改了
+// 其它未在线应用的键时保持原记录,让待重启提示照常保留。
+func (a *Applied) RecordEntry(ctx context.Context, codes ...string) error {
+	var rec appliedFile
+	ok, err := a.Store.Load(fileApplied, &rec)
+	if err != nil || !ok || len(rec.Fingerprint) == 0 {
+		return err
+	}
+	cur, err := a.Source.Fingerprint(ctx)
+	if err != nil {
+		return err
+	}
+	allowed := map[string]bool{}
+	for _, c := range codes {
+		allowed[c] = true
+	}
+	var changed []string
+	for _, c := range detailOrder {
+		k := detailKeyPrefix + c
+		if rec.Fingerprint[k] != cur[k] {
+			changed = append(changed, c)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	for _, c := range changed {
+		if !allowed[c] {
+			return nil
+		}
+	}
+	rec.Fingerprint[ReasonSystem] = cur[ReasonSystem]
+	for _, c := range changed {
+		k := detailKeyPrefix + c
+		rec.Fingerprint[k] = cur[k]
 	}
 	now := time.Now
 	if a.Now != nil {

@@ -29,6 +29,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/timeflysoon/Open-Box/backend/internal/store"
 )
 
 const (
@@ -962,6 +964,113 @@ func (t *DNSTakeover) ApplyBeforeRestart(ctx context.Context) (changed bool, err
 	return t.Apply(ctx)
 }
 
+// ---- 快照与回滚 ----
+
+// takeoverFileSnap 是一份文件在快照时的样子。
+type takeoverFileSnap struct {
+	path    string
+	data    []byte
+	existed bool
+}
+
+// takeoverSnapshot 是 DNS 接管相关的完整现场:uci 里的 server/noresolv 与受管文件。
+// 热切换失败、取消或应用中途出错时用它恢复,避免留下半接管的 dnsmasq 配置。
+type takeoverSnapshot struct {
+	uci    dnsmasqCurrent
+	hasUCI bool
+	files  []takeoverFileSnap
+}
+
+func captureFile(path string) takeoverFileSnap {
+	if path == "" {
+		return takeoverFileSnap{}
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return takeoverFileSnap{path: path}
+	}
+	return takeoverFileSnap{path: path, data: b, existed: true}
+}
+
+func (t *DNSTakeover) captureSnapshot(ctx context.Context) takeoverSnapshot {
+	var snap takeoverSnapshot
+	if t == nil {
+		return snap
+	}
+	if t.Kind == InitOpenWrt && t.Exec != nil {
+		snap.uci = t.readCurrent(ctx)
+		snap.hasUCI = true
+	}
+	paths := []string{t.backupPath(), t.statePath(), t.forwardPath(), t.queryLogFailedPath()}
+	if t.Kind == InitOpenWrt && t.Exec != nil {
+		paths = append(paths, t.installedForwardPath(ctx))
+	}
+	for _, p := range paths {
+		snap.files = append(snap.files, captureFile(p))
+	}
+	return snap
+}
+
+func (t *DNSTakeover) restoreSnapshot(ctx context.Context, snap takeoverSnapshot) error {
+	var problems []string
+	if snap.hasUCI && t.Kind == InitOpenWrt && t.Exec != nil {
+		cur := t.readCurrent(ctx)
+		target := dnsmasqBaseline{Servers: snap.uci.Servers, Noresolv: snap.uci.Noresolv}
+		if !sameUci(cur, target) {
+			if err := t.writeUci(ctx, target); err != nil {
+				problems = append(problems, err.Error())
+				_, _ = t.exec(ctx, "uci", "-q", "revert", "dhcp")
+			} else if err := t.must(ctx, "uci", []string{"commit", "dhcp"}, "uci commit dhcp"); err != nil {
+				problems = append(problems, err.Error())
+				_, _ = t.exec(ctx, "uci", "-q", "revert", "dhcp")
+			} else if err := t.must(ctx, dnsmasqInitd, []string{"restart"}, "dnsmasq 重启"); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+	}
+	for _, f := range snap.files {
+		if f.path == "" {
+			continue
+		}
+		if !f.existed {
+			if err := os.Remove(f.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				problems = append(problems, fmt.Sprintf("删除 %s 失败:%v", f.path, err))
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
+			problems = append(problems, fmt.Sprintf("建目录失败:%v", err))
+			continue
+		}
+		if err := store.WriteFileAtomic(f.path, f.data, 0o644); err != nil {
+			problems = append(problems, fmt.Sprintf("恢复 %s 失败:%v", f.path, err))
+		}
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// Snapshot 捕获此刻 DNS 接管的完整现场,返回一个把它原样恢复的闭包。
+// 与 Revert 的区别:Revert 回到用户基线(直连),快照恢复回到调用前的接管形态(含受管文件与 uci)。
+func (t *DNSTakeover) Snapshot(ctx context.Context) (func(context.Context) error, error) {
+	if t == nil {
+		return func(context.Context) error { return nil }, nil
+	}
+	t.mu.Lock()
+	snap := t.captureSnapshot(ctx)
+	t.mu.Unlock()
+	return func(rctx context.Context) error {
+		if rctx == nil {
+			rctx = context.Background()
+		}
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return t.restoreSnapshot(rctx, snap)
+	}, nil
+}
+
 // ApplyWith 执行一次接管(上游 applyDnsTakeover)。出错时系统保持(或已恢复到)这次改动之前的样子。
 func (t *DNSTakeover) ApplyWith(ctx context.Context, in TakeoverInput) (TakeoverResult, error) {
 	t.mu.Lock()
@@ -972,18 +1081,35 @@ func (t *DNSTakeover) ApplyWith(ctx context.Context, in TakeoverInput) (Takeover
 		if res.QueryLog.Active {
 			rec.Path = t.queryLogPath()
 		}
-		t.saveQueryLogRecord(rec)
+		if serr := t.saveQueryLogRecord(rec); serr != nil {
+			return res, serr
+		}
 	}
 	return res, err
 }
 
-func (t *DNSTakeover) applyLocked(ctx context.Context, in TakeoverInput) (TakeoverResult, error) {
-	res := TakeoverResult{Actions: []string{}, Effective: TakeoverPlan{Mode: PlanNone}}
+func (t *DNSTakeover) applyLocked(ctx context.Context, in TakeoverInput) (res TakeoverResult, err error) {
+	res = TakeoverResult{Actions: []string{}, Effective: TakeoverPlan{Mode: PlanNone}}
 	if in.Mode != "dnsmasq" {
 		return res, nil
 	}
 	if err := t.guard(); err != nil {
 		return res, err
+	}
+	snap := t.captureSnapshot(ctx)
+	res, err = t.applyLockedInner(ctx, in)
+	if err != nil {
+		if rerr := t.restoreSnapshot(ctx, snap); rerr != nil {
+			err = fmt.Errorf("%w（回滚 DNS 接管失败：%v）", err, rerr)
+		}
+	}
+	return res, err
+}
+
+func (t *DNSTakeover) applyLockedInner(ctx context.Context, in TakeoverInput) (TakeoverResult, error) {
+	res := TakeoverResult{Actions: []string{}, Effective: TakeoverPlan{Mode: PlanNone}}
+	if in.Mode != "dnsmasq" {
+		return res, nil
 	}
 	plan := TakeoverPlan{Mode: PlanAll}
 	switch {
@@ -1125,10 +1251,9 @@ func (t *DNSTakeover) applyLocked(ctx context.Context, in TakeoverInput) (Takeov
 		if old, ok := readIfExists(installed); ok && old == text {
 			confSame = true
 		}
-		// 与上游 v0.1.462 / v0.1.511 一致:domains 模式也写 noresolv=1(真机 .5/.7 的 takeover 文件
-		// 都记着 noresolv=1),否则 dnsmasq 还会读 /etc/resolv.conf 的上游,转发清单外的域名绕过内核。
-		one := "1"
-		target := dnsmasqBaseline{Servers: baseline.Servers, Noresolv: &one}
+		// domains 模式 uci 保持用户基线原样(server 与 noresolv 都保留):dnsmasq 只按转发文件把
+		// 名单内域名交给内核,其余域名仍走路由器原有上游与 no-resolv 基线的组合。
+		target := dnsmasqBaseline{Servers: baseline.Servers, Noresolv: baseline.Noresolv}
 		uciSame := sameUci(current, target)
 		stateText := stateTextFor(PlanDomains, nil, installed, target.Noresolv != nil && *target.Noresolv == "1")
 		if _, err := t.writeManagedFiles(ctx, text); err != nil {
@@ -1345,7 +1470,9 @@ func (t *DNSTakeover) Revert(ctx context.Context) error {
 		return err
 	}
 	if restored {
-		t.saveQueryLogRecord(queryLogRecord{})
+		if err := t.saveQueryLogRecord(queryLogRecord{}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1412,12 +1539,15 @@ type queryLogRecord struct {
 	Syslog  bool   `json:"syslog,omitempty"`
 }
 
-func (t *DNSTakeover) saveQueryLogRecord(st queryLogRecord) {
+func (t *DNSTakeover) saveQueryLogRecord(st queryLogRecord) error {
 	if t.Store == nil || t.StateFile == "" {
-		return
+		return nil
 	}
 	st.Version = 1
-	_ = t.Store.Save(t.StateFile, st)
+	if err := t.Store.Save(t.StateFile, st); err != nil {
+		return fmt.Errorf("保存 DNS 查询日志状态失败: %w", err)
+	}
+	return nil
 }
 
 // QueryLogState 读上次接管留下的记账:path 是让 dnsmasq 写查询日志的文件(空 = 没加),

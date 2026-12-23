@@ -321,9 +321,11 @@
             "bottom": "底部"
         },
         "positionFine": "縱向微調",
+        "positionX": "橫向位置",
         "fontSize": "字級",
         "textColor": "文字顏色",
-        "backgroundOpacity": "背景透明度"
+        "backgroundOpacity": "背景透明度",
+        "textShadow": "文字陰影"
     },
     "playbackNotification": {
         "favorite": "收藏",
@@ -483,8 +485,12 @@
     },
     "currentEffectBar": {
         "noneTitle": "無附加音效",
-        "noneHint": "僅套用等化器設定。",
         "adjust": "調整"
+    },
+    "volumeBoostRow": {
+        "title": "音量提升",
+        "hint": "小聲的歌會變大聲，原本就大聲的差別不大",
+        "summary": "音量 {value}"
     },
     "audioEffectQuickPanel": {
         "equalizer": "等化器",
@@ -1781,7 +1787,10 @@
                 "system": "跟隨系統（白底 / 深色底）",
                 "cover": "封面取色並調暗（無封面時用深色）"
             },
-            "saveFailed": "背景風格儲存失敗"
+            "backgroundOpacity": "背景不透明度",
+            "backgroundOpacityHint": "封面方塊不受影響",
+            "saveFailed": "背景風格儲存失敗",
+            "opacitySaveFailed": "背景不透明度儲存失敗"
         },
         "plugin": {
             "section": "插件",

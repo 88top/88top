@@ -32,6 +32,10 @@ type fakeDnsmasq struct {
 	failAdd     bool
 	failCommit  bool
 	failRestart bool
+	// 只让下一次失败一次:用于验证失败后的自动回滚能重新成功。
+	failAddOnce     bool
+	failCommitOnce  bool
+	failRestartOnce bool
 }
 
 func (f *fakeDnsmasq) Run(_ context.Context, name string, args ...string) (RunResult, error) {
@@ -44,7 +48,8 @@ func (f *fakeDnsmasq) Run(_ context.Context, name string, args ...string) (RunRe
 		return RunResult{Code: 1}, nil
 	case dnsmasqInitd:
 		f.Restarts++
-		if f.failRestart {
+		if f.failRestart || f.failRestartOnce {
+			f.failRestartOnce = false
 			return RunResult{Code: 1, Stderr: "dnsmasq: bad option"}, nil
 		}
 		return RunResult{}, nil
@@ -146,7 +151,8 @@ func (f *fakeDnsmasq) uci(args []string) (RunResult, error) {
 	case "revert":
 		return RunResult{}, nil
 	case "add_list":
-		if f.failAdd {
+		if f.failAdd || f.failAddOnce {
+			f.failAddOnce = false
 			return RunResult{Code: 1, Stderr: "I/O error"}, nil
 		}
 		if i := strings.LastIndex(a[1], "server="); i >= 0 {
@@ -161,7 +167,8 @@ func (f *fakeDnsmasq) uci(args []string) (RunResult, error) {
 		return RunResult{}, nil
 	case "commit":
 		f.Commits++
-		if f.failCommit {
+		if f.failCommit || f.failCommitOnce {
+			f.failCommitOnce = false
 			return RunResult{Code: 1, Stderr: "uci: I/O error"}, nil
 		}
 		return RunResult{}, nil
@@ -340,8 +347,8 @@ func TestTakeoverDomainsKeepsUserUci(t *testing.T) {
 	if got := strings.Join(res.Actions, ","); got != "backup,set-per-domain,restart-dnsmasq" {
 		t.Fatalf("actions = %q", got)
 	}
-	// 用户的上游还在;noresolv 与 462/511 一致写 1(否则 dnsmasq 还会读 resolv.conf 的上游)
-	if len(fx.fake.Servers) != 1 || fx.fake.Servers[0] != "1.1.1.1" || fx.fake.Noresolv != "1" {
+	// 用户的上游还在;用户没设 noresolv 时 domains 不强行写 1(与 462/526 对齐)
+	if len(fx.fake.Servers) != 1 || fx.fake.Servers[0] != "1.1.1.1" || fx.fake.Noresolv != "" {
 		t.Fatalf("domains uci 不对:servers=%v noresolv=%q", fx.fake.Servers, fx.fake.Noresolv)
 	}
 	conf := fx.read(fx.installed())

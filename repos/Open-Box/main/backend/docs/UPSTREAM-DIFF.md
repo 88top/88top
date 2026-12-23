@@ -1099,3 +1099,89 @@ detour 算法实测（改 `dns.proxy` → 部署 → 读 `config.json` → 恢�
 - 视觉效果：同背景图下 `.5/.6` 根节点 `custom-background-{transparency} custom-background bg-cover bg-center blur-intensity-{blur}`，根 `background-image` data URL、`.card`/`.settings-menu` 的 `backdrop-filter: blur(Npx)` 与半透明背景 `oklab(... / alpha)` 完全一致；透明度 75→30、毛玻璃 7→20 实时切换，刷新保持，无背景时无 `custom-background` 类和模糊效果。
 - 发现并修复的既有差异：main `App.vue` 的根 CSS 变量公式原为 panel=R+2、bar=R*0.04，导致 `.card` 计算半径 18px、`.modal-box` 17px（511 均 19px）；已按 511 runtime `hR` 改为 field=R、card=R+1、panel=R+3、`--radius-box: var(--app-radius-panel)`、selector/field/nav 指向 field、bar=(R+3)*0.04、round=9999px。修复后两机根 style 变量逐项相同（16/17/19/0.8px/9999px），computed style 差异清零。
 - 双内核/状态：`.6` 切 mihomo 后前端面板背景按钮/滑块/计算样式仍与 `.5` 一致（0 控制台错误）；测完切回 sing-box。两机 profile 原始响应与基线逐字节一致，storage 与 `background-image` 内容与测试前快照一致，`pendingRestart=false`；`.6` 保留最新 `panel/dist`，无本轮 /tmp 残留。仅 `panel/src/App.vue` 的根 CSS 变量块有代码变更，未改 backend。
+
+## 2026-12-23 v0.1.526 「改分流」规则集匹配 / incomplete（追加）
+
+- 差异：main v0.1.511 期间为了速度把 target-routing GET 改为仅手写条件快路径，凡是站点集带 rulesets/ruleUrls 就整体 `incomplete:true`、规则集不返回命中、first=1 返回 null；v0.1.526 修复了压缩规则库下漏显示已有分流及未核对完整误报兜底，且 462 明文已实现同样的规则集实际核对（`DF` 逻辑）。
+- 对齐：`policyentries.Service.RuleSetEntries(ctx, tag, rawURL)` 从随包规则库 geodata 解码 geosite-/geoip- 或按 URL 拉取 list-* 条目；`targetrouting.FindWithOriginal` 逐规则集核对命中（source=ruleset、removable=false，type=geosite/geoip/ruleUrl/ruleset，value 原链接或 tag），顺序为 custom → override → 站点集（规则集先于手写字段 domain/domain_suffix/domain_keyword/ip_cidr）；可核对时 `incomplete:false`，仅缺失/非法 tag/解码失败/无法完整展开（Unverified 未命中）/超过 200 条时 true；`original` 参与匹配（与 462/526 的 Jf/Ad 一致，含方括号 IPv6 合法、IPv4 方括号与 `*.` 开头非法）；target-routing GET 响应新增 526 的 `probeTarget`（域名或单 IP，非 /32 /128 CIDR 无匹配 original 时为空串）；`first=1` 仍校验 type 且命中第一条即停止；`ip_cidr` 必须带 `/` 并按掩码网络地址核对。
+- 真机：.5(v0.1.526 压缩规则库) 与 .6(新二进制，随包规则库) 53 个 GET 查询原始响应逐字节完全相等；含 google/baidu/cloudflare/example.org、IP 与 IPv4/IPv6、original 边界、first=1 错 type、非法输入。仅只读查询，两机 profile 未变。
+
+## 2026-12-23 v0.1.526 目标连通性测试（追加）
+
+- 后端：新增 `POST /api/open/probe/url`（526 新接口，462 无）。按 .5 实测对齐：错误 400 `{code:"INVALID_REQUEST",message}`；fast 用内核 Clash API delay（`direct` 别名映射内置直连标签）；full 用 `/proxies` now 链解析叶子（直连叶子统一显示 `直连`并标 `isDirect`，mihomo DIRECT/REJECT/REJECT-DROP 兼容，Reject/RejectDrop 记 blocked），直连本进程 HTTP/TLS 探测，代理叶子走临时 sing-box HTTP 代理；HEAD/GET 返回 status/delayMs 并按 expected（默认 200-399、`*`、区间、`/`或`,`）判 `HTTP n 不符合预期 x`；TLS 仅 full+单 https 出口，标 certificateError/nonTLSResponse；timeoutMs 默认 6000、钳制 500–10000；响应不做 HTML 转义。新增 `internal/urlprobe`、`internal/api/probeurl` 与单测。
+- 前端：`ConnectionTargetRoutingDialog` 对齐 526（测试按钮、下拉 dialog 网格、一键全测/逐组测试、添加 pending 保留结果、incomplete toast、键盘导航、端口标签）；新增 `ConnectionRoutingTestButton`、`useTargetRoutingProbe`、API `probeTargetURL` 与查询 `probeTarget`；`LatencyPill` square；按钮/连接分组 targetPort/日志 routingPort/路由对比 port 贯通；三语 12 新键与英文 4 键更新。
+- 真机：sing-box 下参数校验 39 项、行为 24 项对比一致；mihomo 下两机切换后别名/直连/代理/blocked/REJECT-DROP/fast/full 矩阵 0 差异，再切回 sing-box；UI .5/.6 文本与归一化 DOM 一致（动态 delayMs/时间戳/主机 URL/延迟着色除外），0 控制台错误，未写 profile（两机 profile 与基线逐字节相同、pendingRestart=false）。
+
+## 2026-12-23 v0.1.526 直连不进内核入口旁路（追加）
+
+- 差异：main 纯 TUN 构建只把 core `nativeBypassPlan` 交后端解析，却未把解析结论回传 core 重装配，导致 config 缺 `obflip-byp-*` rule_set / tun `route_exclude_address_set`、flip 文件不重写；`fakeIpPools` 在 IPv6 关闭时只有 v4 池，而 526 nativeBypass 始终扣固定 v6 池 `2001:2::/49`（v4 可用档案 `fakeIpRange` 覆盖，已在 .5 用 198.20.0.0/15 实测）；纯 TUN `entryMode` 仍算 whitelist（526 固定 blacklist + 专用 reason）；526 `firstLayer.nativeBypass` 生效时新增 `via: nft|route`（buildInputs 副本不带）；`flip.bypassContent` 裁剪集合 526 写 `sha1(join(cidrs,"\n"))` 前 16 位；原因文案 526 由「站点集」改为「目标分流」。
+- 对齐：`core`/`entrybypass`/`mihomo.directIP` 文案改「目标分流」；`singbox.Generator.BuildWith` 新增 `System.ResolveBypass` 两阶段（`nativeBypass` 传回 core 重新 configDetailed，纯 TUN 才需要；`Built.Bypass/Profile` 保存解析与 patch 结果）；`Files.ResolveBypass` 与 mihomo `bypassPoolsForProfile` 补默认 v6 池并跟档案 fakeIpRange；`kernelgen` 纯 TUN entryMode 固定 blacklist + `mihomo.NoNftEntryReason`；`entryBypassMap` 生效时加 `via`，`buildBuildInputs` 去掉 buildInputs 副本的 `via`；`singboxmeta.trimmedCIDRHash` 输出 `sha:` 指纹。
+- 真机：sing-box 下 .5/.6 同 cleared 档案 `firstLayer.nativeBypass` 全字段、`entryMode`、`flip` 整段、`buildInputs.nativeBypass`、tun 入站、42 条 `route.rule_set` 及旁路 `.srs` sha256 全部一致；mihomo 临时切换后纯 TUN `firstLayer` 一致；测试后切回 sing-box，.5 恢复基线 profile 原始响应逐字节一致（8794 字节）、config/entry nft 与基线一致、`pendingRestart=false`。
+
+## 2026-12-23 v0.1.526 Mihomo 仅使用 IP 规则时可关闭 FakeIP（追加）
+
+- 差异：main 在 FakeIP 关闭时 `RoutePlan` 直接跳过直连 IP 计划（`if fakeIP`），而 526 只要没有按域名走代理/拒绝的规则就仍计算直连 IP 段（有域名规则时才整份放弃）；526 还把策略手写 `ipCidr` 与私有段交集（排除本机 LAN 与 TUN 保护段）从 `GEOIP,lan` 规则中挖掉；`firstLayer` 在 autoRedirect 时补 `directIpBypassCount`，白名单入口补 `sourceScopedFallback`，entryMode/nativeBypass 的 directBypass/FakeIP 原因按 526 区分；directBypass 关闭时不解析节点直连 CIDR 且保留 `nodeDirectResolution.cidrs:null`；DNS split 关闭时不生成 `ob-dns-*` nameserver-policy/provider；前端提示增加 `split===false` 并更新三语文案。
+- 对齐：`mihomo/routeplan.go` 始终调 `BuildDirectIPPlan` 并新增 `directIPDomainBlockReason`；`directip.go` 新增 `policyDirectPunchCIDRs`（私有段+保护段），`BuildInput/kernelgen.Deps` 增 `LocalSubnets`，`compile.go` 增 `PolicyDirectCIDRs`，core `mihomoTargetRules` 生成 `GEOIP,lan` 排除规则；`buildconfig.go` 调整元数据与节点直连解析；`dnsconfig.go` 在 `split` 内生成 `ob-dns-*`；前端 `DirectBypassCard.vue` + 三语更新。
+- 真机：mihomo 六组变体 A~F 的 `firstLayer` 字段、`mihomo.yaml.rules`、`rule-providers` 与 .5 一致（仅既有 `mihomoDirect`/DNS 上游环境差异）；测试后两机回 sing-box 并逐字节恢复基线档案与 .6 selections，`pendingRestart=false`。
+
+## 2026-12-23 v0.1.512～513 订阅/节点事务化保存与刷新并发保护（追加）
+
+- 差异：main `persist`/`Delete` 分两次 `st.Save` 写 nodes 与 subscriptions，中途失败留半截状态且返回错误但已部分落库；`Refresh` 持全局锁包住网络拉取，没有 526 的订阅刷新代际/旧响应丢弃，也缺少 `subscriptionRefreshGuard` 对应的 409/400 语义。
+- 对齐：`store.SaveMany` 单 SQLite 事务写多键+提交后通知；`subs.persist/Delete/Restore` 走事务并在成功后清理会话/失效在途刷新；`refreshguard.go` 按 id 维护刷新代际与非刷新修改序号，`Refresh`/需拉取的 `Update` 在锁外拉取、提交锁内丢弃旧请求或提示记录已改，慢 Update 合并并发元数据修改；`schedule.go` 跳过被更新刷新取代的定时刷新；API `errStatus` 映射 409/400。
+- 真机：.5/.6 延迟订阅源三组并发/改名场景（并发刷新旧请求 409、刷新中改名 400、慢来源更新合并改名）状态码、错误文案与最终记录一致；测试后两机恢复 SQLite 备份，profile、订阅列表、config/meta/entry nft 与基线一致，`pendingRestart=false`。
+
+## 2026-12-23 v0.1.514 备份恢复单事务与写库失败错误治理（追加）
+
+- 差异：main 备份导入逐服务顺序写，`PartialError` 明确「已写不撤销」，中途失败留下档案/订阅/节点组/设置半截状态；多处落库错误被 `_ =` 静默丢弃（密码、配置、DNS 过滤、带宽历史、DNS 接管记账、订阅登录凭据、节点组默认组、旧档案修复标记等）。
+- 对齐：新增 `store.Backend` + `store.Tx`（SQLite 单事务、`BEGIN IMMEDIATE`、提交后按 key 通知、读优先 `writeGate` 串行隔离），备份导入通过 `profiles.ReplaceTx / subs.RestoreTx+CatalogTx / groups.RestoreTx / shares.ReplaceTx / panel.ReplaceSettingsTx+SetBackgroundImageTx / contentFilter.RestoreBackupTx` 把档案、订阅节点、订阅分享、节点组、面板设置（含聚合行迁移与密码保留）、内容过滤、背景图放进同一事务，任一步失败整份回滚且不触发 `OnChange`；面板设置事务写入在真机 `.5/.6` 与 526 成功导入/非法 400/恢复导入行为一致。
+- 错误治理：认证密码哈希与官方两行原子写（`加密保存登录密码失败`/`保存登录密码失败`）；`subs.Delete` 订阅与登录凭据同事务；DNS 过滤 `MarkApplied`/统计落盘、客户端配置轮换清除设备与同步时间、带宽历史、DNS 接管查询日志状态、流量直连出站名保存失败均显式返回/记录；`nodegroups` 默认组、profile 旧默认值修复标记失败记录日志；`panelseed.Repair` 读取失败返回错误。真机 `.5/.6` 导入对比并恢复两机 SQLite 基线与 `pendingRestart=false`。
+
+
+## 2026-12-23 v0.1.517 API 密钥与权限组管理（追加）
+
+- 差异:main 无 API 管理页/API Key 鉴权(只有 Cookie 会话);v0.1.462 `.7` 的 `/api/openbox/api-keys*` 等均为 404 且无 ApiKeysPage 资源;v0.1.526 `.5` 提供 `/api/openbox/api-key-groups*`、`/api/openbox/api-keys*`、`reveal/rotate/disable-all/audit`、Bearer `obk_` 密钥鉴权、16 模块权限矩阵、持久化审计(300条)与拒绝遥测、`.api-key-seal` 本机封存、CLI `api-key disable-all`、client-config API Key 脱敏及改密同时停用全部密钥。
+- 对齐:按 `.5` 实测字段/状态码/错误码实现全部接口与中间件 scope 规则(共享 profile 的任选 scopes、管理/认证/凭据/分享码硬禁止、未知路由默认拒绝、越权 `SCOPE_DENIED`/`ROUTE_HARD_BLOCKED`、失效/停用/过期 401 码);审计事件与 CLI 输出契约一致;前端新增「设置 → API」页签与权限组/密钥/操作审计三块及 129 个上游 526 三语键,改密弹窗增加活跃密钥/停用选项。
+- 真机:`.5/.6` 接口矩阵(建组/建密钥/列表/明文/编辑/启停/轮换/全停/删除/审计筛选/拒绝遥测/CLI/改密停用/健壮性错误码)逐项对照一致;Edge 无头浏览器实测 API 页签全部交互与响应式布局,无控制台错误;测后恢复两机 SQLite 基线,导出备份/profile/`pendingRestart=false` 与基线一致。
+
+## 2026-12-23 v0.1.526 API 密钥缺口补齐（追加）
+
+- 差异（补齐前）：封存密文未带 AAD 无法跨版本解密；缺 Key 限流/重型探测窗口/无效凭据 IP 锁定与查询参数传 Key 拒绝；scope 矩阵部分路由与硬禁止清单偏差；profile PUT 缺字段级权限（未知字段未拒绝）；API Key 管理变更与 server reveal 缺 CSRF；活跃流计数所有在途请求且撤销不发上游 401/403 文案；审计缺 api_denied 去重/多词搜索/非法 source 400/key_deleted 字段差异；缺 `/api/open/{whoami,manifest,logs/recent}`；共享服务器凭据未封存/脱敏、缺 reveal 端点与审计；客户端配置下载条件与 API Key 备份明文凭据限制不足；API 页 DOM 与上游 526 不一致。
+- 对齐：`internal/secretseal` 统一 AES-GCM + AAD（API Key `openbox-api-key-v1:<id>`、服务器 `openbox-server:<id>:password|obfs`，独立 `.server-secret-seal`）；KeyRateLimiter/HeavyProbeGate/InvalidIPLimiter 与 429 响应头/体；query 参数禁止；完整 scope/硬禁止表与 `/api/open/whoami|manifest|logs/recent`；profile 字段级权限（未知/管理员字段同样 `deniedFields`，requiredScopes 非空才带）；同源 CSRF；StreamRegistry 只跟踪订阅更新长轮询（每 Key 4 条、撤销 401/403 文案、revokedStreams）；审计去重/AND 搜索/100 行/非法 source；全部边界校验文案；密码禁用态 ACCESS_PASSWORD_DISABLED 与 auth pending 状态；API Key 备份明文凭据 403；共享服务器封存/脱敏/reveal/占位保留/clear 标记与恢复；前端 API 页 DOM/aria/折叠/矩阵/弹窗/审计/帮助对齐，例外 H 文案差异仅 `apiKeysModules.subscriptions.desc`（已登记 VALUE_DIFF_OK）。
+- 真机：`.5/.6` API 缺口 101 项（除实际耗时 retryAfter、随机 ID、设备 meta 版本外 0 差异）、服务器凭据 23 项、活跃流 17 项、密码禁用 15 项均一致；双向封存兼容与缺/错封存 409 文案一致；wrapper `disabled=1 signaled=1`；Edge DOM 对比结构一致（例外 H 文案除外）；测后恢复两机基线，profile 8794/8521、`pendingRestart=false`。
+
+## 2026-12-23 v0.1.516～517 双内核热更新/切换选择一致性与原子回滚（追加）
+
+- 差异（补齐前）：main 只有单键 `selections` 快照、无待生效选择区与事务提交；切 selector 走控制接口代理后不持久化，下一次热更新/部署可能用旧快照覆盖；组改名选择迁移与档案引用迁移分属两次非事务写；热更新写配置/提交失败不回滚已换的内核出站；mihomo 整份 reload 后写盘或提交失败不回滚内核；内核切换失败/取消回滚不重新对齐 DNS，且无并发切换互斥；热更新重建 selector 后不恢复仍有效的旧选择；三处选择读取源未合并待生效选择。
+- 对齐：新增 `mihomo.SelectionsStore` 的 `GetPending/Effective/SetPending/SetPendingOverride/ClearPending/SetChoice/SnapshotForHotApply/CommitHotApply/RenameGroups`（`selections-pending`，`store.BeginTx` 原子事务、基线比对防覆盖、不复活并发改名键、消费清理与损坏 JSON 严格报错）；新增 `internal/selectors` 按新配置 selector 成员表恢复选择（mihomo 内置名换算 `DIRECT/REJECT`）并在迁移失败时回滚已切组；`profile.Service.PersistSelectionDefaults/RenameGroupReferences` 在存储锁内写回默认出口与归一改名引用；`hotapply` 双内核、`singbox/mihomo` 部署器、`kernelswitch` 接入快照/迁移/提交钩子，失败/取消不提交，热更新失败与提交/迁移失败回滚内核与配置并标记 `RollbackFailed`；`kernelswitch.Switch` 串行化并修复取消/失败时恢复 DNS 接管；`controllerproxy.OnSelectorSwitch` 在成功的 selector PUT 后立即写快照/同值待生效并写回默认出口、触发热更新，装配、DNS 计划、clientbuild 使用有效选择视图；待重启指纹改用 core `routingFingerprint`（v3，忽略默认出口/备注），默认出口写回不再误报待重启。
+- 验证：新增上述单元测试；`go vet ./...`、受影响后端包测试与双架构交叉构建通过；全量测试仅既有 Windows 用例失败。真机 `.5/.6`：选择切换/并发/无效成员 14 项外部对照 0 差异；组改名迁移与回滚两机一致；`.6` mihomo 内核切换选择验证并切回；测后两机恢复基线（profile 原始响应逐字节一致、selections/pending/raw profile 一致、etc 8 个产物 sha256 一致、`pendingRestart=false`）。
+
+## 2026-12-23 v0.1.516～517 故障转移逻辑目标、并发切换与内部出站保护（追加）
+
+- 差异：main 旧实现 failover 直接使用 `lane.Ref` 且无空指针防护；mihomo 下计划 rejectTag「拒绝」与内核成员 `REJECT` 对不上导致 `kernel-mismatch` 不测不切；切换在锁外 Select/读回，旧轮次可跨 Refresh/Recheck/SetPlan 覆盖新计划；无 `openbox/failover-state` 重启恢复；controllerproxy 对 `__fo:`/`__uf:`/`__ob:` 内部出站 PUT 无拦截且主程序不通知 failover 取消/刷新；mihomo 切换不重排 `mihomo.yaml`/不合并快照/不清理失败连接；真机还发现 P0-1a `store.Update` 恒写原样 profile 触发热更新循环并重置 failover 选择，以及热更新无变化仍迁移选择把实时选择改回旧快照。
+- 对齐：新增 failover 逻辑目标/拒绝别名解析、`switchMu` 串行化与组身份+seq 校验、`CancelForTags/RefreshForTags`、`openbox/failover-state` 持久化（脏比对、派生组清理、失败不阻断）；controllerproxy 403「不允许直接切换内部保留出站」+ 手动页签白名单 + before/after 回调；`PersistMihomo`（`mihomo.PersistFailoverSelection`+快照合并）与所有内核非内部目标的 `PersistSelection` 快照持久化；mihomo 失败连接清理 HTTP 重试；`ClashKernel.Control` 双内核控制解析与 `KernelSelectAt/KernelReselectAt`；`store.UpdateIfChanged` + profile 无变化不写库；hotapply 无变化无 pending 跳过选择迁移/提交、migrate 选择优先级改为快照 < applied(实时) < pending。
+- 验证：新增 failover/controllerproxy/mihomo/store/hotapply/profile 单测；`go vet ./...`、交叉构建、受影响包测试通过，全量仅既有 Windows 用例失败。真机 `.5/.6` sing-box 对照（强制自动切单节点/多节点、状态落盘/恢复、页签重排/重启、手动页签/父组切换、内部 tag 403、快照持久化）11 组字段全部 SAME、DIFF_COUNT 0；`.6` mihomo 验证拒绝别名解析、`mihomo.yaml` 重排+快照、内核重启保持选择、内部子组切换不误写快照、无断连清理失败日志；测后两机恢复基线（二进制/SQLite/etc/profile/selections/failover-state 全量一致、`pendingRestart=false`）。
+
+## v0.1.516 DNS 接管/入口规则/热切换取消原子回滚（P0-2，对齐 526）
+- 新增：`system/dnstransition.go` 的 `DNSTransitionGuard`/`DNSTransitionRules`（`table inet openbox_dns_transition`、`nft -c -f` 校验、`detach` 取消后清理）；接入部署/内核切换/预检 `dnsGuard`。
+- 新增：`system/entryapply.go` 在线替换入口 nft 表并保留 `dns_out`/`terminal_dns_*` 守卫链；`store/file_snapshot.go` 文件快照。
+- 加固：`DNSTakeover.Snapshot/ApplyWith` 快照回滚；`ApplyFirewall` 失败 revert firewall + startup 恢复；`singbox` 配置/入口成对回滚、`RecordFirstLayer` 失败回滚；`mihomo.WriteArtifacts` 与 `restoreKernel` 全量产物恢复；`FlipSyncer`/`hotapply` 支持入口/DNS 在线更新及失败/取消回滚（flags/entry/DNS/meta/config）；`kernelswitch` 用 DNS 快照恢复切换前接管现场。
+- 边界：不新增 526 的 `SwitchMihomoSelection`/`policy-selection` 端点；`RestoreDNSTakeover` 的 `cachesize/max_cache_ttl` 属 v0.1.521，未纳入本项。
+- 验证：新增 `system`（dnstakeover_snapshot/dnstransition/entryapply/firewall_rollback）、`mihomo` deploy_rollback、`hotapply` entry_dns 测试；`go vet ./...`、amd64/arm64 构建、受影响包测试通过（mihomo 既有 Windows 用例除外）。真机对照待批准后补。
+
+### 真机对照补充（2026-12-24）
+- `initdstate.Prepare` 同步更新顶层/firstLayer/restartSnapshot 的 dnsMode，避免从 dnsmasq 切 hijack 时 init 脚本因残留旧 `dnsMode` 误接管；domains 模式保留用户 `noresolv`（对齐 462/526）；`Applied.RecordEntry` 仅清除入口在线应用覆盖的 `bypass_ports` 明细，热更新 applied.changed 计入入口变更。.5/.6 真机对照（正常部署、dnsmasq↔hijack 模式切换、dnsGuard 预检、bypassPorts 在线入口更新与 pending 清零）通过并恢复两机基线。
+
+## v0.1.514～517 目标分流解锁可靠性与双内核派生组（对齐 526）
+
+- 对齐：`unlockSchedule` 默认/校验/备份导入导出；`routing.policies[].unlockFilter/unlockFilterMode` 校验（13 能力项、大小写与空白规整、去重升序、最多 32 项、Netflix full/originals 互斥、未知能力项、custom/fallback 拒绝）与保存规整；profile 归一后 `unlockFilter` 排序、`and` 省略模式键。
+- 账本：`openbox/unlock-schedule-state` 持久化节点/能力/平台状态/限流退避/关联 hold/NextRetryAt/BackoffPending/MissedPeriodic/HotApplyState/LastCompletedCycle/ScheduleKey 与运行元数据；启动恢复、hold 清扫、旧缓存键迁移、旧结论保留、指纹 token 继承。
+- 调度：定时/增量复测（只探策略要求平台）、`RunNow`/强制复测、429 退避与唤醒、missed periodic、重启恢复、时钟回拨保护、并发去重/取消、热应用失败保留安全态并重试；`GET /unlock-schedule/status` 与 `POST /unlock-schedule/run` 响应字段/文案按 526 对齐（含 `hotApplyPending`/`hotApplyState`、策略级 `policyId/status/logicalTarget/effectiveOutbound/filter/filterMode/matchedCount/totalCount/untestedCount/matchedNodes/untestedNodes/excludedManualLanes/updatedAt`）。
+- 双内核：按目标自动组过滤节点，生成 `__uf:<组id>:<hash8>` 类型/选项克隆组 + `__uf:p:<策略id>` 包装 selector；无匹配目标 `__uf:block` 严格拒绝；同指纹复用、派生组/规则/成员孤儿清理；策略规则/目标覆写/终端出口统一改指包装 selector；mihomo 与 sing-box 行为一致。
+- 热应用/快照：sing-box 解锁规则结构变化返回 `ok:false, reason:"route", message:"目标分流解锁规则结构已变更，需要重启内核后生效"`（不误报 applied）；部署/切内核成功清错重试；`__uf:` 内部组不进入选择快照/迁移/默认出口回写；核心 routing 模型与指纹纳入 `unlockFilter`，`unlockSchedule` 忽略待重启指纹。
+- 已知差异（非本项新增语义）：`pendingRestart.reasons` 保留本仓既有 `["route"]`（526 为 `["dns","route","routing"]`）；旧 `node_unlock_records` 表未直接读取（旧 main 无持久化解锁缓存，保留 `node-unlock-cache`/`node-info-cache` 迁移入口）。
+
+## v0.1.514 升级事务持久化/中断恢复与策略排序串行化（对齐 526）
+
+- `scripts/update.sh`：移植 526 的 `.update-tx` 事务状态持久化（`backing_up`/`swapping`/`verifying`）与 `recover_interrupted_upgrade`（state/孤儿 `.old`/Go `node.old` 特判/new_only/initd+meta+脚本备份恢复、面板停启、失败保留现场），以及 swap 前遗留 `.old` 处理、`rollback_components` 事务备份优先、`verifying` 标记、健康门 `meta.json`/SQLite 检查、提交点先删事务目录再删 `.old`。事务块与 526 逐字一致；仅未引入 526 回滚失败路径里的 `openbox_clear_wan_rules` 调用（多 WAN 属例外 H，当前 update.sh 既有路径未调用该清理）。
+- 面板策略显示排序：按 526 `saveSiteSetDisplayOrder` 语义实现串行 Promise 链 + 序号冷合并最新状态、服务端返回顺序采纳、最新失败回滚到已确认顺序并抛错（过期失败静默），`PolicyDisplayOrder.vue` 失败时恢复拖拽行；无新增后端端点或字段。
+- 验证：`sh -n`、6 项隔离 shell 事务恢复用例、15 项 store 行为模拟、`vue-tsc`/`vite build` 通过；未修改 `.5/.6` 基线。

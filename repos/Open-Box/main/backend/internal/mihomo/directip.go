@@ -12,10 +12,10 @@ import (
 //
 // 入口旁路(SC / mu,3e-4c~d)要知道「哪些 IP 段此刻是直连的」,好在入口(nft)就放行、不进内核。
 // 这里把规整后的分流(core normalizeRouting 的返回)读成一份网段名单:
-//   - 站点集 / 前置自定义分流里写死的 ip_cidr,出站落到直连的才算;
+//   - 目标分流 / 前置自定义分流里写死的 ip_cidr,出站落到直连的才算;
 //   - 排在前面、走代理的规则里的网段先记下来(l),后面的直连网段要把它们扣掉,否则会抢走前面规则的地址;
 //   - 前面有可能含 IP 段的规则(geoip / 规则集链接 / 规则集)走了代理,就只放行它前面的直连网段,其后的不放行(u);
-//   - 有按端口分流的站点集、有走代理的端口规则、有「单独指定走代理的域名」,入口只按 IP 判不了,整份放弃。
+//   - 有按端口分流的目标分流、有走代理的端口规则、有「单独指定走代理的域名」,入口只按 IP 判不了,整份放弃。
 // 开了 FakeIP 时再把假 IP 池(198.19.0.0/16、2001:2::/49)从结果里扣掉。
 
 // CustomRule 是前置自定义分流的一行(core normalizeRouting 的 custom.rules[])。
@@ -35,7 +35,7 @@ func (c *CustomPolicy) active() bool {
 	return c != nil && (c.Enabled == nil || *c.Enabled) && len(c.Rules) > 0
 }
 
-// RoutingPolicy 是启用的站点集(activePolicies[])。直连 IP 计划用不到 Domain / DomainSuffix / DomainKeyword,
+// RoutingPolicy 是启用的目标分流(activePolicies[])。直连 IP 计划用不到 Domain / DomainSuffix / DomainKeyword,
 // 但 route-test 判断「DNS 规则是不是旧的」要按这些条件认归属,所以一起收进来。
 type RoutingPolicy struct {
 	Name          string   `json:"name"`
@@ -54,7 +54,7 @@ type RoutingFallback struct {
 	Default string `json:"default"`
 }
 
-// TargetOverride 是「单独指定某个目标走哪个站点集」解析后的一条(上游 v0.1.423 起;name / default 是它指向的站点集)。
+// TargetOverride 是「单独指定某个目标走哪个目标分流」解析后的一条(上游 v0.1.423 起;name / default 是它指向的目标分流)。
 // 现在的 core normalizeRouting 不返回这个字段,这里照上游留着:core 以后带上就自动生效,没带就是空。
 type TargetOverride struct {
 	Name    string `json:"name"`
@@ -76,7 +76,7 @@ type DirectIPOptions struct {
 	Members []string
 	// Builtin:内置出站的名字,零值 = direct / block。
 	Builtin BuiltinNames
-	// Selections:用户选中的出站(上游 selections),键是站点集名,值是出站名,值也可以是另一个键(最多跟 16 层)。
+	// Selections:用户选中的出站(上游 selections),键是目标分流名,值是出站名,值也可以是另一个键(最多跟 16 层)。
 	Selections map[string]any
 	// FakeIP:开了 FakeIP 就扣掉假 IP 池。
 	FakeIP bool
@@ -126,7 +126,7 @@ func followSelection(sel map[string]any, name string) (string, bool) {
 	return n, true
 }
 
-// pickMember 对应上游 o$:站点集的默认出站落到成员里的哪一个。
+// pickMember 对应上游 o$:目标分流的默认出站落到成员里的哪一个。
 func pickMember(def string, members []string, b BuiltinNames) (string, bool) {
 	n := def
 	switch def {
@@ -151,7 +151,7 @@ func pickMember(def string, members []string, b BuiltinNames) (string, bool) {
 	return members[0], true
 }
 
-// chosenIsDirect 对应上游 Os:这个站点集此刻的出站是不是直连(选中项优先,没选按默认出站在成员里取)。
+// chosenIsDirect 对应上游 Os:这个目标分流此刻的出站是不是直连(选中项优先,没选按默认出站在成员里取)。
 func chosenIsDirect(name, def string, members []string, b BuiltinNames, sel map[string]any) bool {
 	var (
 		got string
@@ -181,7 +181,7 @@ func BuildDirectIPPlan(r RoutingModel, opt DirectIPOptions) DirectIPPlan {
 	sel := opt.Selections
 	for _, p := range r.ActivePolicies {
 		if len(p.Ports) > 0 {
-			return noDirectIPPlan(fmt.Sprintf("站点集「%s」按端口分流,入口按 IP 判不了", p.Name))
+			return noDirectIPPlan(fmt.Sprintf("目标分流「%s」按端口分流,入口按 IP 判不了", p.Name))
 		}
 	}
 
@@ -237,7 +237,7 @@ func BuildDirectIPPlan(r RoutingModel, opt DirectIPOptions) DirectIPPlan {
 		}
 		l = append(l, p.IPCidr...)
 		if u == "" && hasIPRuleset(p.Rulesets) {
-			u = fmt.Sprintf("站点集「%s」排在前面且可能包含 IP 段", p.Name)
+			u = fmt.Sprintf("目标分流「%s」排在前面且可能包含 IP 段", p.Name)
 		}
 	}
 
@@ -289,4 +289,92 @@ func (c *Compiler) DirectIPPlan(ctx context.Context, routing any, opt DirectIPOp
 		return DirectIPPlan{}, fmt.Errorf("core: 解析 normalizeRouting 的返回值失败: %w", err)
 	}
 	return BuildDirectIPPlan(model, opt), nil
+}
+
+// directIPDomainBlockReason 是 526 直连 IP 计划在 FakeIP 关闭时的域名规则闸门:
+// 只要有按域名走代理 / 拒绝的规则(含非 geoip 规则集、端口、自定义域名行、兜底走代理),
+// 域名解析出来的真实 IP 可能落在直连段里,入口按 IP 放走会放错,整份直连 IP 计划放弃。
+// 判法与 core bypassPlan 的 domainSafe=false 分支同口径(526 二进制里共用同一批原因文案)。
+func directIPDomainBlockReason(r RoutingModel, members []string, b BuiltinNames, sel map[string]any) string {
+	if r.Custom.active() {
+		for _, h := range r.Custom.Rules {
+			if outboundName(h.Outbound, b) == b.Direct {
+				continue
+			}
+			switch h.Type {
+			case "ipCidr", "geoip", "port":
+				continue
+			case "ruleUrl", "ruleset":
+				return "前置自定义分流「" + h.Value + "」是规则集链接 / 规则集,里面可能有 IP 段,入口旁路不能越过它"
+			default:
+				return "前置自定义分流「" + h.Value + "」按域名分流,它解析出来的 IP 在入口分不出来,旁路不能越过它"
+			}
+		}
+	}
+	for _, p := range r.ActivePolicies {
+		if chosenIsDirect(p.Name, p.Default, members, b, sel) {
+			continue
+		}
+		byDomain := len(p.Domain) > 0 || len(p.DomainSuffix) > 0 || len(p.DomainKeyword) > 0 || len(p.Ports) > 0
+		if !byDomain {
+			for _, tag := range p.Rulesets {
+				if !strings.HasPrefix(tag, "geoip-") {
+					byDomain = true
+					break
+				}
+			}
+		}
+		if byDomain {
+			return "目标分流「" + p.Name + "」按域名走代理 / 拒绝:有域名的访问只按域名判,这些域名解析出来的真实地址在入口分不出来,按 IP 放走会放错（开 FakeIP 后它们拿的是占位地址,就不挡了）"
+		}
+	}
+	if r.Fallback.Name != "" && !chosenIsDirect(r.Fallback.Name, r.Fallback.Default, members, b, sel) {
+		return "兜底「" + r.Fallback.Name + "」走代理:没命中域名规则的域名都走兜底,它们解析出来的真实地址在入口分不出来,按 IP 放走会放错（开 FakeIP 后它们拿的是占位地址,就不挡了）"
+	}
+	return ""
+}
+
+// privatePolicyPunchCIDRs 是 526 mihomo 规则里从内网直连(GEOIP,lan)挖掉的策略手写网段:
+// 只挖私有地址(RFC1918 / CGNAT / IPv6 ULA)里被启用目标分流 ipCidr 覆盖的部分,
+// 并且不挖受保护的本机网段(路由器局域网网段与 OpenBox TUN 网段),避免策略把内网/TUN 流量抢走。
+func policyDirectPunchCIDRs(r RoutingModel, localSubnets []string) []string {
+	var raw []string
+	for _, p := range r.ActivePolicies {
+		raw = append(raw, p.IPCidr...)
+	}
+	if len(raw) == 0 {
+		return []string{}
+	}
+	private := ParseRanges("10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+	ranges := intersectRanges(ParseRanges(raw...), private)
+	protected := append([]string{"172.19.0.0/30", "fdfe:dcba:9876::/126"}, localSubnets...)
+	kept, _ := SubtractRanges(ranges, ParseRanges(protected...))
+	out := RangesToCIDRs(kept)
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func intersectRanges(a, b []Range) []Range {
+	a, b = MergeRanges(a), MergeRanges(b)
+	var out []Range
+	for _, x := range a {
+		for _, y := range b {
+			if x.Family != y.Family {
+				continue
+			}
+			start, end := x.Start, x.End
+			if y.Start.Cmp(start) > 0 {
+				start = y.Start
+			}
+			if y.End.Cmp(end) < 0 {
+				end = y.End
+			}
+			if start.Cmp(end) <= 0 {
+				out = append(out, Range{Family: x.Family, Start: start, End: end})
+			}
+		}
+	}
+	return MergeRanges(out)
 }
