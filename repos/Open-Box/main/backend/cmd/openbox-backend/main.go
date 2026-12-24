@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -114,6 +115,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/nodesharing"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodeunlock"
 	"github.com/timeflysoon/Open-Box/backend/internal/nsprobe"
+	"github.com/timeflysoon/Open-Box/backend/internal/outboundproxy"
 	"github.com/timeflysoon/Open-Box/backend/internal/panelseed"
 	"github.com/timeflysoon/Open-Box/backend/internal/penetration"
 	"github.com/timeflysoon/Open-Box/backend/internal/policyentries"
@@ -1108,6 +1110,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 变了才换(见 backend/internal/hotapply;口径对齐上游 v0.1.462 的 api/hot-apply.mjs)。
 	// 只有出站能这样换,DNS / 分流 / 入站 / 系统设置仍然由「待重启」提示,用户自己挑时间重启。
 	hotDeploying := func() bool { return false }
+	// 节点测速、DNS 上游测试与订阅代理出口共用的临时目录:临时配置放在数据目录下的 tmp(0700),用完即删
+	probeDir := filepath.Join(cfg.DataDir, "tmp")
+	if err := os.MkdirAll(probeDir, 0o700); err != nil {
+		log.Warn("创建测速临时目录失败,节点测速、DNS 上游测试不可用", "dir", probeDir, "error", err)
+	}
 	hotSvc := &hotapply.Service{
 		Kernel: kernelOf,
 		Running: func(ctx context.Context) (bool, error) {
@@ -1120,7 +1127,19 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Deploying: func() bool { return hotDeploying() },
 		SignBox: &hotapply.SingBoxSwap{
 			ConfigFile: filepath.Join(cfg.ConfigDir, "config.json"),
-			Build:      gen.Build,
+			Build: func(ctx context.Context) (*singbox.Built, error) {
+				built, err := gen.Build(ctx)
+				if err != nil || built == nil || built.Config == nil {
+					return built, err
+				}
+				// 与正式部署同一份后处理:按目标分流修正 dns-proxy 的 detour,热更新比较的 fresh
+				// 才和已部署 config.json 一致(否则永远误判 dns 基础段变化,规则无法热换代)。
+				sets := (&dnsdecide.FileSets{SingBox: cfg.SingBox, TmpDir: probeDir}).Bind(dnsdecide.SetDefsFromConfig(built.Config))
+				for _, w := range singbox.FixProxyDetour(ctx, built.Config, sets) {
+					log.Warn(w)
+				}
+				return built, nil
+			},
 			Check: func(ctx context.Context, data []byte) error {
 				return singbox.Check(ctx, cfg.SingBox, cfg.ConfigDir, data)
 			},
@@ -1297,12 +1316,57 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Pending: pendingRestartDetails,
 	})
 
-	// 节点测速和 DNS 上游测试共用的临时目录:临时配置放在数据目录下的 tmp(0700),用完即删
-	probeDir := filepath.Join(cfg.DataDir, "tmp")
-	if err := os.MkdirAll(probeDir, 0o700); err != nil {
-		log.Warn("创建测速临时目录失败,节点测速、DNS 上游测试不可用", "dir", probeDir, "error", err)
-	}
 	probeRunner := &probe.Runner{Bin: cfg.SingBox, Dir: probeDir}
+	// sing-box 临时代理/探测用的当前配置:sing-box 在跑读已部署 config.json;mihomo 下优先按当前档案生成。
+	singBoxConfigForProbe := func(ctx context.Context) (map[string]any, error) {
+		if k, err := kernelOf(); err == nil && k == system.KernelMihomo {
+			if built, berr := gen.Build(ctx); berr == nil && built != nil && len(built.Config) > 0 {
+				return built.Config, nil
+			}
+		}
+		if raw, err := os.ReadFile(filepath.Join(cfg.ConfigDir, "config.json")); err == nil {
+			var m map[string]any
+			if json.Unmarshal(raw, &m) == nil && len(m) > 0 {
+				return m, nil
+			}
+		}
+		built, err := gen.Build(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return built.Config, nil
+	}
+	proxyURLResolver := controllerproxy.KernelResolver(cfg.ConfigDir, kernelOf)
+	proxySvc := outboundproxy.New(outboundproxy.Deps{
+		Controller: func() (string, string, error) {
+			t, err := proxyURLResolver()
+			return t.Addr, t.Secret, err
+		},
+		SingBox: cfg.SingBox, TmpDir: probeDir, SingBoxConfig: singBoxConfigForProbe,
+	})
+	subsSvc.SetProxySupport(subs.ProxySupport{
+		Validate: func(ctx context.Context, name string) error {
+			payload, err := groupsSvc.Get(ctx)
+			if err != nil {
+				return fmt.Errorf("读取代理出口列表失败: %w", err)
+			}
+			name = strings.TrimSpace(name)
+			for _, g := range payload.AvailableGroups {
+				if g == name {
+					return nil
+				}
+			}
+			for _, n := range payload.AvailableNodes {
+				if n.Name == name {
+					return nil
+				}
+			}
+			return fmt.Errorf("代理出口「%s」不存在或已停用", name)
+		},
+		Resolve: func(ctx context.Context, name string) (*url.URL, func(), error) {
+			return proxySvc.Resolve(ctx, name)
+		},
+	})
 	// 解锁检测服务与调度器(v0.1.514):手动解锁(node-info)与定时复测共用同一份账本。
 	unlockSvc := &nodeunlock.Service{
 		ProbesJobs:  nodeunlock.ProbesJobsVia(gen, probeRunner, 8*time.Second),
@@ -2029,6 +2093,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		if _, err := profileSvc.RenameGroupReferences(context.Background(), ren); err != nil {
 			log.Warn("组改名后同步档案引用失败", "error", err)
 		}
+		if _, err := subsSvc.RenameOutboundReferences(context.Background(), ren); err != nil {
+			log.Warn("组改名后同步订阅代理出口引用失败", "error", err)
+		}
 	})
 	kg := kernelgen.New(kernelgen.Deps{
 		Profiles: profileSvc, Groups: groupsSvc, Catalog: subsSvc, Lists: lists,
@@ -2177,25 +2244,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			return t.Addr, t.Secret, err
 		},
 		SingBox: cfg.SingBox, TmpDir: probeDir,
-		SingBoxConfig: func(ctx context.Context) (map[string]any, error) {
-			// sing-box 正在跑时直接读已部署的 config.json;mihomo 下优先按当前档案生成一份 sing-box 配置。
-			if k, err := kernelOf(); err == nil && k == system.KernelMihomo {
-				if built, berr := gen.Build(ctx); berr == nil && built != nil && len(built.Config) > 0 {
-					return built.Config, nil
-				}
-			}
-			if raw, err := os.ReadFile(filepath.Join(cfg.ConfigDir, "config.json")); err == nil {
-				var m map[string]any
-				if json.Unmarshal(raw, &m) == nil && len(m) > 0 {
-					return m, nil
-				}
-			}
-			built, err := gen.Build(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return built.Config, nil
-		},
+		SingBoxConfig: singBoxConfigForProbe,
 	})})
 
 	// DNS 域名过滤:设置读写、名单预览、下载名单并应用(应用 = 编规则集 + 走一次完整部署:校验 → 原子替换 → 重启 → 健康检查 → 失败回滚)。
@@ -2232,6 +2281,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				return err
 			}
 			return failover.CloseFailedConnectionsHTTP(ctx, t.Addr, t.Secret, req)
+		},
+		// 513:自动切换成功后失效旧延迟缓存，下一次自动组探测不再复用切换前的旧结果。
+		OnSwitched: func(_ context.Context, tags []string) {
+			latencyScheduler.InvalidateTags(tags)
 		},
 	})
 	if p, err := failover.LoadPlan(failoverPlanPath); err != nil {
@@ -3286,8 +3339,22 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 按当前内核选配置文件:设备跑 mihomo 时读 mihomo.yaml(否则代理页 / 连接页 / 实时流量整片 502)
 	controllerHandler := controllerproxy.New(controllerproxy.KernelResolver(cfg.ConfigDir,
 		func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) }))
+	// 520:手动页签判定以管理器当前计划为准;管理器计划还没载入(升级/恢复后 failover.json
+	// 暂缺)时退回 config.meta 的 failover 计划与节点组存储里的 manual 页签,避免误拦手动页签。
+	isManualLane := func(tag string) bool {
+		if failoverMgr.IsManualLane(tag) {
+			return true
+		}
+		if manualLaneInConfigMeta(cfg.ConfigDir, tag) {
+			return true
+		}
+		if groups, err := groupsSvc.GroupsForReserve(context.Background()); err == nil {
+			return manualLaneInGroups(groups, tag)
+		}
+		return false
+	}
 	controllerHandler.OnForbiddenSelectorSwitch(func(method, tag string) bool {
-		return failover.InternalSwitchForbidden(method, tag, failoverMgr.IsManualLane)
+		return failover.InternalSwitchForbidden(method, tag, isManualLane)
 	}).OnSelectorSwitchBefore(func(_ context.Context, group, choice string) {
 		// 用户手动切换出站之前先取消命中的故障转移轮次(并等待进行中的 Select 收尾),
 		// 这样旧轮次的自动切换不会在用户 PUT 之后把选择改回去。
@@ -3303,6 +3370,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			if choice != "" {
 				tags = append(tags, choice)
 			}
+			// 513:手动切换同样失效相关旧延迟缓存，后续自动组探测不复用切换前结果。
+			latencyScheduler.InvalidateTags(failoverMgr.ExpandTags(tags))
 			failoverMgr.RefreshForTags(tags)
 		}()
 		// 内核已经切换成功:立即把选择写入快照并保留同值待生效保护(进行中的热更新旧结果不能覆盖),
@@ -4132,6 +4201,56 @@ func readMetaMap(dir string) map[string]any {
 		return nil
 	}
 	return m
+}
+
+// manualLaneInConfigMeta 从 config.meta.json 的 failover 计划识别手动选择页签(520 fallback)。
+func manualLaneInConfigMeta(dir, tag string) bool {
+	meta := readMetaMap(dir)
+	if meta == nil {
+		return false
+	}
+	raw, ok := meta["failover"]
+	if !ok || raw == nil {
+		return false
+	}
+	plan, err := failover.ParsePlan(raw)
+	if err != nil {
+		return false
+	}
+	return failover.ManualLaneInPlan(plan, tag)
+}
+
+// manualLaneInGroups 从节点组存储(规范化后的 groups)里识别 manual:true 的故障转移页签:
+// core 给手动页签生成的内部 selector tag 是 __fo:<groupID>:<laneID>。
+func manualLaneInGroups(groups []any, tag string) bool {
+	for _, item := range groups {
+		g, _ := item.(map[string]any)
+		if g == nil {
+			continue
+		}
+		if derived, _ := g["derived"].(bool); derived {
+			continue
+		}
+		id, _ := g["id"].(string)
+		if id == "" {
+			continue
+		}
+		lanes, _ := g["lanes"].([]any)
+		for _, li := range lanes {
+			l, _ := li.(map[string]any)
+			if l == nil {
+				continue
+			}
+			if manual, _ := l["manual"].(bool); !manual {
+				continue
+			}
+			laneID, _ := l["id"].(string)
+			if laneID != "" && "__fo:"+id+":"+laneID == tag {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // mergedFirstLayer 组装写进新元数据的 firstLayer:

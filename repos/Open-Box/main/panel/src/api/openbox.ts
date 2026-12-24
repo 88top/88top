@@ -463,6 +463,8 @@ export interface OpenboxSubscription {
   directWebsite?: boolean
   directSubscription?: boolean
   directNodes?: boolean
+  // 关闭官网直连或订阅链接直连时必填的代理出口(节点 / 节点组名)
+  proxyOutbound?: string
   // 「节点」模式(粘贴保存)的订阅没有 url,内容存在这里
   content?: string
   format: string
@@ -544,6 +546,11 @@ export interface OpenboxSubscriptionPreview {
   // 订阅原文 dns 段里读到的、可用来解析节点域名的地址(上游 detectedNodeDns);
   // 面板据此预填「订阅 DNS 解析」。原文没有 dns 段(链接订阅)时没有这个字段
   detectedNodeDns?: OpenboxSubscriptionNodeDns | null
+  // 512:预览快照凭证,保存 / 再次预览同来源同设置时带回,后端不再重复拉取一次性订阅
+  previewToken?: string
+  // 登录来源降级刷新等提示;有 warning/degraded 时预览 token 不参与复用
+  warning?: string
+  degraded?: boolean
 }
 
 // 登录成功的结果:除了预览本身,还有后续预览 / 保存用的 loginId
@@ -846,12 +853,15 @@ export const previewSubscription = async (payload: {
   urlEntries?: OpenboxSubscriptionUrlEntry[]
   directSubscription?: boolean
   directWebsite?: boolean
+  proxyOutbound?: string
   content?: string
   userAgent?: string
   loginId?: string
   // 只在 renameOptions.usePrefix 打开时有意义:服务端拿它当节点名前缀。
   name?: string
   renameOptions?: OpenboxRenameOptions
+  // 512:同来源同设置的预览快照凭证,带上可避免再次拉取订阅
+  previewToken?: string
 }, opts?: StreamOptions): Promise<OpenboxSubscriptionPreview> => {
   return requestNdjson<OpenboxSubscriptionPreview>(
     '/api/openbox/subscriptions/preview',
@@ -873,6 +883,8 @@ export const loginSubscription = async (payload: {
   directSubscription?: boolean
   // 官网直连(上游 v0.1.509 的登录入参);同样只是带给服务端,登录本身不受影响
   directWebsite?: boolean
+  // 关闭官网直连或订阅链接直连时面板登录 / 拉订阅使用的代理出口
+  proxyOutbound?: string
   name?: string
   renameOptions?: OpenboxRenameOptions
 }, opts?: StreamOptions): Promise<OpenboxSubscriptionLoginResult> => {
@@ -890,6 +902,7 @@ export const createSubscription = async (payload: {
   directWebsite?: boolean
   directSubscription?: boolean
   directNodes?: boolean
+  proxyOutbound?: string
   content?: string
   userAgent?: string
   loginId?: string
@@ -899,6 +912,8 @@ export const createSubscription = async (payload: {
   nodeDns?: OpenboxSubscriptionNodeDns | null
   // true = 这个 nodeDns 是预览时自动填的(上游 nodeDnsAuto);不传 = 用户手填
   nodeDnsAuto?: boolean
+  // 512:预览快照凭证;后端命中时不再拉取订阅
+  previewToken?: string
 }, opts?: StreamOptions): Promise<OpenboxSubscriptionSaveResult> => {
   return requestNdjson<OpenboxSubscriptionSaveResult>(
     '/api/openbox/subscriptions',
@@ -912,7 +927,7 @@ export const createSubscription = async (payload: {
 // so a plain rename works even while the provider is unreachable (see subscriptions.mjs PATCH).
 export const updateSubscription = async (
   id: string,
-  payload: { name?: string; url?: string; urls?: string[]; urlEntries?: OpenboxSubscriptionUrlEntry[]; directWebsite?: boolean; directSubscription?: boolean; directNodes?: boolean; content?: string; userAgent?: string; loginId?: string; renameOptions?: OpenboxRenameOptions; autoUpdate?: OpenboxSubscriptionAutoUpdate; nodeDns?: OpenboxSubscriptionNodeDns | null; nodeDnsAuto?: boolean; enabled?: boolean },
+  payload: { name?: string; url?: string; urls?: string[]; urlEntries?: OpenboxSubscriptionUrlEntry[]; directWebsite?: boolean; directSubscription?: boolean; directNodes?: boolean; proxyOutbound?: string; content?: string; userAgent?: string; loginId?: string; renameOptions?: OpenboxRenameOptions; autoUpdate?: OpenboxSubscriptionAutoUpdate; nodeDns?: OpenboxSubscriptionNodeDns | null; nodeDnsAuto?: boolean; enabled?: boolean; previewToken?: string },
   opts?: StreamOptions,
 ): Promise<OpenboxSubscriptionSaveResult> => {
   return requestNdjson(
@@ -937,6 +952,9 @@ export const testNodeLatency = async (payload: {
   url?: string
   urls?: string[]
   urlEntries?: OpenboxSubscriptionUrlEntry[]
+  directSubscription?: boolean
+  directWebsite?: boolean
+  proxyOutbound?: string
   content?: string
   userAgent?: string
   loginId?: string
@@ -966,6 +984,8 @@ export const shareSubscriptionNode = (payload: {
   urls?: string[]
   urlEntries?: OpenboxSubscriptionUrlEntry[]
   directSubscription?: boolean
+  directWebsite?: boolean
+  proxyOutbound?: string
   content?: string
   userAgent?: string
   loginId?: string

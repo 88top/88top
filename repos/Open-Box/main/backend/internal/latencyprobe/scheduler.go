@@ -89,6 +89,7 @@ type Scheduler struct {
 	registrations map[string]map[string]time.Duration // key -> owner -> interval
 	latest        map[string]Outcome                  // key -> 最近一次有效结果
 	lastTested    map[string]time.Time                // "group\0member" -> 上次发起时刻
+	tagEpoch      map[string]uint64                   // tag/member -> 缓存失效代数(旧代探测结果丢弃)
 	done          []time.Time                         // 最近 3 分钟完成的探测时刻
 	active        int
 	busy          bool
@@ -113,6 +114,7 @@ func New(o Options) *Scheduler {
 		registrations: map[string]map[string]time.Duration{},
 		latest:        map[string]Outcome{},
 		lastTested:    map[string]time.Time{},
+		tagEpoch:      map[string]uint64{},
 	}
 }
 
@@ -241,6 +243,7 @@ func (s *Scheduler) Tick(ctx context.Context) {
 			defer wg.Done()
 			s.mu.Lock()
 			s.active++
+			epoch := s.tagEpoch[u.member]
 			s.mu.Unlock()
 			pctx := ctx
 			cancel := func() {}
@@ -261,30 +264,33 @@ func (s *Scheduler) Tick(ctx context.Context) {
 			if trim > 0 {
 				s.done = append([]time.Time{}, s.done[trim:]...)
 			}
-			if err == nil && !out.Unknown {
-				if out.At.IsZero() {
-					out.At = s.opts.Now()
+			// 513:探测期间标签被失效过(epoch 变了)，这一代结果属于切换前，丢弃不写缓存/历史。
+			if s.tagEpoch[u.member] == epoch {
+				if err == nil && !out.Unknown {
+					if out.At.IsZero() {
+						out.At = s.opts.Now()
+					}
+					if out.OK && out.Delay <= 0 {
+						out.OK = false
+						out.Delay = 0
+					}
+					key := coordKey(u.member, u.url, u.expected)
+					if old, ok := s.latest[key]; !ok || !out.At.Before(old.At) {
+						s.latest[key] = out
+					}
+					in := latencyhistory.Input{Name: u.member, Time: out.At.UTC().Format(time.RFC3339Nano), URL: u.url, Expected: u.expected}
+					if out.OK {
+						in.Delay = out.Delay
+					} else {
+						in.Reason = storedReason(out.Reason)
+					}
+					resMu.Lock()
+					results = append(results, in)
+					resMu.Unlock()
 				}
-				if out.OK && out.Delay <= 0 {
-					out.OK = false
-					out.Delay = 0
+				for _, tag := range u.groups {
+					s.lastTested[tag+"\x00"+u.member] = now
 				}
-				key := coordKey(u.member, u.url, u.expected)
-				if old, ok := s.latest[key]; !ok || !out.At.Before(old.At) {
-					s.latest[key] = out
-				}
-				in := latencyhistory.Input{Name: u.member, Time: out.At.UTC().Format(time.RFC3339Nano), URL: u.url, Expected: u.expected}
-				if out.OK {
-					in.Delay = out.Delay
-				} else {
-					in.Reason = storedReason(out.Reason)
-				}
-				resMu.Lock()
-				results = append(results, in)
-				resMu.Unlock()
-			}
-			for _, tag := range u.groups {
-				s.lastTested[tag+"\x00"+u.member] = now
 			}
 			s.mu.Unlock()
 			if err != nil {
@@ -369,6 +375,51 @@ func (s *Scheduler) Observe(member, rawURL, expected string, out Outcome) {
 	key := coordKey(member, rawURL, expected)
 	if old, ok := s.latest[key]; !ok || !out.At.Before(old.At) {
 		s.latest[key] = out
+	}
+}
+
+// InvalidateTags 在故障转移切换 / 手动切换后失效相关 tag 的共享延迟缓存(513):
+// 清掉这些节点(或命中组内成员)的共享结果缓存并推进代数，让切换前还在途的旧探测结果不能写回；
+// 不重置调度器自己的 lastTested(上游 526 实测:切换后不会因此提前下一轮定时探测)。
+func (s *Scheduler) InvalidateTags(tags []string) {
+	if len(tags) == 0 {
+		return
+	}
+	want := map[string]bool{}
+	for _, raw := range tags {
+		if t := strings.TrimSpace(raw); t != "" {
+			want[t] = true
+		}
+	}
+	if len(want) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tagEpoch == nil {
+		s.tagEpoch = map[string]uint64{}
+	}
+	members := map[string]bool{}
+	for t := range want {
+		members[t] = true
+	}
+	// 组 tag 命中时，组内所有成员一起失效。
+	for key, owners := range s.registrations {
+		member, _, _ := strings.Cut(key, "\x00")
+		for owner := range owners {
+			if strings.HasPrefix(owner, "urltest:") && want[strings.TrimPrefix(owner, "urltest:")] {
+				members[member] = true
+			}
+		}
+	}
+	for m := range members {
+		s.tagEpoch[m]++
+	}
+	for key := range s.latest {
+		member, _, _ := strings.Cut(key, "\x00")
+		if members[member] {
+			delete(s.latest, key)
+		}
 	}
 }
 

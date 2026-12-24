@@ -28,8 +28,9 @@ const routeUsage = `usage: magpie route <route id> [--json] [--accounts]
   The id is the route_id of magpie usage --csv, of GET /v1/magpie/usage/requests and of
   usage.jsonl. Requests are found as long as Routing's history keeps them.
   --accounts  name each account and key, and give a vendor's error as it came. Without it
-              an account is told by its id, and emails, keys, public IP addresses and your
-              name in a path are masked in an error, so what is printed can go in a report.
+              an account is told by its id, and emails, phone numbers, keys, public IP
+              addresses and your name in a path are masked. Your providers', groups' and
+              models' names are shown: look it over before you post it.
   --json      the same as one JSON object`
 
 // olderGateway is why the magpie that serves can't answer a command it
@@ -150,14 +151,6 @@ func routeText(r gateway.SessionRoute, now time.Time) string {
 		}
 		return strconv.Itoa(code)
 	}
-	when := func(t time.Time) string {
-		t = t.Local()
-		if t.Format(time.DateOnly) == now.Local().Format(time.DateOnly) {
-			return t.Format(time.TimeOnly)
-		}
-		return t.Format(time.DateTime)
-	}
-
 	fmt.Fprintf(&b, "%s\n", dots("route "+strconv.FormatInt(r.ID, 10), r.Time.Local().Format(time.DateTime), status(r.Done, r.Status), clean(r.Kind)))
 	row("asked", dots(clean(r.Asked), effort(r.AskedEffort), clean(r.AskedTier)))
 	sent := dots(clean(r.Model), effort(r.Effort), clean(r.Tier))
@@ -196,7 +189,7 @@ func routeText(r gateway.SessionRoute, now time.Time) string {
 		if x == nil || x.Until.IsZero() {
 			return ""
 		}
-		s := "resting until " + when(x.Until) + ", " + gateway.FailWords(clean(x.Why))
+		s := "resting until " + whenWords(x.Until, now) + ", " + gateway.FailWords(clean(x.Why))
 		if x.Model != "" {
 			s += " (" + clean(x.Model) + " alone)"
 		}
@@ -255,4 +248,14 @@ func routeText(r gateway.SessionRoute, now time.Time) string {
 	seats("order", r.Order, true)
 	seats("left out", r.Left, false)
 	return b.String()
+}
+
+// whenWords is t on this computer's clock, with its day unless that is
+// today.
+func whenWords(t, now time.Time) string {
+	t = t.Local()
+	if t.Format(time.DateOnly) == now.Local().Format(time.DateOnly) {
+		return t.Format(time.TimeOnly)
+	}
+	return t.Format(time.DateTime)
 }

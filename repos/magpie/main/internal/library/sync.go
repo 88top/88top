@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/mcpauth"
 	"github.com/yetone/magpie/internal/settings"
@@ -314,26 +315,55 @@ func syncSteps(all, gone []*Target, b *backups, res *Result) []func(*Library) {
 	return append(steps, func(l *Library) { l.syncProjectsWith(res, all, true) }, func(l *Library) { l.writeSubagentFiles() })
 }
 
-// Sync writes the library into the agents again: after an agent is
-// installed, or a profile brings another library in. magpie does one at
-// every start, and the Library page waits on the lock for each read and
-// change: held for the whole sync, through every agent's skills, the
-// first operations after opening magpie took seconds (#1624, Hipple).
-// It lets go after each agent's part, for whatever waits to go first.
-// resyncs are the syncs resync started that haven't ended: a test waits
-// them out before its folder and environment go, or one still writing
-// into .config/magpie fails its TempDir's removal (#9117)
+// resyncs are the syncs resync started that haven't ended: a command
+// waits them out before it ends (Settled), and a test before its folder
+// and environment go, or one still writing into .config/magpie fails its
+// TempDir's removal (#9117)
 var resyncs sync.WaitGroup
+
+// resyncFailed is what the last sync resync started couldn't do in the
+// agents' own plugin systems, for Settled to say.
+var (
+	resyncMu     sync.Mutex
+	resyncFailed []Problem
+)
 
 // resync syncs in the background, after what why names
 func resync(why string) {
 	resyncs.Add(1)
 	go func() {
 		defer resyncs.Done()
-		if _, err := Sync(); err != nil {
+		res, err := Sync()
+		var failed []Problem
+		if err != nil {
 			log.Printf("library: syncing after %s: %v", why, err)
+			failed = []Problem{{Agent: "library", What: "sync", Error: err.Error()}}
+		} else {
+			for _, p := range Failed(res.Problems) {
+				if p.What == "plugins" || strings.HasPrefix(p.What, "plugin:") {
+					failed = append(failed, p)
+				}
+			}
 		}
+		resyncMu.Lock()
+		resyncFailed = failed
+		resyncMu.Unlock()
 	}()
+}
+
+// Settled waits for the syncs a change left running, and says what they
+// couldn't install in an agent's own plugin system or take out of it. A
+// command that does its work and ends is to wait for it: ended before,
+// `magpie library plugin rm` left the plugin in Claude Code's and Codex's
+// plugins until the next sync, for the commands that take it out ran
+// behind it and went with it (ylorn on Discord).
+func Settled() []Problem {
+	resyncs.Wait()
+	resyncMu.Lock()
+	defer resyncMu.Unlock()
+	failed := resyncFailed
+	resyncFailed = nil
+	return failed
 }
 
 // KeyHereChanged gives what the Library wrote with the gateway's key the
@@ -349,6 +379,12 @@ func KeyHereChanged() error {
 	return err
 }
 
+// Sync writes the library into the agents again: after an agent is
+// installed, or a profile brings another library in. magpie does one at
+// every start, and the Library page waits on the lock for each read and
+// change: held for the whole sync, through every agent's skills, the
+// first operations after opening magpie took seconds (#1624, Hipple).
+// It lets go after each agent's part, for whatever waits to go first.
 func Sync() (*Result, error) {
 	// a plugin's tools, a server of their own (plugin_tools.go)
 	if _, err := adoptPluginTools(); err != nil {
@@ -436,6 +472,13 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 	// a file of its that can't be read is nothing the library did
 	if len(a.MCP) == 0 && len(a.ToolRules) == 0 && (t.Gone || !slices.ContainsFunc(l.MCP, func(s *Server) bool { return slices.Contains(s.Agents, id) && t.MCP.takes(s) })) {
 		return
+	}
+	if gateway.KeyHere() {
+		// one an older magpie, or the agent, wrote with the key in it as
+		// anyone's to read
+		for _, p := range t.MCP.files() {
+			edit.KeepKeyed(p)
+		}
 	}
 	how := toolsOffOf(t)
 	toolsOff := map[string][]string{}  // what magpie's in each entry's list now

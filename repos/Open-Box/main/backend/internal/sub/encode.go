@@ -54,6 +54,8 @@ func EncodeLink(n Node) (string, error) {
 		return encodeWireguard(n, f)
 	case "snell":
 		return "", noLink("Snell 协议暂无通用分享链接格式，请通过订阅分享以 Clash 配置导出")
+	case "masque":
+		return "", noLink("MASQUE 协议暂无通用分享链接格式，请通过订阅分享以 Clash 配置导出")
 	}
 	return "", noLink("暂不支持为 %s 类型的节点生成分享链接", n.Type)
 }
@@ -452,6 +454,9 @@ func encodeWireguard(n Node, f map[string]any) (string, error) {
 	}
 	q := &query{}
 	q.add("address", strings.Join(flist(f, "local_address"), ","))
+	if n, ok := positiveInt(f["mtu"]); ok {
+		q.add("mtu", strconv.Itoa(n))
+	}
 	q.add("presharedkey", fstr(f, "pre_shared_key"))
 	q.add("publickey", fstr(f, "peer_public_key"))
 	return "wireguard://" + url.PathEscape(priv) + "@" + hostPort(n.Server, n.ServerPort) + q.String() + fragment(n.Tag), nil

@@ -42,6 +42,16 @@ func asList(v any) []any {
 	return []any{}
 }
 
+func anyStrings(list []any) []string {
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func strsToAny(s []string) []any {
 	out := make([]any, len(s))
 	for i, v := range s {
@@ -72,7 +82,8 @@ func localEntry(tag, format, path string) map[string]any {
 // (后三个是自研多带的,基线没有;warnings 记录装配时跳过了什么)。
 func BuildDetailed(args any) (map[string]any, error) {
 	get := func(k string) any { return jsx.Get(args, k) }
-	nodes := asList(get("nodes"))
+	rawNodes := asList(get("nodes"))
+	nodes := emit.SingBoxNodes(rawNodes)
 	profile := get("profile")
 	userGroups := get("userGroups")
 	subscriptions := asList(get("subscriptions"))
@@ -155,10 +166,11 @@ func BuildDetailed(args any) (map[string]any, error) {
 	}
 
 	// ---- 链式代理:核对过上游和环之后并进节点表 ----
-	chain, err := resolveChainNodes(get("chainNodes"), nodes, userGroups)
+	chain, err := resolveChainNodes(get("chainNodes"), rawNodes, userGroups)
 	if err != nil {
 		return nil, err
 	}
+	chain = emit.SingBoxNodes(chain)
 	allNodes := append(append([]any{}, nodes...), chain...)
 	wireguardNodes, outboundNodes := []any{}, []any{}
 	for _, n := range allNodes {
@@ -328,13 +340,21 @@ func BuildDetailed(args any) (map[string]any, error) {
 	if strings.HasSuffix(rulesetDir, "/rulesets") {
 		geoCacheDir = rulesetDir[:strings.LastIndex(rulesetDir, "/")] + "/geo-cache"
 	}
+	localSubnets := asList(get("localSubnets"))
+	localSubnetList := anyStrings(localSubnets)
+	var subProxyRoutes []routing.SubscriptionProxyRoute
+	for _, pr := range directhosts.CollectProxyRoutes(subscriptions) {
+		subProxyRoutes = append(subProxyRoutes, routing.SubscriptionProxyRoute{Outbound: pr.Outbound, Domains: pr.Domains, Cidrs: pr.Cidrs})
+	}
 	routeRaw, _ := routing.BuildRoute(jsx.Get(profile, "routing"), rulesetDir, routing.RouteOptions{
 		GeoCacheDir: geoCacheDir,
 		DNSMode:     dnsMode, DirectTag: b.Direct(), BlockTag: b.Block(), DirectHostSets: directHostSets, DirectHosts: inlineHosts,
-		RejectV6For: rejectV6For, RejectQuicFor: rejectQuicFor, TunCidrs: tunCidrs, DnsmasqTag: dnsmasqTag,
+		SubscriptionProxyRoutes: subProxyRoutes,
+		RejectV6For:             rejectV6For, RejectQuicFor: rejectQuicFor, TunCidrs: tunCidrs, DnsmasqTag: dnsmasqTag,
 		ClientRoutes: clientRoutes, KnownOutbounds: knownOutbounds, RuleLists: routing.ParseRuleLists(get("ruleLists")),
 		PreMatchBypass: autoRedirect && directBypass, DNSDirectInbound: admitTag,
 		GhfastDirect: jsx.Truthy(get("ghfastDirect")),
+		LocalSubnets: localSubnetList,
 	})
 	route := toAny(routeRaw).(map[string]any)
 	if len(filtering.Sets) > 0 {
@@ -363,7 +383,6 @@ func BuildDetailed(args any) (map[string]any, error) {
 	if v6InTun {
 		tunAddress = []any{TunV4, TunV6}
 	}
-	localSubnets := asList(get("localSubnets"))
 	holes := []any{TunV4Net, TunV6Net}
 	if autoRedirect && dnsMode == "hijack" {
 		holes = append(append([]any{}, localSubnets...), TunV4Net, TunV6Net)
@@ -408,6 +427,9 @@ func BuildDetailed(args any) (map[string]any, error) {
 				holes = append(holes, h)
 			}
 		}
+	}
+	for _, h := range routing.PrivatePolicyPunchCIDRs(jsx.Get(profile, "routing"), localSubnetList) {
+		holes = append(holes, h)
 	}
 	routeExclude := ipx.SubtractCidrs(excludeBase, holes)
 	if autoRedirect {

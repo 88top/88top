@@ -308,7 +308,7 @@
 | POST | `/api/openbox/failover/refresh` | `refreshFailover` (api/openbox.ts) | { ok: boolean } | () |
 | GET | `/api/openbox/failover/status` | `fetchFailoverStatus` (api/openbox.ts) | OpenboxFailoverStatus | (signal?: AbortSignal) |
 
-实现约定(M4):部署成功后后端把故障转移计划存成配置目录里的 `failover.json`(启动时也先载入它),并让检测管理器换上新计划(没变的组保留数据、变了的从头来,马上按新计划对齐内核当前的选择)。后台每秒让管理器看一遍各组,到时间的组开一轮检测(`internal/failover` 的 `Manager`,经内核控制接口测各页签、确认后才切换;内核没在运行就读不到、不测不切、稍后重试)。`GET /status` 用这份计划加这次读到的内核选择(`GET /proxies`)算出每个组的 `currentLaneId`、`kernelNow` 和各页签的 `kernelNow`(以这次读到的为准,读不到内核时退回管理器上一轮记的),再叠上管理器的运行数据:`status`(管理器的:`pending` 还没测过第一轮 / `ok` / `backup` / `failing` 当前页签在连续失败 / `reject` / `unknown`;管理器说 `unknown` 而这次读到了内核时用按内核选择算出的)、`lastError`、`currentSince`、`lastSwitch`、`lastRoundAt`、`nextRoundAt`、`inFlight`、`round`、`manualRecheck`、`recheckPending`,各页签的 `health` / `failStreak` / `upSince` / `confirmed`,以及每个节点的检测结果(`ok` / `delay` / `at` / `reason` / `kind` / `error`;还没测过的有效节点是 `null`);顶层 `running` 是管理器有没有组在管,`probes` 是 `{interactive, background, limit, throughputPerSec, demandPerSec}`:`background` 是此刻在测的节点数、`limit` 是全局名额(4),`demandPerSec` 是按各组间隔每秒要测几个(上限),`interactive` 恒为 0、`throughputPerSec` 没统计为 `null`。`paused` 恒为空串、`version` 为 `null`、`reorder` 为 `null`(没有暂停和「按新顺序重选」这两个功能)。`POST /refresh`:所有组马上重排一轮(进行中的一轮作废),回 `{"ok":true}`;`POST /recheck`(`{"id":"组 id"}`):这个组的节点强制全测一遍,回 `{"ok":true}`,组不存在 404、请求体不对 400。
+实现约定(M4):部署成功后后端把故障转移计划存成配置目录里的 `failover.json`(启动时也先载入它),并让检测管理器换上新计划(没变的组保留数据、变了的从头来,马上按新计划对齐内核当前的选择)。后台每秒让管理器看一遍各组,到时间的组开一轮检测(`internal/failover` 的 `Manager`,经内核控制接口测各页签、确认后才切换;内核没在运行就读不到、不测不切、稍后重试)。`GET /status` 用这份计划加这次读到的内核选择(`GET /proxies`)算出每个组的 `currentLaneId`、`kernelNow` 和各页签的 `kernelNow`(以这次读到的为准,读不到内核时退回管理器上一轮记的),再叠上管理器的运行数据:`status`(管理器的:`pending` 还没测过第一轮 / `ok` / `backup` / `failing` 当前页签在连续失败 / `reject` / `unknown`;管理器说 `unknown` 而这次读到了内核时用按内核选择算出的)、`lastError`、`currentSince`、`lastSwitch`、`lastRoundAt`、`nextRoundAt`、`inFlight`、`round`、`manualRecheck`,各页签的 `health` / `failStreak` / `upSince` / `confirmed`(以及 `role`: `primary` / `backup-1` / `backup-2`…),以及每个节点的检测结果(`ok` / `delay` / `at` / `reason` / `kind` / `error`;还没测过的有效节点是 `null`);顶层 `running` 是管理器有没有组在管,`probes` 是 `{interactive, background, limit, throughputPerSec, demandPerSec}`:`background` 是此刻在测的节点数、`limit` 是全局名额(4),`demandPerSec` 是按各组间隔每秒要测几个(上限),`interactive` 恒为 0、`throughputPerSec` 没统计为 `null`。`paused` 恒为空串、`version` 为 `null`、`reorder` 为 `null`(没有暂停和「按新顺序重选」这两个功能)。`POST /refresh`:所有组马上重排一轮(进行中的一轮作废),回 `{"ok":true}`;整组盘点间隔未到时只重排决策、不发节点探测(与上游 526 一致)。`POST /recheck`(`{"id":"组 id"}`):这个组的节点强制全测一遍,回 `{"ok":true}`,组不存在 404、请求体不对 400。
 
 ## `/api/openbox/groups`
 
@@ -683,3 +683,66 @@
 
 - 升级事务状态不在 HTTP 接口中暴露：由 `scripts/update.sh` 在 `$INSTALL_ROOT/.update-tx/` 持久化（`state` 阶段、`components`、`old_version`、`swapped`、`new_only`、`initd-backup/`），下次升级预检自动恢复；面板插件升级接口仍为既有 `/api/openbox/update/*`。
 - `PUT /api/openbox/profile` 的 `routing.displayOrder`：面板保存改为串行合并并采用服务端返回顺序；失败回滚到上次已确认顺序并向调用方抛错，后端字段与校验不变。
+
+## 订阅登录事务、缓存与重名引用迁移（v0.1.515，无新增 HTTP 端点）
+
+- `POST /api/openbox/subscriptions/login`：登录成功后的会话先存内存 pending（仅内存保留明文密码，不落盘/不回传），响应 `loginId` 可立即用于预览；响应与预览的 `account` 带抓取时间 `at`（毫秒），默认 UA 为 `clash.meta/1.19.20`，不返回 `hasSavedPassword`。真正落盘发生在随后创建/更新订阅的同一 SQLite 事务内；只有目标记录 `autoUpdate.enabled=true` 时密码才在该事务内加密封存（失败返回 500 服务错误带 `保存登录密码失败: ...` 并整体回滚），未开启则只保存会话凭据不写密文；预览失败清理只清内存 pending。
+- `GET /api/openbox/subscriptions`：登录来源订阅的 `account.hasSavedPassword` 按当前会话是否确有密码密文动态返回（true 才出现，存储记录不带该字段）。
+- `PATCH /api/openbox/subscriptions/{id}`：登录来源从关闭切到开启 `autoUpdate.enabled=true` 且本地没有已保存密码时返回 400 原文「登录模式启用定期更新需要先填写密码并重新登录，以便本地保存用于自动刷新订阅链接」；重拉后节点名与链式代理/节点组/目标分流/兜底冲突返回 400 的 526 更新文案；任何写库/迁移失败整体回滚。
+- `POST /api/openbox/subscriptions/preview`：普通预览不自动重登、不降级，旧凭据失效直接返回站点错误（如 400「站点登录已失效,请在登录页重新登录」）；登录来源账号用量在响应头无 `subscription-userinfo` 时回落账号接口用量并返回 `usage`。
+- `/api/openbox/subscriptions/{id}/refresh` 与需要重拉的慢 `PATCH`：有已存密码密文且账号缓存过期时先尝试自动重登（失败后现有登录态仍可用则成功刷新并返回 `degraded:true` + `warning":"自动登录失败（…），已降级使用已有登录状态刷新"`），再失败退回记录上次订阅链接并返回 `degraded:true` + `自动登录失败（…）/站点登录刷新失败（…），已降级使用上次订阅链接刷新节点`；两边都失败错误为 `<主错误>；降级拉取上次订阅链接也失败:…`（无中间降级段）。刷新成功会把站点新订阅地址、账号 `at`、用量与 UA 写回记录。`SaveResult.degraded` 在降级告警时出现。
+- 节点名冲突错误文案：创建/保存 `%s的节点「%s」和%s同名,没有保存。请在这条订阅的改名规则里改掉这个名字,或者给%s换个名字`；更新/刷新 `更新后的节点「%s」和%s同名,这次更新没有保存(旧节点照用)。请在这条订阅的改名规则里改掉这个名字,或者给%s换个名字`。节点顶替/自动改名的引用迁移由后端在订阅写入事务内完成，不新增参数或端点。
+
+## 自动重命名节点身份字段（v0.1.516，无新增 HTTP 端点）
+
+- 节点 JSON（`openbox/nodes`、备份 `nodes[]`、客户端配置 `source.nodes[]`）新增可选 `autoRenameBase`：自动模板命名节点为含 `{seq}` 的模式串（如 `香港-{seq}` 或带订阅名前缀 `机场 | 香港-{seq}`）；手工改名/关闭自动改名节点不输出该字段。订阅刷新/慢修改在事务内用同一身份规则迁移选择快照、待生效选择、节点组、链式代理上游、策略默认出口/兜底、自定义分流、终端分流与共享服务器引用；无新增/变更路由或响应字段。
+
+## OpenWrt 离线安装包与安装脚本（v0.1.514、v0.1.515，无新增 HTTP 端点）
+
+- 发布产物新增 `open-box-<版本>-openwrt-<x64|arm64>.ipk`（opkg）与 `.apk`（apk）及各自 `.sha256`；包内钩子安装/升级时停旧服务等待内核退出，覆盖升级保留 `/opt/open-box/data`、`etc` 与已有 `data/panel-port`（无文件时旧库 2026/新装 3036），首次安装清理旧脚本文件；卸载走 `uninstall.sh` 并同步清理 opkg/apk 登记。
+- `sh install.sh --file <本地.tar.gz>`：跳过联网下载与在线依赖补齐，校验同目录 `.sha256`（若存在）、gzip/`meta.json`/架构/完整包内容，保留原安装包；`--file` 与 `--direct`/`--mirror` 互斥。下载或安装被 Ctrl+C/TERM 中断时终止下载子进程、清理半成品（含解包中断时已铺下的文件）/临时目录并以 130/143 退出。`update.sh` 下载取消同样终止子进程，离线依赖只提示不联网。
+
+## Docker 首次安装失败清理（v0.1.512，无新增 HTTP 端点）
+
+- `docker/install.sh` 在首次安装健康检查失败或安装未完成时删除本次创建且 `com.openbox.install-dir` 标签匹配当前 `$DIR` 的容器，清理 `$CONFIG.tmp` 与安装锁并保留配置/数据卷；覆盖安装失败仍恢复旧容器。无新增或变更 HTTP 接口。
+
+## 订阅代理出口字段与校验（v0.1.512，无新增 HTTP 端点）
+
+- `GET /api/openbox/subscriptions` 的订阅对象新增可选 `proxyOutbound`（非空才输出）；`POST /api/openbox/subscriptions`、`PATCH /api/openbox/subscriptions/{id}`、`POST /api/openbox/subscriptions/preview`、`POST /api/openbox/subscriptions/login`、`POST /api/openbox/subscriptions/node-share` 接受可选 `proxyOutbound`（字符串，trim 后最长 128 rune，空串清除），类型/长度错误分别返回 `proxyOutbound must be a string` / `proxyOutbound length exceeds limit`。列表不为新记录默认补 `directNodes:true`（旧记录已存 true 才输出；`directWebsite` / `directSubscription` 仍显式默认 true）。
+- 关闭 `directWebsite`（登录来源）或 `directSubscription` 且对应来源存在时保存 / 预览 / 登录必须提供 `proxyOutbound`，否则 400 `关闭官网直连或订阅链接直连时必须选择代理出口`；出口不存在或停用返回 `代理出口「%s」已不存在或已停用，请重新选择`；直连开着时允许保存任意非空 `proxyOutbound`（不校验存在性），粘贴来源（`content`，无 URL/账号）忽略并清空 `proxyOutbound`、不要求出口，URL 来源 `directWebsite=false` 但无账号不要求出口；刷新 / 重建在出口缺失或失效时返回对应 512 文案。后台拉取与登录经所选出口临时本地代理，回环主机（`localhost` / `127.0.0.0/8` / `::1`）跳过代理直接请求，实际经代理请求失败返回 `failed to fetch subscription: <Go error>`（直连仍 curl 错误格式）；内核配置为关闭直连的订阅官网/订阅链接域名生成到 `proxyOutbound` 的路由规则，后端通过内核 `GET /openbox/runtime` 探测与 `PUT /openbox/outbounds` 的 `runtime.routeRules` / `runtime.dnsRules` 在线热换代（写回 `config.json`，`applied.changed` 不递增）；面板订阅卡片显示「无出口」胶囊并产生系统告警。
+
+## 订阅预览快照 token（v0.1.512，无新增 HTTP 端点）
+
+- `POST /api/openbox/subscriptions/preview` 与 `POST /api/openbox/subscriptions/login` 成功响应新增可选 `previewToken`（UUID v4；仅预览 / 登录无 `warning`、`degraded` 时签发）；`POST /api/openbox/subscriptions/preview`、`POST /api/openbox/subscriptions`、`PATCH /api/openbox/subscriptions/{id}` 接受可选字符串 `previewToken`（非字符串按未传忽略；无效 / 过期 / 指纹不匹配时静默回退正常拉取）。
+- 快照为进程内缓存：15 分钟 TTL、最多 16 条，按来源（URL / URLs / 规范化 URL entries / trim 后 content / loginId / UA）与 `directSubscription` / `proxyOutbound`（登录来源另含 `directWebsite` 与会话站点 / UA；普通 URL/粘贴来源忽略 `directWebsite`）匹配；改名规则与启用前缀时的名称不参与匹配，命中时按当前名称 / 改名规则对原始解析结果重新改名。命中时预览 / 创建 / 更新跳过网络拉取与临时代理，创建 / 更新成功提交后消费 token（失败不消费），预览复用签发新 token；登录快照保留 pending 会话供保存事务封存密码。`PATCH` 仅在来源 / UA / 改名规则确实变化（或启用前缀时改名）才重建拉取，规则未变的保存不重复拉取。`previewToken` 不落盘、订阅列表与备份不输出；`node-share` 与测速的预览节点不复用快照。
+
+## 故障转移延迟缓存失效与 30 秒复测（v0.1.513，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口；内部行为：`/api/openbox/failover/status` 对应的故障转移管理器在决策切换前，若目标页签最近通过结果超过 30 秒（或缺少时间戳），先强制现网复测目标节点（single 唯一节点 / selector 当前选中 / urltest 当前选中成员）并重新决策后再切换，最多补测一次；复测失败不切该备用，urltest 选中成员明确失败判 down。自动切换成功与手动 selector 切换后调用 `latencyprobe.Scheduler.InvalidateTags` 清除相关节点共享结果缓存并推进代数（在途旧结果丢弃），不重置调度器 `lastTested`、不强制提前定时探测（多 WAN 切网按例外 H 不做）。状态响应移除 `recheckPending`，lane `role` 为 `primary` / `backup-N`；例行探测 priority `background`，复查轮固定 10 秒后再跑；间隔内 `refresh` 只重排决策不探测。
+
+## 连接页目标分流提示通知（v0.1.514，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口；连接页目标分流弹窗继续使用既有 `GET/POST/DELETE /api/openbox/profile/target-routing` 与目标连通性探测接口。前端把「部分规则集暂时无法核对」提示改为右上角 warning toast（key `target-routing-incomplete`），查询变化/卸载时关闭；错误、保存结果与测速错误继续使用 `target-routing-error` / `target-routing-test` 等右上角 toast，loading / 无命中 / 底部说明保留页内。
+
+## 节点池与连接采集边界（v0.1.516，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。内部节点池 `PoolNodes` / `Catalog` / `CatalogTx` 的活跃节点集合按上游 526 边界包含非空 `subscriptionId` 的孤立节点、排除空/缺失 `subscriptionId` 与停用订阅节点；`RestoreAppend` 对与 reserved 非节点出站名冲突的导入节点自动追加 `-2/-3` 后缀并计入 `restore.renamed`。
+- 流量采集接口（`/api/openbox/traffic/*` 与节点质量使用时长/流量）不再统计 `chains` 为空或首项为空的连接，避免「未知」节点行随采样波动；内核累计总量仍按连接快照总量增量记录，有效链但缺来源/域名的连接仍归「未知」。
+
+## 故障转移手动页签切换与已选节点保持（v0.1.520，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。`PUT /api/controller/proxies/{tag}` 对故障转移内部手动选择页签（`__fo:<groupID>:<laneID>`，计划或节点组存储中 `mode=selector`/`manual:true`）放行并保持已选节点；`__fo:reject`、自动 urltest 子组、`__uf:`、`__ob:` 仍返回 403 `不允许直接切换内部保留出站`。手动页签选择继续写入 `selections` 快照/待生效区并在部署或热更新后由选择迁移恢复；`__fo:` 不再被内部选择过滤剔除。
+
+## WireGuard 分享链接与 MTU（v0.1.520，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。订阅解析（含 base64 订阅、Clash、sing-box endpoints）新增 `wireguard://` / `wg://` 分享链接：节点字段为 `private_key`、`peer_public_key`、`local_address`、可选 `pre_shared_key`、可选 `mtu`；非法链接在预览/导入的 `skipped` 中类型为 `wireguard`、原因为 `invalid`。节点分享（`POST /api/openbox/subscriptions/node-share`）与公开 `/sub/<token>` 的链接输出在 WireGuard query 中增加 `mtu`；公开分享 sing-box 输出 endpoint 增加 `mtu`，Mihomo 代理输出增加 `mtu`；Clash 分享输出保持上游 520 的 private-key/public-key/ip 口径。
+- 诊断脱敏（`GET /api/openbox/diagnostics` 的分享链接替换）补充 `wg://` 前缀；`reserved` 字段在 520/526 分享链接与内核输出中不解析、不输出，仅随既有 `Node.Fields` 存储与指纹保留。
+
+## 私网策略 CIDR 分流与 TUN 排除（v0.1.520，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。`GET /api/openbox/config/preview` 与部署生成的 sing-box 配置中，启用目标分流的 `ipCidr` 及 IP 目标覆写若与私网段重叠，会从 `ip_is_private` 直连规则中挖掉（写为 logical AND 加 `ip_cidr` + `invert:true`），并把对应 punch CIDR 从 TUN `route_exclude_address` 排除表中挖出，使这些私网地址进入策略分流；本机 `localSubnets`、TUN 网段、回环、链路本地与组播保持受保护。Mihomo `mihomoTargetRules` 的 `GEOIP,lan` 直连规则同步改为 `AND((GEOIP,lan,no-resolve),(NOT,IP-CIDR punch)...)`，由 core 根据 `routing` 与 `localSubnets` 内部计算，不再接收旧 `policyDirectCidrs` 字段。
+
+## Clash 订阅导入 MASQUE 与 Mihomo 适配（v0.1.521，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。Clash 订阅解析（`POST /api/openbox/subscriptions/preview`、创建/更新、`POST /api/openbox/subscriptions/node-share` 等共用 `sub.Parse`）新增 `type: masque` 节点，字段为 `private_key`、`public_key`、`network`、`ip`、`ipv6`、`uri`、`sni`、`mtu`、`udp`、`handshake_timeout`、`skip_cert_verify`、`name_cert_verify`、`congestion_controller`、`cwnd`、`bbr_profile`、`ip_stack`、`remote_dns_resolve`、`dns`；非法节点在 `skipped` 中 `reason:"invalid"` 并带上游同款 detail。`POST /api/openbox/subscriptions/node-share` 对 masque 节点返回 400 `MASQUE 协议暂无通用分享链接格式，请通过订阅分享以 Clash 配置导出`。
+- `GET /api/openbox/config/preview` 与 Mihomo 部署配置中，masque 节点输出为 `type: masque` 的 Mihomo proxy；sing-box 配置生成（`configDetailed`/后端 sing-box 生成器）跳过 masque 等仅 Mihomo 节点，避免 `no outbound emitter for type: masque`。公开 `/sub/<token>` 的 Clash 输出包含 masque 字段，sing-box/base64 输出跳过仅 Mihomo 节点。

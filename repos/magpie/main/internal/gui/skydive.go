@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/fonts"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
@@ -75,8 +78,6 @@ const skydivePoll = 25 * time.Second
 var (
 	errSkydiveHere = errors.New("Skydive works in magpie's Mac app only")
 	errSkydiveOff  = errors.New("Skydive is off")
-	// errSkydiveTyped: only ChatGPT's own model hears
-	errSkydiveTyped = errors.New("This model can't hear: type what it should do")
 )
 
 // skydiveDesk is the one session of this app and the window beside it.
@@ -84,6 +85,7 @@ type skydiveDesk struct {
 	available bool
 	make      func() *skydive.Client
 	most      func(skydive.View, bool) time.Duration // skydiveIdle
+	saves     func() string                          // downloads
 
 	mu     sync.Mutex
 	client *skydive.Client
@@ -93,13 +95,14 @@ type skydiveDesk struct {
 	shown  bool      // the window is on the screen
 	typing bool      // and has the keyboard
 	ids    []uint32  // it, as the system numbers it
+	shades []uint32  // and the shadow under it
 	bound  string    // the shortcut in force
 	taken  string    // the one that couldn't be
 	by     [2]string // the model chosen in ChatGPT's place and its name, once found
 }
 
 func newSkydiveDesk(available bool, make func() *skydive.Client) *skydiveDesk {
-	return &skydiveDesk{available: available, make: make, most: skydiveIdle}
+	return &skydiveDesk{available: available, make: make, most: skydiveIdle, saves: downloads}
 }
 
 // theSkydive is the app's.
@@ -111,6 +114,8 @@ func (d *skydiveDesk) session() *skydive.Client {
 	defer d.mu.Unlock()
 	if d.client == nil {
 		d.client = d.make()
+		d.client.Forgets = func() bool { return !gateway.SkydiveRemembers() }
+		d.client.Through, d.client.Loud = skydiveThrough, skydiveLoud
 		if !d.closed {
 			ctx, stop := context.WithCancel(context.Background())
 			d.stop = stop
@@ -197,17 +202,18 @@ func (d *skydiveDesk) keep(ctx context.Context, c *skydive.Client) {
 	}
 }
 
-// window says how the Skydive window is now: its numbers, whether it is on
-// the screen and whether it has the keyboard.
-func (d *skydiveDesk) window(ids []uint32, shown, typing bool) {
+// window says how the Skydive window is now: its numbers, those of what is
+// drawn under it, whether it is on the screen and whether it has the
+// keyboard.
+func (d *skydiveDesk) window(ids, shades []uint32, shown, typing bool) {
 	d.mu.Lock()
-	same := d.shown == shown && d.typing == typing && slices.Equal(d.ids, ids)
+	same := d.shown == shown && d.typing == typing && slices.Equal(d.ids, ids) && slices.Equal(d.shades, shades)
 	came := typing && !d.typing
-	d.shown, d.typing, d.ids = shown, typing, slices.Clone(ids)
+	d.shown, d.typing, d.ids, d.shades = shown, typing, slices.Clone(ids), slices.Clone(shades)
 	c := d.client
 	d.mu.Unlock()
 	if !same && c != nil {
-		_ = c.Do(skydive.Order{Do: "composer", IDs: ids, On: typing})
+		_ = c.Do(skydive.Order{Do: "composer", IDs: ids, Shades: shades, On: typing})
 		c.Touch()
 	}
 	if came {
@@ -237,8 +243,8 @@ func (d *skydiveDesk) unasked() {
 	d.mu.Lock()
 	c := d.client
 	d.mu.Unlock()
-	if c != nil && !c.View().Live() {
-		_ = c.Do(skydive.Order{Do: "end"})
+	if c != nil {
+		_ = c.Do(skydive.Order{Do: "unasked"})
 	}
 }
 
@@ -250,13 +256,12 @@ func (d *skydiveDesk) config(p settings.SkydivePrefs, voice bool) (*skydive.Conf
 	switch {
 	case p.By != "":
 		c.Model = p.By
-		c.Voice = false // it is typed to
 	case p.Model == "fastest":
 		c.Model = skydive.ModelFastest
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	c.Composer = slices.Clone(d.ids)
+	c.Composer, c.Shades = slices.Clone(d.ids), slices.Clone(d.shades)
 	return c, d.typing
 }
 
@@ -336,19 +341,21 @@ func (d *skydiveDesk) do(host skydiver, a skydiveAsk) error {
 		if a.Do != "text" && (a.Do != "voice" || !a.On) {
 			return nil // about a session that is over
 		}
-		if a.Do == "voice" && s.SkydivePrefs.By != "" {
-			return errSkydiveTyped
-		}
 		conf, typing := d.config(s.SkydivePrefs, a.Do == "voice")
 		if err := c.Do(skydive.Order{Do: "start", Config: conf}); err != nil {
 			return err
 		}
-		_ = c.Do(skydive.Order{Do: "composer", IDs: conf.Composer, On: typing})
+		_ = c.Do(skydive.Order{Do: "composer", IDs: conf.Composer, Shades: conf.Shades, On: typing})
 	}
 	// a session just started for voice listens as it is
 	if a.Do != "voice" || live {
 		if err := c.Do(o); err != nil {
 			return err
+		}
+	}
+	if a.Do == "text" && gateway.SkydiveRemembers() {
+		if err := memory.AddTyped(o.Text, time.Now()); err != nil {
+			log.Println("skydive: the words typed aren't kept:", err)
 		}
 	}
 	// The model types into the app in front, not into this window, which a
@@ -404,6 +411,7 @@ func (d *skydiveDesk) choose(host skydiver, p settings.SkydivePrefs) error {
 	}
 	s := settings.Load()
 	was := s.SkydivePrefs
+	p.KnowsAll = p.KnowsAll || p.Display != was.Display
 	if p.Shortcut != was.Shortcut && s.Skydive {
 		if key := skydiveKey(p.Shortcut); key != "" && key == s.PanelShortcut {
 			return errors.New("The quick panel already uses this shortcut")
@@ -427,12 +435,24 @@ func (d *skydiveDesk) choose(host skydiver, p settings.SkydivePrefs) error {
 		if p.Display != was.Display {
 			_ = c.Do(skydive.Order{Do: "display", ID: p.Display})
 		}
-	} else if p != was {
+	} else if was.KnowsAll = p.KnowsAll; p != was {
 		d.unasked()
 	}
 	c.Touch()
 	return nil
 }
+
+// skydiveThrough has the Skydive window let the pointer through to what is
+// under it, or take it again; the Mac app sets it.
+var skydiveThrough = func(on bool) {}
+
+// skydiveLoud has the Skydive window show how loud the user is heard, 0 to 1;
+// the Mac app sets it.
+var skydiveLoud = func(level float64) {}
+
+// skydiveDress has what is behind the Skydive window's page follow the theme
+// the user picks; skydive_darwin.go sets it.
+var skydiveDress = func() {}
 
 // skydiveKeyHeld says the system itself uses the shortcut; the Mac app sets
 // it.
@@ -496,6 +516,42 @@ type skydiveJSON struct {
 	// these among them.
 	Kept     bool `json:"kept,omitempty"`
 	WordsOff bool `json:"wordsOff,omitempty"`
+	// Look is how the user has magpie look, which the window follows while
+	// it is up.
+	Look *skydiveLook `json:"look,omitempty"`
+}
+
+// skydiveLook is what the Skydive window takes of Settings › Appearance. Key
+// changes with the stylesheet that draws the accent and the contrast
+// (lookKey), which the window then reads again.
+type skydiveLook struct {
+	Theme        string      `json:"theme"`
+	Key          string      `json:"key"`
+	Still        bool        `json:"still"`
+	Lang         string      `json:"lang"`
+	UIFont       *fonts.Face `json:"uiFont,omitempty"`
+	FallbackFont string      `json:"fallbackFont,omitempty"`
+}
+
+func lookOf(s settings.Settings) *skydiveLook {
+	return &skydiveLook{Theme: s.Theme, Key: lookKey(s), Still: s.ReduceMotion, Lang: s.Lang, UIFont: s.UIFont, FallbackFont: s.FallbackFont}
+}
+
+// looked tells the window, if it is made, that Settings changed from cur to
+// in: its read waits for something of the session.
+func (d *skydiveDesk) looked(in, cur settings.Settings) {
+	if reflect.DeepEqual(lookOf(in), lookOf(cur)) {
+		return
+	}
+	if in.Theme != cur.Theme {
+		skydiveDress()
+	}
+	d.mu.Lock()
+	c := d.client
+	d.mu.Unlock()
+	if c != nil {
+		c.Touch()
+	}
 }
 
 // skydiveAccount is one of them. ID is what SkydivePrefs.Account keeps;
@@ -563,7 +619,7 @@ func (d *skydiveDesk) state(v skydive.View) skydiveJSON {
 	reads := name != "" && !s.RedactImagesOff && readerNow() != ""
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return skydiveJSON{Available: true, On: s.Skydive, Shown: d.shown, Shortcut: d.bound, Taken: d.taken, Prefs: &s.SkydivePrefs, ByName: name, ReadsPictures: reads, View: &v, Accounts: accounts, Kept: memory.Kept(), WordsOff: gateway.HidesRequestText()}
+	return skydiveJSON{Available: true, On: s.Skydive, Shown: d.shown, Shortcut: d.bound, Taken: d.taken, Prefs: &s.SkydivePrefs, ByName: name, ReadsPictures: reads, View: &v, Accounts: accounts, Kept: memory.Kept(), WordsOff: gateway.HidesRequestText(), Look: lookOf(s)}
 }
 
 // here is the app behind the page's windows, or nil where Skydive doesn't
@@ -616,6 +672,18 @@ func (d *skydiveDesk) routes(mux *http.ServeMux, w Windows) {
 		}
 		writeJSON(rw, map[string]any{"models": skydiveModels()})
 	})
+	// asked as the user goes back through them
+	mux.HandleFunc("GET /api/skydive/typed", func(rw http.ResponseWriter, r *http.Request) {
+		if d.from(w, r) == nil {
+			fail(rw, errSkydiveHere)
+			return
+		}
+		l := []string{}
+		if gateway.SkydiveRemembers() {
+			l = append(l, memory.Typed(time.Now())...)
+		}
+		writeJSON(rw, map[string]any{"typed": l})
+	})
 	ask := func(do func(host skydiver, body []byte) error) http.HandlerFunc {
 		return func(rw http.ResponseWriter, r *http.Request) {
 			host := d.from(w, r)
@@ -662,6 +730,7 @@ func (d *skydiveDesk) routes(mux *http.ServeMux, w Windows) {
 		defer d.unasked()
 		return memory.Forget()
 	}))
+	d.reportRoute(mux, w)
 	mux.HandleFunc("POST /api/skydive/do", ask(func(host skydiver, body []byte) error {
 		var in skydiveAsk
 		if err := json.Unmarshal(body, &in); err != nil {

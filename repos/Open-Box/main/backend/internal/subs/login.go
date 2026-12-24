@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/store"
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 )
 
@@ -34,9 +36,10 @@ import (
 //	         拼 api/v1/client/subscribe,一律加 flag=meta)、套餐名、流量、重置日
 //	iu 请求   20 秒超时、响应体上限 1 MiB、重定向不跟随(manual)
 //
-// 上游 v0.1.462 不保存密码(会话 30 分钟过期后要手动重新登录)。上游 v0.1.500 的前端多了
+// 上游 v0.1.462 不保存密码(会话 30 分钟过期后要手动重新登录)。v0.1.500 起多了
 // hasSavedPassword 字段,定期更新要能自动登录(面板文案 subscriptionLoginAutoUpdateNeedPassword:
-// 「以便本地加密保存用于自动登录刷新订阅链接」),所以这里把密码用 AES-256-GCM 加密存进会话。
+// 「以便本地加密保存用于自动登录刷新订阅链接」);526 只在保存订阅且开启定期更新时把
+// pending 的内存密码用 AES-256-GCM 封存进会话,列表接口按当前会话现算 hasSavedPassword。
 
 const (
 	loginKeyPrefix = "openbox/subscription-login/"
@@ -59,15 +62,15 @@ const (
 )
 
 // DefaultLoginUA 是登录请求的默认 User-Agent(上游 Ap[0])。
-const DefaultLoginUA = "clash-verge/v2.0.0"
+const DefaultLoginUA = "clash.meta/1.19.20"
 
 // LoginUAs 是登录表单里 UA 的候选(上游 Ap),面板的占位符按这个来。
 var LoginUAs = []string{
-	"clash-verge/v2.0.0",
-	"ClashMetaForAndroid/2.11.0",
-	"mihomo/1.19.0",
-	"clash-verge-rev/2.3.0",
-	"sing-box/1.14.0",
+	"clash.meta/1.19.20",
+	"clash-verge/v2.4.5",
+	"ClashMetaForAndroid/2.11.14",
+	"mihomo/1.19.20",
+	"sing-box/1.14.4",
 	"Open-Box/1.0",
 }
 
@@ -78,13 +81,16 @@ type Account struct {
 	UserAgent string `json:"userAgent"`
 	Username  string `json:"username"`
 	// APIOrigin 是自动识别出来的 API 地址的源(上游 apiOrigin);没识别出来就没有这个字段。
-	APIOrigin        string `json:"apiOrigin,omitempty"`
-	PlanName         string `json:"planName"`
-	ResetAt          *int64 `json:"resetAt"`
-	ResetDays        *int64 `json:"resetDays"`
-	ResetKnown       bool   `json:"resetKnown"`
-	ExpiryKnown      bool   `json:"expiryKnown"`
-	HasSavedPassword bool   `json:"hasSavedPassword,omitempty"`
+	APIOrigin   string `json:"apiOrigin,omitempty"`
+	PlanName    string `json:"planName"`
+	ResetAt     *int64 `json:"resetAt"`
+	ResetDays   *int64 `json:"resetDays"`
+	ResetKnown  bool   `json:"resetKnown"`
+	ExpiryKnown bool   `json:"expiryKnown"`
+	At          int64  `json:"at,omitempty"`
+	// HasSavedPassword 只在订阅列表响应里按当前会话是否存有密码密文现算;
+	// 登录/预览响应与存储的记录里不带这个字段。
+	HasSavedPassword bool `json:"hasSavedPassword,omitempty"`
 }
 
 // LoginInput 是登录表单(上游 CS 的 t)。
@@ -93,6 +99,10 @@ type LoginInput struct {
 	UserAgent string
 	Username  string
 	Password  string
+	// DirectWebsite / DirectSubscription / ProxyOutbound 是登录时随表单带的直连与代理出口设置。
+	DirectWebsite      *bool
+	DirectSubscription *bool
+	ProxyOutbound      string
 }
 
 // LoginResult 是登录成功的结果:预览本身 + loginId + 账号(上游 a.post("/login") 的响应)。
@@ -126,6 +136,13 @@ var ErrNoLoginSession = errors.New("请先登录并获取订阅信息")
 // ErrSiteAuthExpired 是站点说凭据失效了(上游 iu 的 401 / 403)。
 var ErrSiteAuthExpired = errors.New("站点登录已失效,请在登录页重新登录")
 
+// autoLoginError 标记「自动重新登录」这一步失败(区别于会话不存在/站点接口本身报错),
+// 刷新降级时据此选 526 的「自动登录失败」/「站点登录刷新失败」文案。
+type autoLoginError struct{ err error }
+
+func (e *autoLoginError) Error() string { return e.err.Error() }
+func (e *autoLoginError) Unwrap() error { return e.err }
+
 // IsLoginError 判断是不是登录来源的错误:站点那边的报错、凭据失效、loginId 不认。
 // 上游对这类错误一律回 400(panel/server/index.mjs 里 /login、/preview 的 catch 都是
 // p.status(400)),所以调用方按 400 映射,不按「拉取失败」回 502。
@@ -148,8 +165,13 @@ type loginSession struct {
 	UserAgent     string `json:"userAgent"`
 	Username      string `json:"username"`
 	Authorization string `json:"authorization"`
-	// SealedPassword 是加密后的登录密码;只在用户登录时落盘,定期更新用它自动重新登录。
+	// Password 只在内存 pending 会话里保留明文,等保存订阅且开启定期更新时才加密落盘;
+	// 绝不写入 SQLite 或响应。
+	Password string `json:"-"`
+	// SealedPassword 是加密后的登录密码;定期更新用它自动重新登录。
 	SealedPassword string `json:"sealedPassword,omitempty"`
+	// ProxyOutbound 是保存订阅时写入的代理出口,账号元数据缓存指纹与刷新路径按它区分。
+	ProxyOutbound string `json:"proxyOutbound,omitempty"`
 }
 
 // accountData 是上游 MS 的返回:账号信息、用量、订阅地址。
@@ -166,11 +188,20 @@ type accountData struct {
 type sessionEntry struct {
 	sess    *loginSession
 	expires time.Time
+	pending bool // 登录成功但还没随订阅写入落盘(只在内存里)
 }
 
 type accountEntry struct {
 	data *accountData
 	at   time.Time
+	sig  string
+	rev  uint64
+}
+
+type accountInflight struct {
+	done chan struct{}
+	data *accountData
+	err  error
 }
 
 // loginState 是登录来源的进程内状态(上游的 Nr / Go 两张表)。持久化在 store 里,
@@ -179,6 +210,8 @@ type loginState struct {
 	mu       sync.Mutex
 	sessions map[string]*sessionEntry
 	accounts map[string]*accountEntry
+	revs     map[string]uint64
+	inflight map[string]*accountInflight
 	client   *http.Client
 }
 
@@ -186,6 +219,8 @@ func newLoginState() *loginState {
 	return &loginState{
 		sessions: map[string]*sessionEntry{},
 		accounts: map[string]*accountEntry{},
+		revs:     map[string]uint64{},
+		inflight: map[string]*accountInflight{},
 		client:   &http.Client{Timeout: providerTimeout},
 	}
 }
@@ -210,14 +245,7 @@ func validLoginID(id string) bool { return loginIDRe.MatchString(id) }
 
 // newLoginID 生成登录会话 id。上游用 randomUUID(),前端按 UUID 认(loginId 会被写进
 // account.id,面板拿它判断「还是不是上一次登录的那份」),所以不能用订阅 id 的 16 位十六进制。
-func newLoginID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	h := hex.EncodeToString(b)
-	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
-}
+func newLoginID() string { return newUUID() }
 
 // normalizeLoginURL 对齐上游 dI:没写协议补 https;只收 http / https,不带账号密码;
 // 清掉 query 和 hash;路径去掉结尾的 /api/v1... 再补一个斜杠。
@@ -346,45 +374,51 @@ func (s *Service) Login(ctx context.Context, in LoginInput, name string, rename 
 	if err != nil {
 		return nil, bad("%s", err.Error())
 	}
-	sess := &loginSession{ID: newLoginID(), URL: site, UserAgent: ua, Username: username}
+	st := proxySettings{directWebsite: boolOn(in.DirectWebsite), directSubscription: boolOn(in.DirectSubscription), directNodes: true, proxyOutbound: strings.TrimSpace(in.ProxyOutbound)}
+	if _, verr := s.validateProxyConfig(ctx, st, true, true); verr != nil {
+		return nil, verr
+	}
+	pctx, cleanup, perr := s.openProxy(ctx, st, true, true, "")
+	if perr != nil {
+		return nil, perr
+	}
+	defer cleanup()
+	ctx = pctx
+	sess := &loginSession{ID: newLoginID(), URL: site, UserAgent: ua, Username: username, Password: in.Password, ProxyOutbound: st.proxyOutbound}
 	report(ctx, Progress{Stage: "login", Host: hostOf(site)})
 	data, err := s.loginAndFetch(ctx, sess, in.Password)
 	if err != nil {
 		return nil, err
 	}
-	// 密码加密落盘:定期更新时自动重新登录要用(面板 hasSavedPassword 就是看这个)。
-	if sealed, serr := s.sealPassword(in.Password); serr == nil {
-		sess.SealedPassword = sealed
-		data.Account.HasSavedPassword = true
-	} else if s.log != nil {
-		s.log.Warn("登录密码没能加密保存,定期更新需要重新登录", "error", serr)
-	}
-	if err := s.saveSession(sess); err != nil {
-		return nil, err
-	}
-	s.rememberSession(sess)
-	s.rememberAccount(sess.ID, data)
+	// 526:登录成功先只留在内存 pending 会话里,等创建/更新订阅时再在同一个
+	// SQLite 事务里落盘;没保存订阅就取消或进程重启不会留孤儿凭据。
+	s.rememberSessionWithState(sess, true)
+	s.rememberAccount(sess.ID, sessionSignature(sess), s.sessionRev(sess.ID), data)
 
 	// 直接拿刚解析好的来源做预览(上游 CS 里预览走的是同一份 MS 结果),倍率表随来源一起带上。
-	pv, err := s.previewResolved(ctx, &resolved{
-		urls:    []string{data.URL},
-		entries: []URLEntry{{URL: data.URL, Enabled: true}},
-		ua:      ua,
-		account: data.Account,
-		loginID: sess.ID,
-		rates:   data.Rates,
-	}, name, rename)
+	pvResolved := &resolved{
+		urls:         []string{data.URL},
+		entries:      []URLEntry{{URL: data.URL, Enabled: true}},
+		ua:           ua,
+		account:      data.Account,
+		loginID:      sess.ID,
+		rates:        data.Rates,
+		usage:        cloneUsage(data.Usage),
+		loginSess:    sess,
+		loginPending: true,
+	}
+	pvResolved.setSettings(st)
+	pv, res, usage, err := s.previewResolved(ctx, pvResolved, name, rename)
 	if err != nil {
-		// 登录成了但订阅拉不下来:这份凭据没人用,清掉(上游 catch 里的 m && au(t, m))。
-		if derr := s.dropSession(sess.ID); derr != nil && s.log != nil {
-			s.log.Warn("清理登录凭据失败", "error", derr)
-		}
+		// 登录成了但订阅拉不下来:这份 pending 凭据没人用,清掉内存态。
+		s.forgetSession(sess.ID)
 		return nil, err
 	}
-	pv.Account = data.Account
-	if pv.Usage == nil {
-		pv.Usage = data.Usage
+	if pv.Warning == "" && pvResolved.warning == "" {
+		fp := s.previewFingerprintForLogin(ctx, sess.ID, st)
+		pv.PreviewToken = s.cachePreviewSnapshot(fp, pvResolved, res, usage)
 	}
+	pv.Account = data.Account
 	return &LoginResult{Preview: pv, LoginID: sess.ID, Account: data.Account}, nil
 }
 
@@ -460,7 +494,12 @@ func (s *Service) providerAPI(ctx context.Context, sess *loginSession, path stri
 		req.Header.Set("Authorization", sess.Authorization)
 	}
 	// 上游 redirect: "manual" —— 重定向一律不当成功,让用户填最终地址。
-	client := *s.login.client
+	proxyURL := ProxyURLFromContext(ctx)
+	if proxyURL != nil && isLoopbackHost(endpoint) {
+		proxyURL = nil
+	}
+	base := clientWithProxy(s.login.client, proxyURL)
+	client := *base
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	res, err := client.Do(req)
 	if err != nil {
@@ -526,12 +565,54 @@ func (sess *loginSession) apiBase() string {
 }
 
 // accountInfo 取账号信息与订阅地址(上游 MS)。30 秒内同一个会话只取一次,除非 force。
+// 缓存按会话内容指纹 + 修订号绑定:同一 loginID 重登/换凭据后不能命中旧缓存,
+// 并发旧请求晚到的结果也不能覆盖新会话的缓存。
 func (s *Service) accountInfo(ctx context.Context, sess *loginSession, force bool) (*accountData, error) {
+	sig := sessionSignature(sess)
+	rev := s.sessionRev(sess.ID)
 	if !force {
-		if d := s.cachedAccount(sess.ID); d != nil {
+		if d := s.cachedAccount(sess.ID, sig, rev); d != nil {
 			return d, nil
 		}
+		key := sess.ID + "|" + sig + "|" + strconv.FormatUint(rev, 10)
+		s.login.mu.Lock()
+		if s.login.inflight == nil {
+			s.login.inflight = map[string]*accountInflight{}
+		}
+		if call, ok := s.login.inflight[key]; ok {
+			s.login.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil {
+					return nil, call.err
+				}
+				return call.data, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		call := &accountInflight{done: make(chan struct{})}
+		s.login.inflight[key] = call
+		s.login.mu.Unlock()
+		data, err := s.fetchAccount(ctx, sess)
+		s.login.mu.Lock()
+		delete(s.login.inflight, key)
+		call.data, call.err = data, err
+		close(call.done)
+		s.login.mu.Unlock()
+		if err == nil {
+			s.rememberAccount(sess.ID, sig, rev, data)
+		}
+		return data, err
 	}
+	data, err := s.fetchAccount(ctx, sess)
+	if err == nil {
+		s.rememberAccount(sess.ID, sig, rev, data)
+	}
+	return data, err
+}
+
+func (s *Service) fetchAccount(ctx context.Context, sess *loginSession) (*accountData, error) {
 	subRaw, err := s.providerAPI(ctx, sess, "user/getSubscribe", nil)
 	if err != nil {
 		return nil, err
@@ -564,6 +645,7 @@ func (s *Service) accountInfo(ctx context.Context, sess *loginSession, force boo
 		ResetAt:     tsOrNil(info["next_reset_at"]),
 		ResetDays:   numOrNil(info["reset_day"]),
 		ExpiryKnown: hasKey(info, "expired_at"),
+		At:          s.now().UnixMilli(),
 	}
 	acc.ResetKnown = hasKey(info, "next_reset_at") || hasKey(info, "reset_day")
 	if sess.APIURL != "" {
@@ -571,8 +653,7 @@ func (s *Service) accountInfo(ctx context.Context, sess *loginSession, force boo
 			acc.APIOrigin = u.Scheme + "://" + u.Host
 		}
 	}
-	acc.HasSavedPassword = sess.SealedPassword != ""
-	data := &accountData{
+	return &accountData{
 		Account: acc,
 		Usage: &sub.Usage{
 			Upload:   numOrNil(info["u"]),
@@ -582,9 +663,7 @@ func (s *Service) accountInfo(ctx context.Context, sess *loginSession, force boo
 		},
 		URL:   subURL,
 		Rates: rates,
-	}
-	s.rememberAccount(sess.ID, data)
-	return data, nil
+	}, nil
 }
 
 // parseRates 解析 user/server/fetch 的 data(上游 MS 里 `for (const p of a)`):数组里每项是
@@ -679,7 +758,12 @@ func (s *Service) guessAPIURL(ctx context.Context, site string) string {
 	}
 	req.Header.Set("User-Agent", DefaultLoginUA)
 	req.Header.Set("Accept", "text/html,application/javascript,application/json")
-	client := *s.login.client
+	proxyURL := ProxyURLFromContext(ctx)
+	if proxyURL != nil && isLoopbackHost(site) {
+		proxyURL = nil
+	}
+	base := clientWithProxy(s.login.client, proxyURL)
+	client := *base
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	res, err := client.Do(req)
 	if err != nil {
@@ -739,53 +823,108 @@ func unquote(s string) string {
 
 // session 取登录会话(上游 IS):先看内存里没过期的那份,否则读持久化。
 func (s *Service) session(loginID string) (*loginSession, error) {
+	sess, _, err := s.sessionEntry(loginID)
+	return sess, err
+}
+
+func (s *Service) sessionEntry(loginID string) (*loginSession, bool, error) {
 	if !validLoginID(loginID) {
-		return nil, ErrNoLoginSession
+		return nil, false, ErrNoLoginSession
 	}
+	s.ensureLoginState()
 	s.login.mu.Lock()
 	if e, ok := s.login.sessions[loginID]; ok {
 		if e.expires.After(s.now()) {
-			sess := e.sess
+			sess, pending := e.sess, e.pending
 			s.login.mu.Unlock()
-			return sess, nil
+			return sess, pending, nil
 		}
 		delete(s.login.sessions, loginID)
 	}
 	s.login.mu.Unlock()
 	raw, ok, err := s.st.SettingRaw(loginKeyPrefix + loginID)
 	if err != nil || !ok || raw == "" {
-		return nil, ErrLoginExpired
+		return nil, false, ErrLoginExpired
 	}
 	var sess loginSession
 	if err := json.Unmarshal([]byte(raw), &sess); err != nil || sess.Authorization == "" || sess.ID != loginID {
-		return nil, ErrLoginExpired
+		return nil, false, ErrLoginExpired
 	}
-	return &sess, nil
+	s.rememberSessionWithState(&sess, false)
+	return &sess, false, nil
 }
 
 // loginResolved 把 loginId 换成「订阅地址 + 账号信息」,给预览 / 保存 / 更新用。
-// 会话过期且存了密码时自动重新登录(定期更新靠这条)。
-func (s *Service) loginResolved(ctx context.Context, loginID string) (*resolved, error) {
-	sess, err := s.session(loginID)
+// 普通路径只使用现有会话和 30 秒元数据缓存:站点凭据失效时直接把原错误交回调用方,
+// 不在预览/保存里偷偷重新登录;定期刷新(loginResolvedRefresh)才有自动重登与降级。
+func (s *Service) loginResolved(ctx context.Context, loginID string, st proxySettings) (*resolved, error) {
+	sess, pending, err := s.sessionEntry(loginID)
 	if err != nil {
 		return nil, err
 	}
-	data, err := s.accountInfo(ctx, sess, false)
+	cp := *sess
+	cp.ProxyOutbound = strings.TrimSpace(st.proxyOutbound)
+	data, err := s.accountInfo(ctx, &cp, false)
 	if err != nil {
-		// 凭据失效 / 登录过期:有密码就自动重新登录一次。
-		if !errors.Is(err, ErrLoginExpired) && !isAuthExpired(err) {
-			return nil, err
-		}
-		fresh, rerr := s.relogin(ctx, sess)
-		if rerr != nil {
-			return nil, rerr
-		}
-		data, err = s.accountInfo(ctx, fresh, true)
-		if err != nil {
-			return nil, err
-		}
-		sess = fresh
+		return nil, err
 	}
+	r := resolvedFromLogin(&cp, data, st)
+	r.loginSess = &cp
+	r.loginPending = pending
+	return r, nil
+}
+
+// loginResolvedRefresh 是定期更新/刷新路径的登录解析:
+//   - 30 秒缓存命中时直接复用;
+//   - 缓存过期且本地有加密保存的密码时,先尝试自动重新登录并强制拉一份新账号元数据;
+//   - 自动登录失败则退回现有登录状态重新拉元数据,成功时给出「已降级使用已有登录状态刷新」告警;
+//   - 现有登录状态也失效时把自动登录错误交给上层,由上层降级用上次订阅链接。
+func (s *Service) loginResolvedRefresh(ctx context.Context, loginID string, st proxySettings) (*resolved, error) {
+	sess, pending, err := s.sessionEntry(loginID)
+	if err != nil {
+		return nil, err
+	}
+	cp := *sess
+	cp.ProxyOutbound = strings.TrimSpace(st.proxyOutbound)
+	if data := s.cachedAccount(cp.ID, sessionSignature(&cp), s.sessionRev(cp.ID)); data != nil {
+		r := resolvedFromLogin(&cp, data, st)
+		r.loginSess, r.loginPending = &cp, pending
+		return r, nil
+	}
+	var autoErr error
+	if cp.SealedPassword != "" {
+		fresh, rerr := s.relogin(ctx, &cp)
+		if rerr == nil {
+			fresh.ProxyOutbound = strings.TrimSpace(st.proxyOutbound)
+			data, derr := s.accountInfo(ctx, fresh, true)
+			if derr != nil {
+				return nil, derr
+			}
+			r := resolvedFromLogin(fresh, data, st)
+			r.loginSess = fresh
+			r.loginChanged = true
+			r.loginPending = pending
+			return r, nil
+		}
+		autoErr = rerr
+	}
+	data, derr := s.accountInfo(ctx, &cp, true)
+	if derr == nil {
+		r := resolvedFromLogin(&cp, data, st)
+		if autoErr != nil {
+			r.warning = fmt.Sprintf("自动登录失败（%s），已降级使用已有登录状态刷新", autoErr.Error())
+		}
+		r.loginSess = &cp
+		r.loginPending = pending
+		return r, nil
+	}
+	if autoErr != nil {
+		return nil, &autoLoginError{err: autoErr}
+	}
+	return nil, derr
+}
+
+func resolvedFromLogin(sess *loginSession, data *accountData, st proxySettings) *resolved {
 	ua := sess.UserAgent
 	if ua == "" {
 		ua = DefaultLoginUA
@@ -797,12 +936,43 @@ func (s *Service) loginResolved(ctx context.Context, loginID string) (*resolved,
 		account: data.Account,
 		loginID: sess.ID,
 		rates:   data.Rates,
+		usage:   cloneUsage(data.Usage),
 	}
-	return r, nil
+	r.setSettings(st)
+	return r
 }
 
-func isAuthExpired(err error) bool {
-	return errors.Is(err, ErrSiteAuthExpired)
+func cloneUsage(u *sub.Usage) *sub.Usage {
+	if u == nil {
+		return nil
+	}
+	c := *u
+	return &c
+}
+
+// hasSavedLoginPassword 给订阅列表的 account.hasSavedPassword 用:只有会话里已经有
+// 加密保存的密码时为 true;pending 明文密码不算(尚未随保存事务封存)。
+func (s *Service) hasSavedLoginPassword(loginID string) bool {
+	if !validLoginID(loginID) {
+		return false
+	}
+	s.ensureLoginState()
+	s.login.mu.Lock()
+	if e, ok := s.login.sessions[loginID]; ok && e != nil && e.sess != nil {
+		saved := e.sess.SealedPassword != ""
+		s.login.mu.Unlock()
+		return saved
+	}
+	s.login.mu.Unlock()
+	raw, ok, err := s.st.SettingRaw(loginKeyPrefix + loginID)
+	if err != nil || !ok || raw == "" {
+		return false
+	}
+	var sess loginSession
+	if err := json.Unmarshal([]byte(raw), &sess); err != nil {
+		return false
+	}
+	return sess.SealedPassword != ""
 }
 
 // relogin 用加密保存的密码重新登录,换一份新凭据(上游 v0.1.500 的定期更新行为)。
@@ -821,15 +991,50 @@ func (s *Service) relogin(ctx context.Context, sess *loginSession) (*loginSessio
 		return nil, err
 	}
 	next.Authorization = auth
-	if err := s.saveSession(&next); err != nil {
-		return nil, err
-	}
-	s.rememberSession(&next)
-	s.forgetAccount(next.ID)
 	return &next, nil
 }
 
+func (s *Service) ensureLoginState() *loginState {
+	if s.login == nil {
+		s.login = newLoginState()
+	}
+	return s.login
+}
+
+// sessionSignature 把会话里所有影响账号/订阅元数据的凭据字段拼成指纹。同一 loginID
+// 换了 URL / API 地址 / UA / 用户名 / 凭据 / 密码密文后指纹就变了,旧缓存不会被串用。
+func sessionSignature(sess *loginSession) string {
+	if sess == nil {
+		return ""
+	}
+	h := sha256.New()
+	for _, part := range []string{sess.ID, sess.URL, sess.APIURL, sess.UserAgent, sess.Username, sess.Authorization, sess.SealedPassword, sess.ProxyOutbound} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func (s *Service) sessionRev(id string) uint64 {
+	s.ensureLoginState()
+	s.login.mu.Lock()
+	defer s.login.mu.Unlock()
+	return s.login.revs[id]
+}
+
+func (s *Service) bumpSessionRevLocked(id string) {
+	if s.login.revs == nil {
+		s.login.revs = map[string]uint64{}
+	}
+	s.login.revs[id]++
+}
+
 func (s *Service) rememberSession(sess *loginSession) {
+	s.rememberSessionWithState(sess, false)
+}
+
+func (s *Service) rememberSessionWithState(sess *loginSession, pending bool) {
+	s.ensureLoginState()
 	s.login.mu.Lock()
 	defer s.login.mu.Unlock()
 	now := s.now()
@@ -844,65 +1049,114 @@ func (s *Service) rememberSession(sess *loginSession) {
 			break
 		}
 	}
-	s.login.sessions[sess.ID] = &sessionEntry{sess: sess, expires: now.Add(loginTTL)}
+	s.login.sessions[sess.ID] = &sessionEntry{sess: sess, expires: now.Add(loginTTL), pending: pending}
 }
 
-func (s *Service) cachedAccount(id string) *accountData {
+// sameLoginCredentialsExceptSecret 判断两个会话除了密码明/密文状态之外是否完全一样。
+// 登录 pending 保存时把明文密码封存进会话、清掉明文,这不是换了账号凭据,不应把
+// 30 秒账号元数据缓存清掉;真正的重登会改 Authorization,仍按凭据变更处理。
+func sameLoginCredentialsExceptSecret(a, b *loginSession) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.ID == b.ID && a.URL == b.URL && a.APIURL == b.APIURL &&
+		a.UserAgent == b.UserAgent && a.Username == b.Username && a.Authorization == b.Authorization &&
+		a.ProxyOutbound == b.ProxyOutbound
+}
+
+// installSessionInMemory 更新内存会话;若会话内容(签名)变了就推进修订号并丢掉旧账号缓存,
+// 让并发在途的旧请求无法把上一份凭据的元数据写回来。只发生 pending→已保存的密码封存
+// 变化时保留缓存,并把缓存签名改到新会话上。
+func (s *Service) installSessionInMemory(sess *loginSession, pending bool) {
+	s.ensureLoginState()
+	s.login.mu.Lock()
+	defer s.login.mu.Unlock()
+	id := sess.ID
+	var prevSess *loginSession
+	if prev, ok := s.login.sessions[id]; ok && prev != nil {
+		prevSess = prev.sess
+	}
+	prevSig := ""
+	if prevSess != nil {
+		prevSig = sessionSignature(prevSess)
+	}
+	newSig := sessionSignature(sess)
+	if prevSig != "" && prevSig != newSig {
+		if sameLoginCredentialsExceptSecret(prevSess, sess) {
+			if e, ok := s.login.accounts[id]; ok && e != nil && e.sig == prevSig && e.rev == s.login.revs[id] {
+				e.sig = newSig
+			}
+		} else {
+			s.bumpSessionRevLocked(id)
+			delete(s.login.accounts, id)
+		}
+	}
+	now := s.now()
+	for sid, e := range s.login.sessions {
+		if !e.expires.After(now) {
+			delete(s.login.sessions, sid)
+		}
+	}
+	s.login.sessions[id] = &sessionEntry{sess: sess, expires: now.Add(loginTTL), pending: pending}
+}
+
+func (s *Service) cachedAccount(id, sig string, rev uint64) *accountData {
+	s.ensureLoginState()
 	s.login.mu.Lock()
 	defer s.login.mu.Unlock()
 	e, ok := s.login.accounts[id]
-	if !ok || s.now().Sub(e.at) >= accountCacheTTL {
+	if !ok || e.sig != sig || e.rev != rev || s.now().Sub(e.at) >= accountCacheTTL {
 		return nil
 	}
 	return e.data
 }
 
-func (s *Service) rememberAccount(id string, data *accountData) {
+func (s *Service) rememberAccount(id, sig string, rev uint64, data *accountData) {
+	s.ensureLoginState()
 	s.login.mu.Lock()
 	defer s.login.mu.Unlock()
+	// 晚到的旧请求结果不能覆盖已更新/已删除会话的缓存。
+	if s.login.revs[id] != rev {
+		return
+	}
 	for len(s.login.accounts) >= maxAccountCache {
 		for k := range s.login.accounts {
 			delete(s.login.accounts, k)
 			break
 		}
 	}
-	s.login.accounts[id] = &accountEntry{data: data, at: s.now()}
+	s.login.accounts[id] = &accountEntry{data: data, at: s.now(), sig: sig, rev: rev}
 }
 
 func (s *Service) forgetAccount(id string) {
+	s.ensureLoginState()
 	s.login.mu.Lock()
 	defer s.login.mu.Unlock()
 	delete(s.login.accounts, id)
 }
 
-func (s *Service) saveSession(sess *loginSession) error {
-	raw, err := json.Marshal(sess)
-	if err != nil {
-		return err
-	}
-	return s.st.PutSettingRaw(loginKeyPrefix+sess.ID, string(raw))
-}
-
-// forgetSession 只清掉内存里的登录会话与账号缓存。
+// forgetSession 清掉内存里的登录会话、账号缓存与降级用的旧元数据。
 func (s *Service) forgetSession(loginID string) {
 	if !validLoginID(loginID) {
 		return
 	}
+	s.ensureLoginState()
 	s.login.mu.Lock()
 	delete(s.login.sessions, loginID)
 	delete(s.login.accounts, loginID)
+	s.bumpSessionRevLocked(loginID)
 	s.login.mu.Unlock()
 }
 
-// dropSession 删掉登录凭据(订阅被删时用,上游 au);写库失败返回错误,不再静默丢弃。
+// dropSession 删掉登录凭据(兼容旧路径);先删存储再清内存,删失败时内存不被提前清空。
 func (s *Service) dropSession(loginID string) error {
 	if !validLoginID(loginID) {
 		return nil
 	}
-	s.forgetSession(loginID)
 	if err := s.st.DeleteSettingRaw(loginKeyPrefix + loginID); err != nil {
 		return fmt.Errorf("删除登录凭据失败: %w", err)
 	}
+	s.forgetSession(loginID)
 	return nil
 }
 
@@ -927,12 +1181,29 @@ func (s *Service) loginKey() ([]byte, error) {
 	return k, nil
 }
 
-// sealPassword 用 AES-256-GCM 把登录密码加密成 base64(iv || 密文 || tag)。
-func (s *Service) sealPassword(plain string) (string, error) {
-	key, err := s.loginKey()
+// loginKeyTx 是事务内版本的密钥读取/创建:保存订阅的事务已持有写锁,不能在事务里再
+// 走 Store.SettingRaw/PutSettingRaw(会被写门挡住)。密钥也在同一事务里提交/回滚。
+func (s *Service) loginKeyTx(tx *store.Tx) ([]byte, error) {
+	raw, ok, err := tx.SettingRaw(loginSecretKey)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
+	if ok && raw != "" {
+		if k, derr := base64.StdEncoding.DecodeString(raw); derr == nil && len(k) == 32 {
+			return k, nil
+		}
+	}
+	k := make([]byte, 32)
+	if _, err := rand.Read(k); err != nil {
+		return nil, err
+	}
+	if err := tx.PutSettingRaw(loginSecretKey, base64.StdEncoding.EncodeToString(k)); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+func sealPasswordWithKey(key []byte, plain string) (string, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
@@ -947,6 +1218,15 @@ func (s *Service) sealPassword(plain string) (string, error) {
 	}
 	sealed := gcm.Seal(iv, iv, []byte(plain), nil)
 	return base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// sealPassword 用 AES-256-GCM 把登录密码加密成 base64(iv || 密文 || tag)。
+func (s *Service) sealPassword(plain string) (string, error) {
+	key, err := s.loginKey()
+	if err != nil {
+		return "", err
+	}
+	return sealPasswordWithKey(key, plain)
 }
 
 func (s *Service) openPassword(sealed string) (string, error) {

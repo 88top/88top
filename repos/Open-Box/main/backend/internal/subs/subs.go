@@ -89,6 +89,8 @@ type Record struct {
 	DirectWebsite      *bool `json:"directWebsite,omitempty"`
 	DirectSubscription *bool `json:"directSubscription,omitempty"`
 	DirectNodes        *bool `json:"directNodes,omitempty"`
+	// ProxyOutbound 是关闭官网直连或订阅链接直连时面板后台拉取/登录以及内核路由使用的代理出口名。
+	ProxyOutbound string `json:"proxyOutbound,omitempty"`
 	// KernelStale 是「本订阅有多少节点还没进已部署的内核配置」(上游 v0.1.499 的
 	// 「订阅节点尚未同步到内核」提示用)。不落盘,只在列表接口的响应里现算现给,
 	// 不进存储也不进 client bundle 的 source.subscriptions。
@@ -207,7 +209,11 @@ type Service struct {
 	recsDigest  string
 	nodesDigest string
 	revInit     bool
-	vet         Vetter // 内核节点校验;nil 表示不校验(测试/核心不可用)
+	vet         Vetter        // 内核节点校验;nil 表示不校验(测试/核心不可用)
+	proxy       *ProxySupport // 订阅代理出口校验与临时代理;nil 表示未装配(测试/核心不可用)
+
+	cacheMu      sync.Mutex
+	previewCache *previewSnapshotCache
 }
 
 // NodeRejection 是内核校验不认的节点及原因。
@@ -279,7 +285,13 @@ func (s *Service) vetApplied(ctx context.Context, ap *Applied) []sub.Skipped {
 func New(st *store.Store, fetch Fetcher) *Service {
 	if fetch == nil {
 		client := sub.NewClient()
-		fetch = func(ctx context.Context, u, ua string) (*sub.Fetched, error) { return sub.Fetch(ctx, client, u, ua) }
+		fetch = func(ctx context.Context, u, ua string) (*sub.Fetched, error) {
+			proxyURL := ProxyURLFromContext(ctx)
+			if proxyURL != nil && isLoopbackHost(u) {
+				proxyURL = nil
+			}
+			return sub.Fetch(ctx, clientWithProxy(client, proxyURL), u, ua)
+		}
 	}
 	return &Service{st: st, fetch: fetch, now: time.Now, login: newLoginState(), log: slog.Default()}
 }
@@ -292,6 +304,11 @@ type Source struct {
 	Content    string
 	UserAgent  string
 	LoginID    string
+	// DirectWebsite / DirectSubscription / DirectNodes / ProxyOutbound 是预览/拉取时的直连与代理出口设置。
+	DirectWebsite      *bool
+	DirectSubscription *bool
+	DirectNodes        *bool
+	ProxyOutbound      string
 }
 
 // URLEntry 是一条订阅链接和它的开关;停用的链接保留在列表里,但不拉取。
@@ -311,6 +328,19 @@ type resolved struct {
 	// rates 是站点给的节点倍率表(name → 倍率),只有登录来源有值(user/server/fetch);
 	// 拉下来的节点按原名对上它,面板在原名称后面显示「2×」。链接订阅没有这张表。
 	rates map[string]*int64
+	// usage 是登录来源账号接口给的用量;订阅响应头没带用量时用它兜底并随记录保存。
+	usage *sub.Usage
+	// 登录来源解析时带回的会话变化与降级告警:写入路径把它放进同一事务,
+	// 只读预览路径由 finishReadResolved 处理。
+	loginSess    *loginSession
+	loginChanged bool
+	loginPending bool
+	warning      string
+	// 直连开关与代理出口:预览/保存/刷新时按这份设置决定要不要经代理出口拉取。
+	directWebsite      bool
+	directSubscription bool
+	directNodes        bool
+	proxyOutbound      string
 }
 
 // resolveSource 把来源规整成能拉取的形态。只有 loginId 时走登录来源:凭据在服务端,
@@ -318,13 +348,19 @@ type resolved struct {
 // 与上游 normalizeSource 的判断一致。
 func (s *Service) resolveSource(ctx context.Context, src Source) (*resolved, error) {
 	if src.LoginID != "" && src.URL == "" && len(src.URLs) == 0 && len(src.URLEntries) == 0 && strings.TrimSpace(src.Content) == "" {
-		return s.loginResolved(ctx, src.LoginID)
+		r, err := s.loginResolved(ctx, src.LoginID, settingsFromSource(src))
+		if err != nil {
+			return nil, err
+		}
+		r.setSettings(settingsFromSource(src))
+		return r, nil
 	}
 	return normalizeSource(src)
 }
 
 func normalizeSource(s Source) (*resolved, error) {
 	r := &resolved{ua: strings.TrimSpace(s.UserAgent)}
+	r.setSettings(settingsFromSource(s))
 	if len(r.ua) > 200 {
 		return nil, bad("User-Agent 太长")
 	}
@@ -672,6 +708,24 @@ func (s *Service) List(ctx context.Context) ([]Record, error) {
 	if recs == nil {
 		recs = []Record{}
 	}
+	// 526:列表里的 account.hasSavedPassword 按当前是否真有加密保存的密码现算;
+	// Login / Preview 的 account 不带这个字段,存储里的账号信息也不落这个字段。
+	for i := range recs {
+		id := recs[i].loginIDOf()
+		if id == "" || recs[i].Account == nil {
+			continue
+		}
+		cp := make(map[string]any, len(recs[i].Account)+1)
+		for k, v := range recs[i].Account {
+			cp[k] = v
+		}
+		if s.hasSavedLoginPassword(id) {
+			cp["hasSavedPassword"] = true
+		} else {
+			delete(cp, "hasSavedPassword")
+		}
+		recs[i].Account = cp
+	}
 	return recs, nil
 }
 
@@ -699,11 +753,10 @@ func (s *Service) PoolNodes(ctx context.Context) ([]sub.Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := []sub.Node{}
-	for _, r := range recs {
-		if r.Enabled {
-			out = append(out, nodes[r.ID]...)
-		}
+	active := s.activePoolNodes(recs, nodes)
+	out := make([]sub.Node, 0, len(active))
+	for _, cn := range active {
+		out = append(out, cn.Node)
 	}
 	return out, nil
 }
@@ -716,7 +769,82 @@ type CatalogNode struct {
 	Node             sub.Node
 }
 
-// Catalog 返回全部订阅(含停用的)和已启用订阅的节点,按订阅顺序。
+// activePoolNodes 返回当前活跃节点池,对齐上游 526 kernel.ActiveNodes 的边界:
+//   - 跳过 subscriptionId 缺失/空串的节点(空 id 在 loadNodesWith 里归到 "" 分组);
+//   - 跳过停用订阅的节点;
+//   - 保留 subscriptionId 非空但已找不到对应订阅记录的孤立节点(不丢数据);
+//   - 顺序按订阅记录顺序,其后按孤立订阅原出现顺序(nodeOrder)与剩余 id 排序。
+func (s *Service) activePoolNodes(recs []Record, nodes map[string][]sub.Node) []CatalogNode {
+	recByID := make(map[string]*Record, len(recs))
+	disabled := make(map[string]bool, len(recs))
+	for i := range recs {
+		r := &recs[i]
+		if r.ID == "" {
+			continue
+		}
+		if _, ok := recByID[r.ID]; !ok {
+			recByID[r.ID] = r
+		}
+		if !r.Enabled {
+			disabled[r.ID] = true
+		}
+	}
+	out := []CatalogNode{}
+	seen := map[string]bool{}
+	add := func(id string, rec *Record) {
+		if id == "" || seen[id] || disabled[id] {
+			return
+		}
+		seen[id] = true
+		for _, n := range nodes[id] {
+			cn := CatalogNode{SubscriptionID: id, Node: n}
+			if rec != nil {
+				cn.SubscriptionName, cn.BandwidthCheck = rec.Name, rec.BandwidthCheck
+			}
+			out = append(out, cn)
+		}
+	}
+	for i := range recs {
+		r := &recs[i]
+		if r.ID == "" {
+			continue
+		}
+		if !r.Enabled {
+			seen[r.ID] = true
+			continue
+		}
+		add(r.ID, r)
+	}
+	s.orderMu.Lock()
+	order := append([]string(nil), s.nodeOrder...)
+	s.orderMu.Unlock()
+	for _, id := range order {
+		if id == "" {
+			continue
+		}
+		if _, isRec := recByID[id]; isRec {
+			continue
+		}
+		add(id, nil)
+	}
+	rest := make([]string, 0, len(nodes))
+	for id := range nodes {
+		if id == "" || seen[id] {
+			continue
+		}
+		if _, isRec := recByID[id]; isRec {
+			continue
+		}
+		rest = append(rest, id)
+	}
+	sort.Strings(rest)
+	for _, id := range rest {
+		add(id, nil)
+	}
+	return out
+}
+
+// Catalog 返回全部订阅(含停用的)和活跃节点池(启用订阅 + 孤立节点),按订阅顺序。
 func (s *Service) Catalog(ctx context.Context) ([]Record, []CatalogNode, error) {
 	return s.catalogWith(s.st)
 }
@@ -734,25 +862,26 @@ func (s *Service) catalogWith(st store.Backend) ([]Record, []CatalogNode, error)
 	if recs == nil {
 		recs = []Record{}
 	}
-	out := []CatalogNode{}
-	for _, r := range recs {
-		if !r.Enabled {
-			continue
-		}
-		for _, n := range nodes[r.ID] {
-			out = append(out, CatalogNode{SubscriptionID: r.ID, SubscriptionName: r.Name, BandwidthCheck: r.BandwidthCheck, Node: n})
-		}
-	}
-	return recs, out, nil
+	return recs, s.activePoolNodes(recs, nodes), nil
 }
 
 func takenTags(recs []Record, nodes map[string][]sub.Node, exceptID string) map[string]bool {
 	t := map[string]bool{}
+	inRec := make(map[string]bool, len(recs))
 	for _, r := range recs {
+		inRec[r.ID] = true
 		if r.ID == exceptID {
 			continue
 		}
 		for _, n := range nodes[r.ID] {
+			t[n.Tag] = true
+		}
+	}
+	for id, ns := range nodes {
+		if inRec[id] {
+			continue
+		}
+		for _, n := range ns {
 			t[n.Tag] = true
 		}
 	}
@@ -788,6 +917,11 @@ type Preview struct {
 	// 的 detectedNodeDns)。面板拿它预填「订阅 DNS 解析」,用户没动过时才用;原文没有 dns 段
 	// (链接订阅)时为空。字段名对齐上游,但这里的值是「读出来的」,不是联网探测的。
 	DetectedNodeDNS map[string]any `json:"detectedNodeDns,omitempty"`
+	// Warning 是登录来源降级刷新等不改结果但需要提示的信息(526 降级文案)。
+	Warning string `json:"warning,omitempty"`
+	// PreviewToken 是预览快照的一次性复用凭证(上游 512):保存 / 再次预览同来源同设置时带上，
+	// 后端命中快照就不再拉一次订阅；不落盘，也不出现在订阅列表里。
+	PreviewToken string `json:"previewToken,omitempty"`
 }
 
 func names(list []string) []map[string]any {
@@ -814,6 +948,39 @@ func summaries(nodes []sub.Node) []NodeSummary {
 // 模板名。main 早先拿全库节点名当占用,「修改订阅」里每个名字都会变成「名字 2」——那是保存时
 // 的规则,不该显示在这里。真正的重名处理仍在保存路径(apply 的 taken)。
 func (s *Service) Preview(ctx context.Context, src Source, name string, rename map[string]any) (*Preview, error) {
+	return s.PreviewWithToken(ctx, src, name, rename, "")
+}
+
+// PreviewWithToken 是带预览快照 token 的 Preview(上游 512):来源、直连/代理出口、启用前缀时
+// 的名称与改名规则都没变时直接复用快照，不再拉一次订阅；token 无效时照常拉取并签发新 token。
+func (s *Service) PreviewWithToken(ctx context.Context, src Source, name string, rename map[string]any, previewToken string) (*Preview, error) {
+	st := settingsFromSource(src)
+	hasWebsite, hasURL := sourceHasWebsite(src), sourceHasURL(src)
+	proxyName, err := s.validateProxyConfig(ctx, st, hasWebsite, hasURL)
+	if err != nil {
+		return nil, err
+	}
+	st.proxyOutbound = proxyName
+	src.ProxyOutbound = proxyName
+	fp := s.previewFingerprint(ctx, src)
+	if snap := s.peekPreviewSnapshot(fp, previewToken); snap != nil {
+		r := cloneResolved(snap.resolved)
+		r.setSettings(st)
+		pv, err := s.previewFromResult(ctx, r, snap.result, snap.usage, name, rename)
+		if err != nil {
+			return nil, err
+		}
+		if pv.Warning == "" && r.warning == "" {
+			pv.PreviewToken = s.cachePreviewSnapshot(fp, r, snap.result, snap.usage)
+		}
+		return pv, nil
+	}
+	pctx, cleanup, err := s.openProxy(ctx, st, hasWebsite, hasURL, "")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	ctx = pctx
 	if src.LoginID != "" {
 		report(ctx, Progress{Stage: "login", Host: hostOf(src.URL)})
 	}
@@ -821,15 +988,34 @@ func (s *Service) Preview(ctx context.Context, src Source, name string, rename m
 	if err != nil {
 		return nil, err
 	}
-	return s.previewResolved(ctx, r, name, rename)
+	if err := s.finishReadResolved(ctx, r); err != nil {
+		return nil, err
+	}
+	pv, res, usage, err := s.previewResolved(ctx, r, name, rename)
+	if err != nil {
+		return nil, err
+	}
+	if pv.Warning == "" && r.warning == "" {
+		pv.PreviewToken = s.cachePreviewSnapshot(fp, r, res, usage)
+	}
+	return pv, nil
 }
 
 // previewResolved 是 Preview 的内核:来源已经解析好时直接用它(登录成功后紧接着的那次预览
-// 就是这么来的,省掉一次重复的账号接口调用,也能把倍率表一起带上)。
-func (s *Service) previewResolved(ctx context.Context, r *resolved, name string, rename map[string]any) (*Preview, error) {
+// 就是这么来的,省掉一次重复的账号接口调用,也能把倍率表一起带上)。同时返回原始解析结果与
+// 用量，供预览快照缓存后续复用时跳过拉取。
+func (s *Service) previewResolved(ctx context.Context, r *resolved, name string, rename map[string]any) (*Preview, *sub.Result, *sub.Usage, error) {
 	res, usage, err := s.load(ctx, r)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
+	}
+	pv, err := s.previewFromResult(ctx, r, res, usage, name, rename)
+	return pv, res, usage, err
+}
+
+func (s *Service) previewFromResult(ctx context.Context, r *resolved, res *sub.Result, usage *sub.Usage, name string, rename map[string]any) (*Preview, error) {
+	if usage == nil && r.usage != nil {
+		usage = cloneUsage(r.usage)
 	}
 	ap := apply(res.Nodes, parseRenameOpts(rename), name, nil)
 	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
@@ -844,14 +1030,24 @@ func (s *Service) previewResolved(ctx context.Context, r *resolved, name string,
 		Format: res.Format, Nodes: summaries(ap.Nodes), Skipped: skipped,
 		Excluded: names(ap.Excluded), Disabled: names(ap.Disabled), Preview: ap.Preview,
 		Groups: groupNodesByRegion(ap.Nodes, ""), Usage: usage, Account: r.account,
-		DetectedNodeDNS: DetectNodeDNS(res.DNSHints),
+		DetectedNodeDNS: DetectNodeDNS(res.DNSHints), Warning: r.warning,
 	}, nil
 }
 
 // PreviewNodes 做与 Preview 相同的拉取、解析、改名过滤,但返回完整的节点(给测速用,不落盘)。
 func (s *Service) PreviewNodes(ctx context.Context, src Source, name string, rename map[string]any) ([]sub.Node, error) {
+	pctx, cleanup, proxyName, err := s.prepareSourceProxy(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	ctx = pctx
+	src.ProxyOutbound = proxyName
 	r, err := s.resolveSource(ctx, src)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.finishReadResolved(ctx, r); err != nil {
 		return nil, err
 	}
 	res, _, err := s.load(ctx, r)
@@ -914,6 +1110,10 @@ type Input struct {
 	DirectWebsite      *bool
 	DirectSubscription *bool
 	DirectNodes        *bool
+	// ProxyOutbound:nil = 没传;空串 = 清除;非空 = 指定代理出口。
+	ProxyOutbound *string
+	// PreviewToken 是预览响应带回的快照凭证;只在创建 / 更新时用于复用预览结果，不落盘。
+	PreviewToken string
 }
 
 func validateName(n string) (string, error) {
@@ -1150,6 +1350,18 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	if in.UserAgent != nil {
 		src.UserAgent = *in.UserAgent
 	}
+	if in.DirectWebsite != nil {
+		src.DirectWebsite = in.DirectWebsite
+	}
+	if in.DirectSubscription != nil {
+		src.DirectSubscription = in.DirectSubscription
+	}
+	if in.DirectNodes != nil {
+		src.DirectNodes = in.DirectNodes
+	}
+	if in.ProxyOutbound != nil {
+		src.ProxyOutbound = *in.ProxyOutbound
+	}
 	if in.Name == nil {
 		return nil, bad("name is required")
 	}
@@ -1162,12 +1374,34 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 			return nil, err
 		}
 	}
-	if src.LoginID != "" {
-		report(ctx, Progress{Stage: "login", Host: hostOf(src.URL)})
+	st := settingsFromSource(src)
+	hasWebsite, hasURL := sourceHasWebsite(src), sourceHasURL(src)
+	proxyName, verr := s.validateProxyConfig(ctx, st, hasWebsite, hasURL)
+	if verr != nil {
+		return nil, verr
 	}
-	r, err := s.resolveSource(ctx, src)
-	if err != nil {
-		return nil, err
+	st.proxyOutbound = proxyName
+	src.ProxyOutbound = proxyName
+	fp := s.previewFingerprint(ctx, src)
+	snap := s.peekPreviewSnapshot(fp, in.PreviewToken)
+	var r *resolved
+	if snap != nil {
+		r = cloneResolved(snap.resolved)
+		r.setSettings(st)
+	} else {
+		pctx, cleanup, perr := s.openProxy(ctx, st, hasWebsite, hasURL, "")
+		if perr != nil {
+			return nil, perr
+		}
+		defer cleanup()
+		ctx = pctx
+		if src.LoginID != "" {
+			report(ctx, Progress{Stage: "login", Host: hostOf(src.URL)})
+		}
+		r, err = s.resolveSource(ctx, src)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := validateRename(in.Rename); err != nil {
 		return nil, err
@@ -1180,7 +1414,15 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, usage, err := s.load(ctx, r)
+	reused := snap != nil
+	var res *sub.Result
+	var usage *sub.Usage
+	if reused {
+		res = cloneSubResult(snap.result)
+		usage = cloneUsage(snap.usage)
+	} else {
+		res, usage, err = s.load(ctx, r)
+	}
 	if err != nil {
 		if r.content != "" || len(r.urls) == 0 {
 			return nil, err
@@ -1200,11 +1442,12 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 		if in.BandwidthCheck != nil {
 			rec.BandwidthCheck = *in.BandwidthCheck
 		}
-		rec.DirectWebsite, rec.DirectSubscription, rec.DirectNodes = directFlag(in.DirectWebsite), directFlag(in.DirectSubscription), directFlag(in.DirectNodes)
+		rec.DirectWebsite, rec.DirectSubscription, rec.DirectNodes = directFlag(src.DirectWebsite), directFlag(src.DirectSubscription), directFlag(src.DirectNodes)
+		rec.ProxyOutbound = strings.TrimSpace(r.proxyOutbound)
 		rec.setSource(r)
 		nodes[rec.ID] = []sub.Node{}
 		recs = append(recs, rec)
-		if perr := s.persist(recs, nodes); perr != nil {
+		if perr := s.persistTx(ctx, recs, nodes, persistOptions{session: sessionWriteFromResolved(r)}); perr != nil {
 			return nil, perr
 		}
 		failed := make([]FailedURL, 0, len(r.urls))
@@ -1212,13 +1455,21 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 		for _, u := range r.urls {
 			failed = append(failed, FailedURL{URL: u, Error: curlErr})
 		}
-		return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: 0, Skipped: []sub.Skipped{},
+		warning := "全部订阅地址拉取失败：" + strings.Join(r.urls, "、") + "（" + curlErr + "），订阅已保存为 0 个节点，可稍后刷新"
+		if r.warning != "" {
+			warning = r.warning + "；" + warning
+		}
+		changed := r.proxyOutbound != "" && ((r.directSubscription == false && len(r.urls) > 0) || (r.loginID != "" && r.directWebsite == false))
+		return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: 0, Skipped: []sub.Skipped{}, Changed: changed,
 			Degraded: true, FailedURLs: failed,
-			Warning: "全部订阅地址拉取失败：" + strings.Join(r.urls, "、") + "（" + curlErr + "），订阅已保存为 0 个节点，可稍后刷新"}, nil
+			Warning: warning}, nil
 	}
 	recs, nodes, err := s.loadAll()
 	if err != nil {
 		return nil, err
+	}
+	if usage == nil && r.usage != nil {
+		usage = cloneUsage(r.usage)
 	}
 	ap := apply(res.Nodes, parseRenameOpts(in.Rename), name, takenTags(recs, nodes, ""))
 	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
@@ -1251,16 +1502,20 @@ func (s *Service) Create(ctx context.Context, in Input) (*SaveResult, error) {
 	if in.BandwidthCheck != nil {
 		rec.BandwidthCheck = *in.BandwidthCheck
 	}
-	rec.DirectWebsite, rec.DirectSubscription, rec.DirectNodes = directFlag(in.DirectWebsite), directFlag(in.DirectSubscription), directFlag(in.DirectNodes)
+	rec.DirectWebsite, rec.DirectSubscription, rec.DirectNodes = directFlag(src.DirectWebsite), directFlag(src.DirectSubscription), directFlag(src.DirectNodes)
+	rec.ProxyOutbound = strings.TrimSpace(r.proxyOutbound)
 	rec.setSource(r)
 	nodes[rec.ID] = ap.Nodes
 	recs = append(recs, rec)
 	report(ctx, Progress{Stage: "saving"})
-	if err := s.persist(recs, nodes); err != nil {
+	if err := s.persistTx(ctx, recs, nodes, persistOptions{session: sessionWriteFromResolved(r)}); err != nil {
 		return nil, err
 	}
+	if reused {
+		s.deletePreviewSnapshot(in.PreviewToken)
+	}
 	report(ctx, Progress{Stage: "applying"})
-	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(skipped), Changed: rec.Enabled}, nil
+	return &SaveResult{ID: rec.ID, Name: rec.Name, NodeCount: rec.NodeCount, Skipped: nonNilSkipped(skipped), Changed: rec.Enabled, Warning: r.warning}, nil
 }
 
 func (rec *Record) setSource(r *resolved) {
@@ -1284,7 +1539,9 @@ func accountMap(a *Account) map[string]any {
 	if a == nil {
 		return nil
 	}
-	raw, err := json.Marshal(a)
+	cp := *a
+	cp.HasSavedPassword = false // 只由列表接口按当前会话现算,不固化进记录
+	raw, err := json.Marshal(&cp)
 	if err != nil {
 		return nil
 	}
@@ -1321,6 +1578,7 @@ func (rec *Record) loginIDOf() string {
 
 func (rec *Record) source() *resolved {
 	r := &resolved{content: rec.Content, ua: rec.UserAgent, account: accountFromMap(rec.Account)}
+	r.setSettings(settingsFromRecord(rec))
 	if a := r.account; a != nil {
 		r.loginID = a.ID
 	}
@@ -1424,22 +1682,43 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (*SaveResult,
 		newName = n
 		nameChanged = n != rec.Name
 	}
-	// 慢路径:来源 / UserAgent / 改名选项变化,或带前缀时改名,可能需要网络拉取。
-	needSlow := in.Source != nil || in.UserAgent != nil || in.Rename != nil ||
+	// 慢路径:来源 / UserAgent / 改名选项真的变了,或带前缀时改名,可能需要网络拉取。
+	// 面板保存时总会带 renameOptions;规则没变时不该因此重新拉订阅(一次性订阅会被重复消耗)。
+	renameChanged := in.Rename != nil && !reflect.DeepEqual(rec.Rename, in.Rename)
+	needSlow := in.Source != nil || in.UserAgent != nil || renameChanged ||
 		(nameChanged && parseRenameOpts(rec.Rename).usePrefix)
 	if !needSlow {
 		wasEnabled := rec.Enabled
 		wasDirect := rec.directKey()
+		oldAuto := rec.AutoUpdate
 		if in.Name != nil {
 			rec.Name = newName
 		}
+		if in.Rename != nil {
+			rec.Rename = in.Rename
+		}
 		applyUpdateScalars(&rec, in)
+		proxyName, verr := s.validateProxyConfig(ctx, settingsFromRecord(&rec), recordHasWebsite(&rec), recordHasURL(&rec))
+		if verr != nil {
+			s.mu.Unlock()
+			return nil, verr
+		}
+		rec.ProxyOutbound = proxyName
 		rec.UpdatedAt = s.now().UnixMilli()
 		recs[i] = rec
+		var tokenSnap *previewSnapshot
+		if strings.TrimSpace(in.PreviewToken) != "" {
+			fp := s.previewFingerprint(ctx, updateFingerprintSource(&rec, in, settingsFromRecord(&rec)))
+			tokenSnap = s.peekPreviewSnapshot(fp, in.PreviewToken)
+		}
+		validate := s.loginAutoUpdateGuard(rec, oldAuto, in, nil)
 		report(ctx, Progress{Stage: "saving"})
-		if err := s.persist(recs, nodes); err != nil {
+		if err := s.persistTx(ctx, recs, nodes, persistOptions{validate: validate}); err != nil {
 			s.mu.Unlock()
 			return nil, err
+		}
+		if tokenSnap != nil {
+			s.deletePreviewSnapshot(in.PreviewToken)
 		}
 		s.bumpMod(id)
 		report(ctx, Progress{Stage: "applying"})
@@ -1450,26 +1729,83 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (*SaveResult,
 	recSnap := rec
 	recsSnap := recs
 	nodesSnap := nodes
-	beforeSnap := nodes[id]
+	beforeSnap := append([]sub.Node(nil), nodes[id]...)
 	wasEnabled := rec.Enabled
 	wasDirect := rec.directKey()
 	s.mu.Unlock()
 
+	candSettings := settingsFromRecord(&recSnap)
+	if in.DirectWebsite != nil {
+		candSettings.directWebsite = *in.DirectWebsite
+	}
+	if in.DirectSubscription != nil {
+		candSettings.directSubscription = *in.DirectSubscription
+	}
+	if in.DirectNodes != nil {
+		candSettings.directNodes = *in.DirectNodes
+	}
+	if in.ProxyOutbound != nil {
+		candSettings.proxyOutbound = strings.TrimSpace(*in.ProxyOutbound)
+	}
+	hasWebsite, hasURL := recordHasWebsite(&recSnap), recordHasURL(&recSnap)
+	if in.Source != nil {
+		hasWebsite, hasURL = sourceHasWebsite(*in.Source), sourceHasURL(*in.Source)
+	}
+	proxyName, verr := s.validateProxyConfig(ctx, candSettings, hasWebsite, hasURL)
+	if verr != nil {
+		return nil, verr
+	}
+	candSettings.proxyOutbound = proxyName
+	fp := s.previewFingerprint(ctx, updateFingerprintSource(&recSnap, in, candSettings))
+	snap := s.peekPreviewSnapshot(fp, in.PreviewToken)
 	var resolvedNew *resolved
-	if in.Source != nil || in.UserAgent != nil {
-		src := Source{URLEntries: recSnap.source().entries, Content: recSnap.Content, UserAgent: recSnap.UserAgent}
-		if in.Source != nil {
-			src = *in.Source
-			src.UserAgent = recSnap.UserAgent
+	var preloaded *previewSnapshot
+	if snap != nil {
+		preloaded = snap
+		if in.Source != nil || in.UserAgent != nil || recSnap.loginIDOf() != "" {
+			r := cloneResolved(snap.resolved)
+			r.setSettings(candSettings)
+			resolvedNew = r
 		}
-		if in.UserAgent != nil {
-			src.UserAgent = *in.UserAgent
+	} else {
+		pctx, cleanup, perr := s.openProxy(ctx, candSettings, hasWebsite, hasURL, "")
+		if perr != nil {
+			return nil, perr
 		}
-		r, rerr := s.resolveSource(ctx, src)
-		if rerr != nil {
-			return nil, rerr
+		defer cleanup()
+		ctx = pctx
+		if in.Source != nil || in.UserAgent != nil {
+			src := Source{URLEntries: recSnap.source().entries, Content: recSnap.Content, UserAgent: recSnap.UserAgent}
+			src.DirectWebsite = &candSettings.directWebsite
+			src.DirectSubscription = &candSettings.directSubscription
+			src.DirectNodes = &candSettings.directNodes
+			src.ProxyOutbound = candSettings.proxyOutbound
+			if in.Source != nil {
+				src = *in.Source
+				src.UserAgent = recSnap.UserAgent
+				if in.DirectWebsite != nil {
+					src.DirectWebsite = in.DirectWebsite
+				}
+				if in.DirectSubscription != nil {
+					src.DirectSubscription = in.DirectSubscription
+				}
+				if in.DirectNodes != nil {
+					src.DirectNodes = in.DirectNodes
+				}
+				if in.ProxyOutbound != nil {
+					src.ProxyOutbound = *in.ProxyOutbound
+				}
+			}
+			if in.UserAgent != nil {
+				src.UserAgent = *in.UserAgent
+			}
+			r, rerr := s.resolveSource(ctx, src)
+			if rerr != nil {
+				return nil, rerr
+			}
+			r.setSettings(candSettings)
+			resolvedNew = r
 		}
-		resolvedNew = r
 	}
 	cand := recSnap
 	rebuild := false
@@ -1485,22 +1821,40 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (*SaveResult,
 	}
 	if in.Rename != nil {
 		cand.Rename = in.Rename
-		rebuild = true
+		if renameChanged {
+			rebuild = true
+		}
 	}
 	if nameChanged && parseRenameOpts(cand.Rename).usePrefix {
 		rebuild = true
 	}
 	applyUpdateScalars(&cand, in)
+	cand.ProxyOutbound = proxyName
 	var after []sub.Node
+	var sessionWrite *sessionWrite
+	var warn string
 	var token uint64
 	if rebuild {
 		token = s.beginRefresh(id)
-		after, err = s.rebuild(ctx, &cand, recsSnap, nodesSnap)
-		if err != nil {
-			return nil, err
+		var rerr error
+		after, sessionWrite, warn, rerr = s.rebuild(ctx, &cand, recsSnap, nodesSnap, resolvedNew, preloaded)
+		if rerr != nil {
+			return nil, rerr
 		}
 	} else {
 		after = beforeSnap
+	}
+	if resolvedNew != nil {
+		if sessionWrite == nil {
+			sessionWrite = sessionWriteFromResolved(resolvedNew)
+		}
+		if resolvedNew.warning != "" && !strings.Contains(warn, resolvedNew.warning) {
+			if warn == "" {
+				warn = resolvedNew.warning
+			} else {
+				warn = resolvedNew.warning + "；" + warn
+			}
+		}
 	}
 
 	s.mu.Lock()
@@ -1512,29 +1866,94 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (*SaveResult,
 	if err != nil {
 		return nil, err
 	}
+	oldRecsPool := append([]Record(nil), recs2...)
+	oldNodesPool := map[string][]sub.Node{}
+	for rid, ns := range nodes2 {
+		oldNodesPool[rid] = append([]sub.Node(nil), ns...)
+	}
 	i2 := indexOf(recs2, id)
 	if i2 < 0 {
 		return nil, ErrNotFound
 	}
 	latest := recs2[i2]
 	applyUpdateFieldsToLatest(&latest, in, newName, resolvedNew, &cand, rebuild)
+	latest.ProxyOutbound = proxyName
 	latest.UpdatedAt = s.now().UnixMilli()
 	if rebuild && latest.Usage != nil {
 		latest.Usage.At = latest.UpdatedAt
 	}
 	recs2[i2] = latest
 	if rebuild {
+		if err := s.nameConflict(after, latest.Name, "update"); err != nil {
+			return nil, err
+		}
 		nodes2[id] = after
 	}
+	var renames map[string]string
+	if rebuild {
+		renames = computePoolRenames(oldRecsPool, oldNodesPool, recs2, nodes2)
+	}
+	validate := s.loginAutoUpdateGuard(latest, recSnap.AutoUpdate, in, sessionWrite)
 	report(ctx, Progress{Stage: "saving"})
-	if err := s.persist(recs2, nodes2); err != nil {
+	if err := s.persistTx(ctx, recs2, nodes2, persistOptions{renames: renames, session: sessionWrite, validate: validate}); err != nil {
 		return nil, err
 	}
+	if preloaded != nil {
+		s.deletePreviewSnapshot(in.PreviewToken)
+	}
 	s.bumpMod(id)
+	oldLogin := recSnap.loginIDOf()
+	if oldLogin != "" && oldLogin != latest.loginIDOf() && !loginIDUsedByRecords(recs2, oldLogin) {
+		s.forgetSession(oldLogin)
+	}
 	report(ctx, Progress{Stage: "applying"})
 	changed := latest.Enabled != wasEnabled ||
 		(latest.Enabled && (!reflect.DeepEqual(beforeSnap, after) || latest.directKey() != wasDirect))
-	return &SaveResult{ID: latest.ID, Name: latest.Name, NodeCount: latest.NodeCount, Skipped: nonNilSkipped(latest.Skipped), Changed: changed}, nil
+	return &SaveResult{ID: latest.ID, Name: latest.Name, NodeCount: latest.NodeCount, Skipped: nonNilSkipped(latest.Skipped), Changed: changed, Degraded: warn != "", Warning: warn}, nil
+}
+
+func autoUpdateEnabled(m map[string]any) bool {
+	on, _ := m["enabled"].(bool)
+	return on
+}
+
+func loginIDUsedByRecords(recs []Record, loginID string) bool {
+	if loginID == "" {
+		return false
+	}
+	for i := range recs {
+		if recs[i].loginIDOf() == loginID {
+			return true
+		}
+	}
+	return false
+}
+
+// loginAutoUpdateGuard 对齐 526:登录来源订阅从「没开定期更新」切到开启时,
+// 本地必须已经有加密保存的登录密码;否则自动刷新到点只会失败。校验放在写事务里,
+// 避免和并发删除凭据互相踩。本次同时提交的新会话已带密码密文时不需要再读库。
+func (s *Service) loginAutoUpdateGuard(latest Record, oldAuto map[string]any, in Input, session *sessionWrite) func(*store.Tx) error {
+	if !in.AutoSet || !autoUpdateEnabled(latest.AutoUpdate) || autoUpdateEnabled(oldAuto) {
+		return nil
+	}
+	id := latest.loginIDOf()
+	if !validLoginID(id) {
+		return nil
+	}
+	if session != nil && session.sess != nil && session.sess.ID == id &&
+		(session.sess.SealedPassword != "" || session.sess.Password != "") {
+		return nil
+	}
+	return func(tx *store.Tx) error {
+		ok, err := s.hasSavedLoginPasswordInTx(tx, id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return bad("登录模式启用定期更新需要先填写密码并重新登录，以便本地保存用于自动刷新订阅链接")
+		}
+		return nil
+	}
 }
 
 // applyUpdateScalars 把 Update 输入里直接覆盖的元数据字段写到记录上(不涉及联网)。
@@ -1560,6 +1979,9 @@ func applyUpdateScalars(rec *Record, in Input) {
 	}
 	if in.DirectNodes != nil {
 		rec.DirectNodes = directFlag(in.DirectNodes)
+	}
+	if in.ProxyOutbound != nil {
+		rec.ProxyOutbound = strings.TrimSpace(*in.ProxyOutbound)
 	}
 }
 
@@ -1604,26 +2026,70 @@ func (rec *Record) directKey() string {
 		}
 		return "1"
 	}
-	return on(rec.DirectWebsite) + on(rec.DirectSubscription) + on(rec.DirectNodes) + "|" + strings.Join(rec.source().urls, "\n")
+	return on(rec.DirectWebsite) + on(rec.DirectSubscription) + on(rec.DirectNodes) + "|" + strings.TrimSpace(rec.ProxyOutbound) + "|" + strings.Join(rec.source().urls, "\n")
+}
+
+// loginRefreshFailureKind 按 526 的两种降级告警归类:
+// 自动重新登录失败 -> 自动登录失败;会话缺失或站点账号接口刷新失败 -> 站点登录刷新失败。
+func loginRefreshFailureKind(err error) string {
+	var ale *autoLoginError
+	if errors.As(err, &ale) {
+		return "自动登录失败"
+	}
+	return "站点登录刷新失败"
 }
 
 // rebuild 按记录里保存的来源重新拉取 / 解析 / 改名,更新 rec 的格式、用量、节点数、skipped。
-func (s *Service) rebuild(ctx context.Context, rec *Record, recs []Record, nodes map[string][]sub.Node) ([]sub.Node, error) {
+// 登录来源解析失败时按 526 降级用记录里上次订阅链接继续拉取,并返回告警文案;
+// 登录会话的重登变更作为 sessionWrite 返回,由调用方和订阅写入放进同一个事务提交。
+func (s *Service) rebuild(ctx context.Context, rec *Record, recs []Record, nodes map[string][]sub.Node, override *resolved, preloaded *previewSnapshot) ([]sub.Node, *sessionWrite, string, error) {
 	src := rec.source()
+	var sw *sessionWrite
+	var warn string
+	var loginErr error
 	// 登录来源:订阅地址每次都向站点重新要(token 会变),不能只用记录里的快照。
 	if id := rec.loginIDOf(); id != "" {
 		report(ctx, Progress{Stage: "login"})
-		r, err := s.loginResolved(ctx, id)
-		if err != nil {
-			return nil, err
+		var r *resolved
+		var err error
+		if override != nil && override.loginID == id {
+			r = override
+		} else {
+			r, err = s.loginResolvedRefresh(ctx, id, settingsFromRecord(rec))
 		}
-		src = r
-		rec.setSource(r)
-		rec.UserAgent = r.ua
+		if err != nil {
+			fallback := rec.source()
+			if fallback.content == "" && len(fallback.urls) == 0 {
+				return nil, nil, "", err
+			}
+			loginErr = err
+			warn = fmt.Sprintf("%s（%s），已降级使用上次订阅链接刷新节点", loginRefreshFailureKind(err), err.Error())
+			src = fallback
+		} else {
+			src = r
+			rec.setSource(r)
+			rec.UserAgent = r.ua
+			sw = sessionWriteFromResolved(r)
+			warn = r.warning
+		}
 	}
-	res, usage, err := s.load(ctx, src)
-	if err != nil {
-		return nil, err
+	var res *sub.Result
+	var usage *sub.Usage
+	if preloaded != nil {
+		res = cloneSubResult(preloaded.result)
+		usage = cloneUsage(preloaded.usage)
+	} else {
+		var err error
+		res, usage, err = s.load(ctx, src)
+		if err != nil {
+			if loginErr != nil {
+				return nil, nil, "", fmt.Errorf("%s；降级拉取上次订阅链接也失败:%w", loginErr.Error(), err)
+			}
+			return nil, nil, "", err
+		}
+	}
+	if usage == nil && src.usage != nil {
+		usage = cloneUsage(src.usage)
 	}
 	ap := apply(res.Nodes, parseRenameOpts(rec.Rename), rec.Name, takenTags(recs, nodes, rec.ID))
 	report(ctx, Progress{Stage: "vetting", Nodes: len(ap.Nodes)})
@@ -1633,9 +2099,9 @@ func (s *Service) rebuild(ctx context.Context, rec *Record, recs []Record, nodes
 		if len(dropped) > 0 {
 			rc := *res
 			rc.Skipped = skipped
-			return nil, bad("%s", describeEmpty(&rc))
+			return nil, nil, "", bad("%s", describeEmpty(&rc))
 		}
-		return nil, bad("过滤和禁用之后没有剩下可导入的节点")
+		return nil, nil, "", bad("过滤和禁用之后没有剩下可导入的节点")
 	}
 	rec.Format = res.Format
 	rec.NodeCount = len(ap.Nodes)
@@ -1643,7 +2109,7 @@ func (s *Service) rebuild(ctx context.Context, rec *Record, recs []Record, nodes
 	if usage != nil {
 		rec.Usage = usage
 	}
-	return ap.Nodes, nil
+	return ap.Nodes, sw, warn, nil
 }
 
 // Refresh 重新拉取并只替换这个订阅的节点;renameOptions 传了就一并保存。
@@ -1670,14 +2136,22 @@ func (s *Service) Refresh(ctx context.Context, id string, rename map[string]any)
 		s.mu.Unlock()
 		return nil, bad("这个订阅没有可重新拉取的来源")
 	}
-	before := nodes[id]
+	before := append([]sub.Node(nil), nodes[id]...)
 	modAtStart := s.modSeqOf(id)
+	st := settingsFromRecord(&rec)
+	hasWebsite, hasURL := recordHasWebsite(&rec), recordHasURL(&rec)
 	s.mu.Unlock()
 
 	if rename != nil {
 		rec.Rename = rename
 	}
-	after, err := s.rebuild(ctx, &rec, recs, nodes)
+	pctx, cleanup, perr := s.openProxy(ctx, st, hasWebsite, hasURL, fetchMissingProxyMessage(st, hasWebsite))
+	if perr != nil {
+		return nil, perr
+	}
+	defer cleanup()
+	ctx = pctx
+	after, sessionWrite, warn, err := s.rebuild(ctx, &rec, recs, nodes, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1694,6 +2168,11 @@ func (s *Service) Refresh(ctx context.Context, id string, rename map[string]any)
 	if err != nil {
 		return nil, err
 	}
+	oldRecsPool := append([]Record(nil), recs2...)
+	oldNodesPool := map[string][]sub.Node{}
+	for rid, ns := range nodes2 {
+		oldNodesPool[rid] = append([]sub.Node(nil), ns...)
+	}
 	i2 := indexOf(recs2, id)
 	if i2 < 0 {
 		return nil, ErrNotFound
@@ -1705,8 +2184,20 @@ func (s *Service) Refresh(ctx context.Context, id string, rename map[string]any)
 	latest.Format = rec.Format
 	latest.NodeCount = rec.NodeCount
 	latest.Skipped = rec.Skipped
+	latest.Content = rec.Content
+	latest.URL = rec.URL
+	latest.URLs = append([]string(nil), rec.URLs...)
+	latest.URLEntries = append([]URLEntry(nil), rec.URLEntries...)
+	if rec.Account != nil {
+		cp := make(map[string]any, len(rec.Account))
+		for k, v := range rec.Account {
+			cp[k] = v
+		}
+		latest.Account = cp
+	}
+	latest.UserAgent = rec.UserAgent
 	if rec.Usage != nil {
-		latest.Usage = rec.Usage
+		latest.Usage = cloneUsage(rec.Usage)
 	}
 	if err := s.nameConflict(after, latest.Name, "refresh"); err != nil {
 		return nil, err
@@ -1717,14 +2208,15 @@ func (s *Service) Refresh(ctx context.Context, id string, rename map[string]any)
 	}
 	recs2[i2] = latest
 	nodes2[id] = after
+	renames := computePoolRenames(oldRecsPool, oldNodesPool, recs2, nodes2)
 	report(ctx, Progress{Stage: "saving"})
-	if err := s.persist(recs2, nodes2); err != nil {
+	if err := s.persistTx(ctx, recs2, nodes2, persistOptions{renames: renames, session: sessionWrite}); err != nil {
 		return nil, err
 	}
 	s.bumpMod(id)
 	report(ctx, Progress{Stage: "applying"})
 	return &SaveResult{ID: latest.ID, Name: latest.Name, NodeCount: latest.NodeCount, Skipped: nonNilSkipped(latest.Skipped),
-		Changed: latest.Enabled && !reflect.DeepEqual(before, after)}, nil
+		Changed: latest.Enabled && !reflect.DeepEqual(before, after), Degraded: warn != "", Warning: warn}, nil
 }
 
 // Delete 删除订阅及其节点。

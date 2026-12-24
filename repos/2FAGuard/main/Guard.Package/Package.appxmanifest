@@ -11,8 +11,7 @@
   <Identity
     Name="TimoKssler.2FAGuard"
     Publisher="CN=F9CCA312-A05F-45A0-B7A8-E28C9DA26188"
-	ProcessorArchitecture="x64"
-    Version="1.8.4.0" />
+    Version="1.9.0.0" />
 
   <Properties>
     <DisplayName>2FAGuard</DisplayName>
@@ -33,6 +32,17 @@
 	  <Resource Language="it" />
 	  <Resource Language="zh-cn" />
 	  <Resource Language="zh-tw" />
+	  <Resource Language="el" />
+	  <Resource Language="ar" />
+	  <Resource Language="pt-br" />
+	  <Resource Language="ja" />
+	  <Resource Language="cs" />
+	  <Resource Language="ko" />
+	  <Resource Language="pl" />
+	  <Resource Language="es" />
+	  <Resource Language="sl" />
+	  <Resource Language="tt" />
+	  <Resource Language="et" />
   </Resources>
 
   <Applications>
@@ -59,6 +69,11 @@
 				  Enabled="false"
 				  DisplayName="2FAGuardApp" />
 			</desktop:Extension>
+			<uap:Extension Category="windows.protocol">
+				<uap:Protocol Name="otpauth">
+					<uap:DisplayName>2FAGuard</uap:DisplayName>
+				</uap:Protocol>
+			</uap:Extension>
 		</Extensions>
     </Application>
   </Applications>
