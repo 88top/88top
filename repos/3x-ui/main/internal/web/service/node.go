@@ -26,6 +26,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/netsafe"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/version"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec/nodepb"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/runtime"
@@ -730,6 +731,86 @@ func unmanagedTagPredicate(n *model.Node) func(string) bool {
 	}
 }
 
+// ErrAmbiguousNodeRename stops a poll that cannot tell which of several inbounds was renamed:
+// guessing would merge one inbound's clients into the other's row.
+var ErrAmbiguousNodeRename = errors.New("several inbounds outside the node's selection hold the port of a selected inbound it no longer reports")
+
+// ScopeNodeSnapshot leaves a "selected" node's snapshot with what the master manages there. The
+// stored rows say what the node serves under another tag: the runtime forgets it on a restart.
+func ScopeNodeSnapshot(ctx context.Context, n *model.Node, snap *runtime.TrafficSnapshot) error {
+	if n == nil || snap == nil || n.InboundSyncMode != "selected" {
+		return nil
+	}
+	renamed, err := renamedManagedInboundTags(database.GetDB().WithContext(ctx), n, snap)
+	if err != nil {
+		return err
+	}
+	for _, tag := range renamed {
+		if !slices.Contains(snap.ManagedAliases, tag) {
+			snap.ManagedAliases = append(snap.ManagedAliases, tag)
+		}
+	}
+	FilterNodeSnapshot(n, snap)
+	return nil
+}
+
+// renamedManagedInboundTags lists the node's tags outside the selection that sit on the listener
+// of a selected inbound the node no longer reports under its own tag.
+func renamedManagedInboundTags(db *gorm.DB, n *model.Node, snap *runtime.TrafficSnapshot) ([]string, error) {
+	selected := nodeSelectedTagSet(n)
+	prefix := nodeTagPrefix(&n.Id)
+	reported := make(map[string]struct{}, len(snap.Inbounds)*2)
+	var outside []*model.Inbound
+	for _, ib := range snap.Inbounds {
+		if ib == nil {
+			continue
+		}
+		reported[ib.Tag] = struct{}{}
+		if stripped, found := strings.CutPrefix(ib.Tag, prefix); found {
+			reported[stripped] = struct{}{}
+		} else {
+			reported[prefix+ib.Tag] = struct{}{}
+		}
+		if _, ok := selected[ib.Tag]; !ok {
+			outside = append(outside, ib)
+		}
+	}
+	if len(outside) == 0 {
+		return nil, nil
+	}
+	var managed []model.Inbound
+	if err := db.Model(model.Inbound{}).Select("tag", "port", "protocol", "listen", "origin_node_guid").
+		Where("node_id = ?", n.Id).Find(&managed).Error; err != nil {
+		return nil, err
+	}
+	vacated := make(map[nodeMoveListener]struct{}, len(managed))
+	for i := range managed {
+		row := &managed[i]
+		_, isSelected := selected[row.Tag]
+		_, isReported := reported[row.Tag]
+		// Without an origin the node has never reported the row: what holds its port is not it.
+		if isSelected && !isReported && row.OriginNodeGuid != "" {
+			vacated[nodeMoveListener{row.Port, row.Protocol, strings.TrimSpace(row.Listen)}] = struct{}{}
+		}
+	}
+	onListener := make(map[nodeMoveListener][]string, len(vacated))
+	for _, ib := range outside {
+		key := nodeMoveListener{ib.Port, ib.Protocol, strings.TrimSpace(ib.Listen)}
+		if _, ok := vacated[key]; ok {
+			onListener[key] = append(onListener[key], ib.Tag)
+		}
+	}
+	var renamed []string
+	for _, tags := range onListener {
+		if len(tags) > 1 {
+			return nil, fmt.Errorf("%w: %s", ErrAmbiguousNodeRename, strings.Join(tags, ", "))
+		}
+		renamed = append(renamed, tags[0])
+	}
+	slices.Sort(renamed)
+	return renamed, nil
+}
+
 func FilterNodeSnapshot(n *model.Node, snap *runtime.TrafficSnapshot) {
 	if n == nil || snap == nil || n.InboundSyncMode != "selected" {
 		return
@@ -896,16 +977,65 @@ type NodeUpdateResult struct {
 	Error string `json:"error,omitempty"`
 }
 
+// PanelUpdateMode controls how UpdatePanelsWithOptions picks each target node's update channel.
+type PanelUpdateMode int
+
+const (
+	// PanelUpdateLegacy omits the dev flag so each node follows its saved setting.
+	PanelUpdateLegacy PanelUpdateMode = iota
+	// PanelUpdateExplicitChannel sends an explicit dev=true or dev=false override to every target.
+	PanelUpdateExplicitChannel
+	// PanelUpdatePreserveChannel resolves each node's installed channel from a live status probe.
+	PanelUpdatePreserveChannel
+)
+
+// PanelUpdateOptions configures channel selection for UpdatePanelsWithOptions.
+type PanelUpdateOptions struct {
+	Mode                     PanelUpdateMode
+	Dev                      bool
+	ValidateExplicitReceiver bool
+	ResolveLatest            func(ctx context.Context, channel version.PanelChannel) (string, error)
+}
+
+type channelReleaseMemo struct {
+	once sync.Once
+	ver  string
+	err  error
+}
+
 // UpdatePanels triggers the official self-updater on each given node. Only
 // enabled, online nodes are eligible — an offline node can't be reached, so it
 // is reported as skipped rather than silently dropped.
 func (s *NodeService) UpdatePanels(ids []int, dev bool) ([]NodeUpdateResult, error) {
+	if dev {
+		return s.UpdatePanelsWithOptions(ids, PanelUpdateOptions{Mode: PanelUpdateExplicitChannel, Dev: true})
+	}
+	return s.UpdatePanelsWithOptions(ids, PanelUpdateOptions{Mode: PanelUpdateLegacy})
+}
+
+// beforeVerifiedPanelUpdateRemoteHook is an optional test seam invoked between final read and Remote acquisition.
+var beforeVerifiedPanelUpdateRemoteHook func()
+
+// UpdatePanelsWithOptions triggers remote self-updates with explicit, legacy, or preserved channels.
+func (s *NodeService) UpdatePanelsWithOptions(ids []int, opts PanelUpdateOptions) ([]NodeUpdateResult, error) {
 	mgr := runtime.GetManager()
 	if mgr == nil {
 		return nil, fmt.Errorf("runtime manager unavailable")
 	}
+	var stableMemo channelReleaseMemo
+	resolveStableLatest := func(ctx context.Context) (string, error) {
+		if opts.ResolveLatest == nil {
+			return "", fmt.Errorf("release metadata lookup unavailable")
+		}
+		stableMemo.once.Do(func() {
+			stableMemo.ver, stableMemo.err = opts.ResolveLatest(ctx, version.ChannelStable)
+		})
+		return stableMemo.ver, stableMemo.err
+	}
+
 	results, panics := fanoutInboundResults(ids, nodeFanoutConcurrency, func(i int) NodeUpdateResult {
 		id := ids[i]
+		dbGen := database.ConnectionGeneration()
 		n, err := s.GetById(id)
 		if err != nil || n == nil {
 			return NodeUpdateResult{Id: id, OK: false, Error: "node not found"}
@@ -917,18 +1047,49 @@ func (s *NodeService) UpdatePanels(ids []int, dev bool) ([]NodeUpdateResult, err
 		case n.Status != "online":
 			res.Error = "node is offline"
 		default:
-			remote, remoteErr := mgr.RemoteFor(n)
-			if remoteErr != nil {
-				res.Error = remoteErr.Error()
-				break
-			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			updErr := remote.UpdatePanel(ctx, dev)
-			cancel()
-			if updErr != nil {
-				res.Error = updErr.Error()
-			} else {
-				res.OK = true
+			defer cancel()
+
+			switch opts.Mode {
+			case PanelUpdatePreserveChannel:
+				if err := s.dispatchVerifiedPanelUpdate(ctx, mgr, n, dbGen, true, false, resolveStableLatest); err != nil {
+					res.Error = err.Error()
+				} else {
+					res.OK = true
+				}
+			case PanelUpdateExplicitChannel:
+				if opts.ValidateExplicitReceiver {
+					if err := s.dispatchVerifiedPanelUpdate(ctx, mgr, n, dbGen, false, opts.Dev, nil); err != nil {
+						res.Error = err.Error()
+					} else {
+						res.OK = true
+					}
+					return res
+				}
+				remote, remoteErr := mgr.RemoteFor(n)
+				if remoteErr != nil {
+					res.Error = remoteErr.Error()
+					return res
+				}
+				devFlag := opts.Dev
+				if updErr := remote.UpdatePanelWithChannel(ctx, &devFlag); updErr != nil {
+					res.Error = updErr.Error()
+				} else {
+					res.OK = true
+				}
+			case PanelUpdateLegacy:
+				remote, remoteErr := mgr.RemoteFor(n)
+				if remoteErr != nil {
+					res.Error = remoteErr.Error()
+					return res
+				}
+				if updErr := remote.UpdatePanelWithChannel(ctx, nil); updErr != nil {
+					res.Error = updErr.Error()
+				} else {
+					res.OK = true
+				}
+			default:
+				res.Error = "unsupported panel update mode"
 			}
 		}
 		return res
@@ -939,6 +1100,133 @@ func (s *NodeService) UpdatePanels(ids []int, dev bool) ([]NodeUpdateResult, err
 		}
 	}
 	return results, nil
+}
+
+// dispatchVerifiedPanelUpdate probes the enrolled node, checks version support and stable
+// downgrade safety, then re-fences enrollment, GUID and original DB generation before dispatch.
+func (s *NodeService) dispatchVerifiedPanelUpdate(
+	ctx context.Context,
+	mgr *runtime.Manager,
+	initial *model.Node,
+	dbGen uint64,
+	preserve bool,
+	explicitDev bool,
+	resolveStableLatest func(context.Context) (string, error),
+) error {
+	enrolled := *initial
+	knownGUID := strings.TrimSpace(enrolled.Guid)
+
+	if database.ConnectionGeneration() != dbGen {
+		return fmt.Errorf("database state changed during update preflight")
+	}
+
+	// Local verifier bound to original dbGen; never calls Manager so RemoteForVerified is deadlock-free.
+	verifyStillCurrent := func(reportedGUID string) (*model.Node, error) {
+		if database.ConnectionGeneration() != dbGen {
+			return nil, fmt.Errorf("database state changed during update preflight")
+		}
+		current, rerr := s.GetById(enrolled.Id)
+		if rerr != nil || current == nil {
+			return nil, fmt.Errorf("node was removed during update preflight")
+		}
+		if database.ConnectionGeneration() != dbGen {
+			return nil, fmt.Errorf("database state changed during update preflight")
+		}
+		if !current.Enable || current.Status != "online" {
+			return nil, fmt.Errorf("node is no longer enabled and online")
+		}
+		if !runtime.SameNodeEnrollment(&enrolled, current) {
+			return nil, fmt.Errorf("node enrollment changed during update preflight")
+		}
+		curGUID := strings.TrimSpace(current.Guid)
+		if curGUID != knownGUID || (curGUID != "" && reportedGUID != "" && curGUID != reportedGUID) {
+			return nil, fmt.Errorf("node identity changed during update preflight")
+		}
+		return current, nil
+	}
+
+	patch, err := s.Probe(ctx, &enrolled)
+	if err != nil && patch.protoRejected {
+		if _, verr := verifyStillCurrent(""); verr != nil {
+			return verr
+		}
+		mgr.ClearNodeProtobufSupport(&enrolled)
+		patch, err = s.Probe(ctx, &enrolled)
+	}
+	if err != nil {
+		return fmt.Errorf("cannot verify installed panel version: %w", err)
+	}
+	reportedGUID := strings.TrimSpace(patch.Guid)
+	if knownGUID != "" && reportedGUID != "" && knownGUID != reportedGUID {
+		return fmt.Errorf("node identity changed during update preflight")
+	}
+
+	reported := strings.TrimSpace(patch.PanelVersion)
+	ch, _ := version.ClassifyPanelVersion(reported)
+	if ch == version.ChannelUnknown {
+		return fmt.Errorf("cannot determine update channel for reported panel version %q", reported)
+	}
+	if !version.SupportsExplicitUpdateChannel(reported) {
+		return fmt.Errorf(
+			"panel version %s does not support managed channel updates (requires v%s+ or dev+<commit>; update directly on the node)",
+			reported, version.MinExplicitUpdateChannelVersion,
+		)
+	}
+
+	devFlag := explicitDev
+	if preserve {
+		if ch == version.ChannelDev {
+			devFlag = true
+		} else {
+			// Best-effort precheck against downgrading an ahead stable node; updater resolves latest independently.
+			latest, lerr := resolveStableLatest(ctx)
+			if lerr != nil {
+				return fmt.Errorf("latest stable release metadata unavailable: %w", lerr)
+			}
+			cmp, ok := version.Compare(reported, latest)
+			if !ok {
+				return fmt.Errorf("latest stable release %q is invalid", latest)
+			}
+			if cmp > 0 {
+				return fmt.Errorf("installed version %s is newer than latest published stable %s; refusing implicit downgrade", reported, latest)
+			}
+			devFlag = false
+		}
+	}
+
+	current, err := verifyStillCurrent(reportedGUID)
+	if err != nil {
+		return err
+	}
+	if hook := beforeVerifiedPanelUpdateRemoteHook; hook != nil {
+		hook()
+	}
+
+	remote, remoteErr := mgr.RemoteForVerified(current, func() error {
+		_, verr := verifyStillCurrent(reportedGUID)
+		return verr
+	})
+	if remoteErr != nil {
+		return remoteErr
+	}
+	if database.ConnectionGeneration() != dbGen {
+		return fmt.Errorf("database state changed during update preflight")
+	}
+	if _, verr := verifyStillCurrent(reportedGUID); verr != nil {
+		return verr
+	}
+	if !remote.MatchesDeliveryEnrollment(current) {
+		return fmt.Errorf("node delivery enrollment changed during update preflight")
+	}
+	if patch.capsObserved {
+		h := make(http.Header, 2)
+		h.Set(wirecodec.CapsHeader, patch.capsHeader)
+		if patch.configLimitHeader != "" {
+			h.Set(wirecodec.ConfigLimitHeader, patch.configLimitHeader)
+		}
+		mgr.RecordNodeCaps(current, h)
+	}
+	return remote.UpdatePanelWithChannel(ctx, &devFlag)
 }
 
 var ErrStaleNodeHeartbeat = errors.New("node changed or received a newer heartbeat while probing")

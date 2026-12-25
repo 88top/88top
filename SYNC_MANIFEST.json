@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "72875d973316094b42fad3fa91a686e79417a40e"
+      "remote_sha": "6172efddd4bf6795f851495a9757653f904d4821"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -140,7 +140,7 @@
       "remote_sha": "d93bffbbb5f0ec96ccf884a10cff4bf665492013"
     },
     "master": {
-      "remote_sha": "12588c8cd58734c86e74cb276444eed5cbffcedf"
+      "remote_sha": "9d06b9144ee234d49da0b88581d4185d9d38a73d"
     }
   },
   "timeflysoon/Nrfr": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "0d632c02ff4b8c3ae4c66795b29c991701902aed"
+      "remote_sha": "cc24782919a2be13ab1c5d10fdacdf56ba345207"
     }
   },
   "timeflysoon/dae": {
@@ -223,7 +223,7 @@
   },
   "timeflysoon/gopeed": {
     "main": {
-      "remote_sha": "ad01f6660fa020f0a0ce75bad5a9dd69d0876318"
+      "remote_sha": "6ae19da0ddfdbd9a45362db78bafe19210d0d166"
     }
   },
   "timeflysoon/img-installer": {
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "4f0d73cbeddb408667bf6117fceba74f1f0b46c5"
+      "remote_sha": "34f5f084529716d4231219d6a920c8c37d95877f"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -304,13 +304,13 @@
       "remote_sha": "1c2632157e3aa3e80c66d0ac74a9bc620a61e18d"
     },
     "meta": {
-      "remote_sha": "8b7549438a0fcd7d7c925b1d7fc0351402774eb6"
+      "remote_sha": "d03eb1d1a9bf8daa5017c98c02595cf00b24d31c"
     },
     "release": {
-      "remote_sha": "8099f9b0f86fb6fe36b0f5bb233144ba1d309ccc"
+      "remote_sha": "0e965f09d1cf93ef249de5ac9e5ddc0668388409"
     },
     "sing": {
-      "remote_sha": "1e88febd5c6f3f472ade3d6d0e4b5002e1113261"
+      "remote_sha": "96515f9ae379c7d22e6a0c6d09ce1c744dc73968"
     }
   },
   "timeflysoon/quickstart": {
@@ -318,7 +318,7 @@
       "remote_sha": "65d0d1be41b70afb4467b63e5e3674a6874f38da"
     },
     "main": {
-      "remote_sha": "3c193158c1b547d7ca58968768ae760730a5b8ad"
+      "remote_sha": "b0c1d27881cafe8f9ef4fe72ab1780877e4c52e5"
     }
   },
   "timeflysoon/realtek-r8125-dkms": {
@@ -353,7 +353,7 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "467be6b796b6a7549ce6028c33380d8d3834bcf6"
+      "remote_sha": "abd26da496de8592a3ce6546fc687dabccc901a4"
     }
   },
   "timeflysoon/store": {
@@ -376,15 +376,15 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "8b7549438a0fcd7d7c925b1d7fc0351402774eb6"
+      "remote_sha": "d03eb1d1a9bf8daa5017c98c02595cf00b24d31c"
     },
     "release": {
-      "remote_sha": "8099f9b0f86fb6fe36b0f5bb233144ba1d309ccc"
+      "remote_sha": "0e965f09d1cf93ef249de5ac9e5ddc0668388409"
     }
   },
   "timeflysoon/turboacc": {
     "main": {
-      "remote_sha": "ae412f5dffb2199bdd6c0a02a7bcba31ae0e544e"
+      "remote_sha": "9aa5bba11a338e7f3819eb62d6eff12c5c7648bf"
     },
     "auto-sync/upstream": {
       "remote_sha": "05d65113a8af4c6d3a37199fd5c96ffc8bfa87b1"
@@ -400,7 +400,7 @@
   },
   "timeflysoon/v2rayNG": {
     "master": {
-      "remote_sha": "6996a363a5a01428cf4d79bac4755ffc8eabf2b5"
+      "remote_sha": "705548f40db5682b43e89ee58ae83ef6a0ffc422"
     },
     "v1_10_32": {
       "remote_sha": "bd6b67cbfc71caa7ed94d2c64e8ac7756af61276"
@@ -408,7 +408,7 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "60f8b211d19eb7ace2fe9f0a8ef2f9f7f58b0b02"
+      "remote_sha": "86e9a0e906866baf3b0f8cc59d9479ee3ef37098"
     }
   },
   "timeflysoon/weasel": {
@@ -467,7 +467,7 @@
       "remote_sha": "6a7183b85bf228cc4de2e1f4cb16ed5ff45e1bf3"
     },
     "main": {
-      "remote_sha": "07e73b083309069fb6768754b6b6c1f7eb2aeeb5"
+      "remote_sha": "5cea6e4ae96311b167009b4ec9f265533f3640f6"
     },
     "backup": {
       "remote_sha": "75eaa877c975575a25d11f7e297042036ff63c57"
@@ -498,7 +498,7 @@
   },
   "timeflysoon/magpie": {
     "main": {
-      "remote_sha": "88cf10c5d6598f5e3e65314626ce973719dd121c"
+      "remote_sha": "e365abd8ea5cdcd84d07eac94cc6408b22c5b3c7"
     }
   }
 }

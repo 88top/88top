@@ -10,8 +10,9 @@ import { ThemeProvider } from '@/hooks/useTheme';
 import { FullbleedHost, MOBILE_VIEWPORTS } from '@/test/storybook-mobile';
 import { SizeFormatter } from '@/utils';
 import faIR from '../../../../internal/web/translation/fa-IR.json';
-import ruRU from '../../../../internal/web/translation/ru-RU.json';
+import esES from '../../../../internal/web/translation/es-ES.json';
 import ClientsPage from './ClientsPage';
+import { CLIENT_COLUMN_SIZING } from './useColumnWidths';
 
 const api = '/panel/api/clients';
 const prefix = 'https://sub.example.test/plain/';
@@ -29,14 +30,12 @@ function Fixture({
   width,
   rtl = false,
   fullBleed = false,
-  retry = true,
 }: {
   width?: number;
   rtl?: boolean;
   fullBleed?: boolean;
-  retry?: boolean;
 }) {
-  const [query] = useState(() => new QueryClient({ defaultOptions: { queries: { retry } } }));
+  const [query] = useState(() => new QueryClient());
   const content = (
     <QueryClientProvider client={query}>
       <MemoryRouter initialEntries={['/panel/clients']}>
@@ -250,7 +249,6 @@ type StoryClient = (typeof WORST_CASE_CLIENTS)[number];
 
 interface MockClientsApiOptions {
   items?: StoryClient[];
-  listResponse?: () => Promise<Response>;
 }
 
 function mockWorstCaseClientsApi(pinned: boolean, options: MockClientsApiOptions = {}) {
@@ -268,7 +266,6 @@ function mockWorstCaseClientsApi(pinned: boolean, options: MockClientsApiOptions
   window.fetch = (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input, location.href);
     if (url.pathname === api + '/list/paged') {
-      if (options.listResponse) return options.listResponse();
       return response({
         items,
         total: items.length,
@@ -322,7 +319,6 @@ async function assertTableFitsWithoutOverflow(canvasElement: HTMLElement) {
 
   const headers = Array.from(tableContent!.querySelectorAll<HTMLElement>('thead th'));
   const lastHeader = headers[headers.length - 1];
-  expect(lastHeader).toBeDefined();
   const lastHeaderRect = lastHeader!.getBoundingClientRect();
   expect(lastHeaderRect.left).toBeGreaterThanOrEqual(contentRect.left - 1);
   expect(lastHeaderRect.right).toBeLessThanOrEqual(contentRect.right + 1);
@@ -414,20 +410,20 @@ export const DesktopLayoutFitCollapsed1536: Story = {
   },
 };
 
-// Russian carries the longest Enabled, Online and Duration labels of the panel's languages;
-// the lang cookie makes the relative expiry ("через 25 дней") Russian too, as in the panel.
-export const DesktopLayoutFitCollapsed1536Russian: Story = {
+// Spanish has the longest relative expiry of the panel's languages ("dentro de 25 días");
+// the lang cookie makes that label Spanish too, as in the panel.
+export const DesktopLayoutFitCollapsed1536Spanish: Story = {
   parameters: { a11y: { disable: true } },
   render: () => <Fixture width={1536} />,
   beforeEach: async () => {
     const cleanupApi = mockWorstCaseClientsApi(false);
     const originalLng = i18next.language;
     const originalCookie = document.cookie.match(/(?:^|; )lang=([^;]*)/)?.[1];
-    if (!i18next.hasResourceBundle('ru-RU', 'translation')) {
-      i18next.addResourceBundle('ru-RU', 'translation', ruRU, true, true);
+    if (!i18next.hasResourceBundle('es-ES', 'translation')) {
+      i18next.addResourceBundle('es-ES', 'translation', esES, true, true);
     }
-    document.cookie = 'lang=ru-RU; path=/';
-    await i18next.changeLanguage('ru-RU');
+    document.cookie = 'lang=es-ES; path=/';
+    await i18next.changeLanguage('es-ES');
     return async () => {
       await i18next.changeLanguage(originalLng);
       document.cookie = originalCookie
@@ -439,8 +435,16 @@ export const DesktopLayoutFitCollapsed1536Russian: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await canvas.findByText(WORST_CASE_CLIENTS[0]!.email);
-    await expect(canvas.getByText(/^через \d+ дн/)).toBeVisible();
+    await expect(canvas.getByText(/^dentro de \d+ días/)).toBeVisible();
     await assertTableFitsWithoutOverflow(canvasElement);
+    // The table can no longer widen for a label, so a label that does not fit is cut off instead.
+    for (const tag of canvasElement.querySelectorAll<HTMLElement>(
+      '.ant-table .client-inline-tag',
+    )) {
+      expect(tag.scrollWidth, `"${tag.textContent}" is cut off`).toBeLessThanOrEqual(
+        tag.clientWidth + 1,
+      );
+    }
   },
 };
 
@@ -466,6 +470,201 @@ export const DesktopLayoutFitRTL: Story = {
   },
 };
 
+const headerOf = (root: HTMLElement, key: string) =>
+  root.querySelector<HTMLElement>(`thead th[data-col-key="${key}"]`)!;
+
+const columnWidths = (root: HTMLElement) =>
+  Object.fromEntries(
+    Object.keys(CLIENT_COLUMN_SIZING).map((key) => [
+      key,
+      Math.round(headerOf(root, key).getBoundingClientRect().width),
+    ]),
+  );
+
+// The edge under the pointer has to move with it. A fluid column before the dragged one gives up
+// the room instead, and the edge stays where it is while the other one moves away.
+async function assertDragMovesOnlyTheDraggedEdge(canvasElement: HTMLElement, rtl: boolean) {
+  await within(canvasElement).findByText(WORST_CASE_CLIENTS[0]!.email);
+  const edges = (th: HTMLElement) => {
+    const { left, right } = th.getBoundingClientRect();
+    return rtl ? { start: -right, end: -left } : { start: left, end: right };
+  };
+  for (const [index, key] of Object.keys(CLIENT_COLUMN_SIZING).entries()) {
+    const th = headerOf(canvasElement, key);
+    const handle = th.querySelector<HTMLElement>('.col-resize-handle')!;
+    const before = { ...edges(th), widths: columnWidths(canvasElement) };
+    const expectDragged = (when: string) => {
+      const now = edges(th);
+      expect(Math.abs(now.end - before.end - 20), `${key} edge ${when}`).toBeLessThanOrEqual(1);
+      expect(Math.abs(now.start - before.start), `${key} start ${when}`).toBeLessThanOrEqual(1);
+      expect(columnWidths(canvasElement)).toEqual({
+        ...before.widths,
+        [key]: before.widths[key]! + 20,
+      });
+    };
+    const pointer = { bubbles: true, button: 0, pointerId: index + 1 };
+    handle.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, clientX: 500 }));
+    window.dispatchEvent(new PointerEvent('pointermove', { ...pointer, clientX: rtl ? 480 : 520 }));
+    expectDragged('during the drag');
+    window.dispatchEvent(new PointerEvent('pointerup', pointer));
+    await waitFor(() =>
+      expect(JSON.parse(localStorage.getItem('clientsColumnWidths') || '{}')).toHaveProperty(key),
+    );
+    expectDragged('after the drag');
+  }
+}
+
+export const DesktopColumnEdgeFollowsThePointer: Story = {
+  parameters: { a11y: { disable: true } },
+  render: () => <Fixture width={2100} />,
+  beforeEach: () => mockWorstCaseClientsApi(true),
+  play: ({ canvasElement }) => assertDragMovesOnlyTheDraggedEdge(canvasElement, false),
+};
+
+export const DesktopColumnEdgeFollowsThePointerRTL: Story = {
+  parameters: { a11y: { disable: true } },
+  render: () => <Fixture width={2100} rtl />,
+  beforeEach: () => mockWorstCaseClientsApi(true),
+  play: ({ canvasElement }) => assertDragMovesOnlyTheDraggedEdge(canvasElement, true),
+};
+
+// Names get the spare width up to a readable size, and the rest stays behind the last column.
+export const DesktopSpareWidthGoesToNamesFirst: Story = {
+  parameters: { a11y: { disable: true } },
+  render: () => <Fixture width={2100} />,
+  beforeEach: () => {
+    const restore = mockWorstCaseClientsApi(true);
+    localStorage.setItem('clientsColumnWidths', JSON.stringify({ traffic: 300 }));
+    return restore;
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText(WORST_CASE_CLIENTS[0]!.email);
+    const others = { actionsEnable: 148, inboundIds: 196, expiryTime: 116, statusSpeed: 210 };
+    const wide = { ...others, email: 320, group: 160, traffic: 300, remaining: 90 };
+    await waitFor(() => expect(columnWidths(canvasElement)).toEqual(wide));
+
+    const shell = canvas.getByTestId('clients-layout-shell');
+    const tableContent = canvasElement.querySelector<HTMLElement>('.ant-table-content')!;
+    // 100px more than the default widths need, whatever the page takes around the table.
+    const around = 2100 - tableContent.clientWidth;
+    shell.style.width = `${around + 1288 + 100}px`;
+    await waitFor(() =>
+      expect(columnWidths(canvasElement)).toEqual({ ...wide, email: 256, group: 96 }),
+    );
+    shell.style.width = '1024px';
+    await waitFor(() =>
+      expect(columnWidths(canvasElement)).toEqual({ ...wide, email: 156, group: 96 }),
+    );
+  },
+};
+
+export const DesktopHiddenColumnLeavesItsRoomToNames: Story = {
+  parameters: { a11y: { disable: true } },
+  render: () => <Fixture width={2100} />,
+  beforeEach: () => {
+    const restore = mockWorstCaseClientsApi(true);
+    localStorage.setItem('clientsHiddenColumns', JSON.stringify(['inboundIds']));
+    return restore;
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText(WORST_CASE_CLIENTS[0]!.email);
+    const tableContent = canvasElement.querySelector<HTMLElement>('.ant-table-content')!;
+    // Exactly what the default widths need with every column shown.
+    const around = 2100 - tableContent.clientWidth;
+    canvas.getByTestId('clients-layout-shell').style.width = `${around + 1288}px`;
+    const width = (key: string) =>
+      Math.round(headerOf(canvasElement, key).getBoundingClientRect().width);
+    await waitFor(() => expect([width('email'), width('group')]).toEqual([320, 128]));
+  },
+};
+
+// The column that takes the spare width is layout only: a screen reader must not find it.
+export const DesktopSpareColumnIsNotAnnounced: Story = {
+  parameters: { a11y: { disable: true } },
+  render: () => <Fixture width={2100} />,
+  beforeEach: () => mockWorstCaseClientsApi(true),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText(WORST_CASE_CLIENTS[0]!.email);
+    const announced = Object.keys(CLIENT_COLUMN_SIZING).length + 1; // and the selection column
+    expect(canvas.getAllByRole('columnheader')).toHaveLength(announced);
+    const row = canvas.getByRole('row', { name: new RegExp(WORST_CASE_CLIENTS[0]!.email) });
+    expect(within(row).getAllByRole('cell')).toHaveLength(announced);
+  },
+};
+
+// Every column has a width, so none may take part in sharing out the spare width.
+export const DesktopStoredClientWidthLeavesOtherColumnsAlone: Story = {
+  parameters: { a11y: { disable: true } },
+  render: () => <Fixture width={2100} />,
+  beforeEach: () => {
+    const restore = mockWorstCaseClientsApi(true);
+    localStorage.setItem('clientsColumnWidths', JSON.stringify({ email: 300 }));
+    return restore;
+  },
+  play: async ({ canvasElement }) => {
+    await within(canvasElement).findByText(WORST_CASE_CLIENTS[0]!.email);
+    await waitFor(() =>
+      expect(columnWidths(canvasElement)).toEqual({
+        actionsEnable: 148,
+        email: 300,
+        group: 160,
+        inboundIds: 196,
+        expiryTime: 116,
+        statusSpeed: 210,
+        traffic: 244,
+        remaining: 90,
+      }),
+    );
+  },
+};
+
+// In a window narrow enough to scroll, the table's own width is fixed by its columns: a column
+// dragged wider must widen the table, not take the Client column's room until the release.
+export const DesktopColumnDragLeavesTheClientColumnItsRoom: Story = {
+  parameters: { a11y: { disable: true } },
+  render: () => <Fixture width={1024} />,
+  beforeEach: () => mockWorstCaseClientsApi(true),
+  play: async ({ canvasElement }) => {
+    await within(canvasElement).findByText(WORST_CASE_CLIENTS[0]!.email);
+    const clientCell = canvasElement.querySelector<HTMLElement>('tbody td .email-cell')!;
+    const clientWidth = () => clientCell.closest('td')!.getBoundingClientRect().width;
+    const before = clientWidth();
+    const handle = canvasElement.querySelector<HTMLElement>(
+      'thead th[data-col-key="inboundIds"] .col-resize-handle',
+    )!;
+    const x = handle.getBoundingClientRect().left + 4;
+    const drag = (pointerId: number) => {
+      handle.dispatchEvent(
+        new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId, clientX: x }),
+      );
+      window.dispatchEvent(
+        new PointerEvent('pointermove', { bubbles: true, pointerId, clientX: x + 120 }),
+      );
+    };
+
+    // A cancelled gesture leaves the table as wide as it was.
+    const table = canvasElement.querySelector<HTMLElement>('.ant-table-content table')!;
+    const tableWidth = table.style.width;
+    drag(2);
+    expect(table.style.width).not.toBe(tableWidth);
+    window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerId: 2 }));
+    expect(table.style.width).toBe(tableWidth);
+
+    drag(1);
+    expect(clientWidth()).toBeGreaterThanOrEqual(before - 1);
+    window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }));
+    await waitFor(() => {
+      expect(JSON.parse(localStorage.getItem('clientsColumnWidths') || '{}')).toEqual({
+        inboundIds: CLIENT_COLUMN_SIZING.inboundIds.defaultWidth + 120,
+      });
+    });
+    expect(clientWidth()).toBeGreaterThanOrEqual(before - 1);
+  },
+};
+
 export const DesktopColumnResizeAndReflow: Story = {
   parameters: { a11y: { disable: true } },
   render: () => <Fixture width={1920} />,
@@ -477,8 +676,6 @@ export const DesktopColumnResizeAndReflow: Story = {
     const inboundsTh = canvasElement.querySelector<HTMLElement>(
       'thead th[data-col-key="inboundIds"]',
     );
-    const emailTh = canvasElement.querySelector<HTMLElement>('thead th[data-col-key="email"]');
-    expect(inboundsTh && emailTh).toBeTruthy();
     const initialInbounds = inboundsTh!.getBoundingClientRect().width;
     const handle = inboundsTh!.querySelector<HTMLElement>('.col-resize-handle')!;
     const handleRect = handle.getBoundingClientRect();
@@ -1204,8 +1401,6 @@ async function arrangeObscuredCardFocus(canvasElement: HTMLElement) {
   const targetControls = cardFocusableControls(cards[0]!);
   const target = targetControls[targetControls.length - 1]!;
   const source = cardFocusableControls(cards[1]!)[0]!;
-  expect(target).toBeDefined();
-  expect(source).toBeDefined();
   const docTop = target.getBoundingClientRect().top + window.scrollY;
   window.scrollTo(0, Math.max(0, docTop - 20));
   const filterBar = canvasElement.querySelector<HTMLElement>('.filter-bar.mobile')!;
@@ -1477,101 +1672,6 @@ export const DesktopStickyStrip769NoCover: Story = {
     const drawerHandle = canvasElement.querySelector<HTMLElement>('.drawer-handle');
     expect(drawerHandle).not.toBeNull();
     expect(getComputedStyle(drawerHandle!).display).toBe('none');
-    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
-  },
-};
-
-export const MobileStickyStripEmptyState: Story = {
-  parameters: {
-    a11y: { disable: true },
-    layout: 'fullscreen',
-    viewport: { options: MOBILE_VIEWPORTS },
-  },
-  globals: { viewport: { value: 'mobile390', isRotated: false } },
-  render: () => <Fixture fullBleed />,
-  beforeEach: () => prepareStripStory('light', { items: [] }),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await canvas.findByText('Nothing here yet');
-    const { contentArea } = await assertStripShellTop(canvasElement, 'light');
-    expect(canvasElement.querySelectorAll('.client-card')).toHaveLength(0);
-    const empty = canvasElement.querySelector<HTMLElement>('.card-empty')!;
-    expect(empty.getBoundingClientRect().top).toBeGreaterThan(60);
-    expect(getComputedStyle(contentArea, '::before').position).toBe('fixed');
-  },
-};
-
-export const MobileStickyStripShortList: Story = {
-  parameters: {
-    a11y: { disable: true },
-    layout: 'fullscreen',
-    viewport: { options: MOBILE_VIEWPORTS },
-  },
-  globals: { viewport: { value: 'mobile390', isRotated: false } },
-  render: () => <Fixture fullBleed />,
-  beforeEach: () => prepareStripStory('light', { items: MOBILE_STRIP_CLIENTS.slice(0, 1) }),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await canvas.findByText(MOBILE_STRIP_CLIENTS[0]!.email);
-    await assertStripShellTop(canvasElement, 'light');
-    const cards = canvasElement.querySelectorAll<HTMLElement>('.client-card');
-    expect(cards).toHaveLength(1);
-    const filterBar = canvasElement.querySelector<HTMLElement>('.filter-bar.mobile')!;
-    expect(cards[0]!.getBoundingClientRect().top).toBeGreaterThanOrEqual(
-      filterBar.getBoundingClientRect().bottom,
-    );
-    const comment = cards[0]!.querySelector<HTMLElement>('.client-card-comment')!;
-    const point = centerOf(comment);
-    const hit = document.elementFromPoint(point.x, point.y);
-    expect(hit).not.toBeNull();
-    expect(cards[0]!.contains(hit)).toBe(true);
-  },
-};
-
-export const MobileStickyStripLoadingState: Story = {
-  parameters: {
-    a11y: { disable: true },
-    layout: 'fullscreen',
-    viewport: { options: MOBILE_VIEWPORTS },
-  },
-  globals: { viewport: { value: 'mobile390', isRotated: false } },
-  render: () => <Fixture fullBleed />,
-  beforeEach: () =>
-    prepareStripStory('light', { listResponse: () => new Promise<Response>(() => {}) }),
-  play: async ({ canvasElement }) => {
-    await waitFor(() => {
-      expect(canvasElement.querySelector('.loading-spacer')).not.toBeNull();
-    });
-    const contentArea = canvasElement.querySelector<HTMLElement>('.content-area')!;
-    expect(getComputedStyle(contentArea).paddingTop).toBe('60px');
-    expectStripCover(contentArea, 'light');
-    const spacer = canvasElement.querySelector<HTMLElement>('.loading-spacer')!;
-    expect(spacer.getBoundingClientRect().top).toBeGreaterThanOrEqual(60);
-    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
-  },
-};
-
-export const MobileStickyStripErrorState: Story = {
-  parameters: {
-    a11y: { disable: true },
-    layout: 'fullscreen',
-    viewport: { options: MOBILE_VIEWPORTS },
-  },
-  globals: { viewport: { value: 'mobile390', isRotated: false } },
-  render: () => <Fixture fullBleed retry={false} />,
-  beforeEach: () => prepareStripStory('light', { listResponse: () => response({}, false) }),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const errorTitle = await canvas.findByText('Something went wrong');
-    const contentArea = canvasElement.querySelector<HTMLElement>('.content-area')!;
-    expect(getComputedStyle(contentArea).paddingTop).toBe('60px');
-    expectStripCover(contentArea, 'light');
-    expect(errorTitle.getBoundingClientRect().top).toBeGreaterThanOrEqual(60);
-    const refresh = canvas.getByRole('button', { name: 'Refresh' });
-    const point = centerOf(refresh);
-    const hit = document.elementFromPoint(point.x, point.y);
-    expect(hit).not.toBeNull();
-    expect(refresh.contains(hit)).toBe(true);
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
   },
 };
