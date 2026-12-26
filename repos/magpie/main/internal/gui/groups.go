@@ -80,7 +80,7 @@ type groupsJSON struct {
 	Published *groupshare.Mine `json:"published,omitempty"`
 	// Links: the groups the user shared on usemagpie.ai, by id here; From:
 	// those imported from one there, the shared group's id and version
-	Links map[string]groupshare.Mine `json:"links"`
+	Links map[string]linkJSON        `json:"links"`
 	From  map[string]groupshare.From `json:"from"`
 	// Accounts: by provider id, the accounts and keys a group may be held
 	// to (Group.Accounts), as a gateway key's list has them (#905): each
@@ -140,6 +140,12 @@ type skippableJSON struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Icon string `json:"icon,omitempty"` // the provider's logo, for its row and chip
+}
+
+// linkJSON is a shared group, and what its share sheet opens with.
+type linkJSON struct {
+	groupshare.Mine
+	Opens groupshare.Meta `json:"opens"`
 }
 
 type groupJSON struct {
@@ -529,7 +535,8 @@ func groupsState() groupsJSON {
 		Clock: clockJSON{Zone: provider.LocalZone(), Offset: offset}}
 	out.JSRoutings = middleware.Routings()
 	out.Names = provider.NamesListed("")
-	out.Links, out.From = groupshare.Shared(), groupshare.Sources()
+	out.Links, out.From = map[string]linkJSON{}, groupshare.Sources()
+	links := groupshare.Shared()
 	def := settings.Load()
 	out.Defaults = groupDefaultsJSON{Sink: def.GroupSink, FirstToken: def.GroupFirstToken, Patience: def.GroupPatience, Redact: def.RedactNewGroups}
 	for i := range out.Templates {
@@ -834,6 +841,9 @@ func groupsState() groupsJSON {
 			i := slices.IndexFunc(gj.Info, func(m memberJSON) bool { return m.ID == gj.Picked })
 			gj.Ready = i >= 0 && gj.Info[i].Ready
 		}
+		if m, ok := links[g.ID]; ok {
+			out.Links[g.ID] = linkJSON{m, m.Opens(g)}
+		}
 		out.Groups = append(out.Groups, gj)
 	}
 	out.Skip = provider.AutoGroupSkip()
@@ -974,12 +984,11 @@ func groupRoutes(mux *http.ServeMux) {
 				_, err = agent.RenameGroup(body.From, to)
 			}
 		case "delete":
+			// the agents on it are moved, and said (#11568)
 			if len(body.IDs) > 0 {
-				// the last found group going turns found groups off, which
-				// moves an agent set to one to its model
-				moved, err = agent.Reseat(func() error { return provider.DeleteGroups(body.IDs) })
+				moved, err = agent.DeleteGroups(body.IDs)
 			} else {
-				err = provider.DeleteGroup(in.ID)
+				moved, err = agent.DeleteGroup(in.ID)
 			}
 		case "show":
 			err = provider.ShowGroup(in.ID)

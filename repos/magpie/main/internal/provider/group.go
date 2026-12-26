@@ -2825,8 +2825,20 @@ func (e Entry) Quiet() bool {
 	return e.Reasonless || !e.Reasoning && len(e.Efforts) == 0 && !levelsUnknown(e)
 }
 
-// NoteLongest is how many characters a group's note keeps.
-const NoteLongest = 200
+// NoteLongest is how many characters a group's note keeps: as many as a
+// share's description, which the note is on the other computers
+// (groupshare.Worded; site/groups.js MAX_DESCRIPTION).
+const NoteLongest = 300
+
+// ReadNote is CleanNote of a note just typed, one too long an error: none
+// is cut with nothing said.
+func ReadNote(s string) (string, error) {
+	n := CleanNote(s)
+	if long := utf8.RuneCountInString(strings.Join(strings.Fields(s), " ")); long > NoteLongest {
+		return n, fmt.Errorf("a note is at most %d characters, this one is %d", NoteLongest, long)
+	}
+	return n, nil
+}
 
 // CleanNote is a group's note as stored: one line, its spaces and line
 // breaks run together, at most NoteLongest characters.
@@ -3385,8 +3397,17 @@ func memberGroupsIn(entries []Entry) map[string][]string {
 
 // DeleteGroup removes a group of the user's; one magpie found is hidden,
 // to come back with ShowGroup. A group another has in it, or classifies
-// with, stays until it is taken out of that one.
+// with, stays until it is taken out of that one, and one a job is on until
+// that has another model (GroupInUse). The agents on it are moved by
+// agent.DeleteGroup, which every surface removes a group with.
 func DeleteGroup(id string) error {
+	if err := groupsInUse([]string{id}); err != nil {
+		return err
+	}
+	return deleteGroup(id)
+}
+
+func deleteGroup(id string) error {
 	f, err := read()
 	if err != nil {
 		return err
@@ -3452,9 +3473,9 @@ func groupsGone(ids []string) {
 
 // DeleteGroups removes several groups at once, as DeleteGroup does each
 // (lc on Discord: they could only be removed one at a time). It is all or
-// none: refused, before any is removed, when one isn't there or a group
-// left holds one as a member or classifier; one held only by another of
-// them goes after it.
+// none: refused, before any is removed, when one isn't there, a group left
+// holds one as a member or classifier, or a job is on one (GroupInUse);
+// one held only by another of them goes after it.
 func DeleteGroups(ids []string) error {
 	in := map[string]bool{}
 	var left []string
@@ -3484,11 +3505,14 @@ func DeleteGroups(ids []string) error {
 			}
 		}
 	}
+	if err := groupsInUse(left); err != nil {
+		return err
+	}
 	for len(left) > 0 {
 		var next []string
 		var last error
 		for _, id := range left {
-			if err := DeleteGroup(id); err != nil {
+			if err := deleteGroup(id); err != nil {
 				next, last = append(next, id), err
 			}
 		}

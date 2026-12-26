@@ -154,6 +154,10 @@ import (
 // CLI 子命令里用一次的句柄去动它,风险大于收益。
 var appDeploySvc *deploystate.Service
 
+// deployUnlockSnapshotMode 只在 runDeploy 装配本次部署进程时置 true:newApp 会把解锁 token
+// 回调包成只读一次快照(对齐上游 524 的 DeploymentUnlockSnapshot + sync.OnceValues)。
+var deployUnlockSnapshotMode bool
+
 var version = "dev"
 
 // builtAt 由编译时 -ldflags "-X main.builtAt=..." 注入(构建时间,给「组件更新」页显示);没注入就是空串。
@@ -532,7 +536,9 @@ func runDeploy(getenv func(string) string, rest []string) int {
 		}
 	}
 
+	deployUnlockSnapshotMode = true
 	warn, derr := deployOnce(cfg)
+	deployUnlockSnapshotMode = false
 	if derr != nil {
 		fmt.Println(deployJSON(false, derr.Error(), warn))
 		return 1
@@ -994,7 +1000,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			CertPath:   filepath.Join(cfg.ConfigDir, "certs", "server.crt"),
 			KeyPath:    filepath.Join(cfg.ConfigDir, "certs", "server.key"),
 		})
-	gen.WithUnlockTokens(unlockW.tokens)
+	unlockTokensFn := unlockW.tokens
+	if deployUnlockSnapshotMode {
+		unlockTokensFn = cachedUnlockTokens(unlockW.tokens)
+	}
+	gen.WithUnlockTokens(unlockTokensFn)
 	configpreviewapi.Register(srv.Mux(), configpreviewapi.Deps{Gen: gen})
 	// 「上次成功部署用的输入指纹」:部署成功时记,服务状态的 pendingRestart 用它判断配置改了、内核还没用上
 	applied := &singbox.Applied{Store: st, Source: gen, SingBoxActive: func() bool {
@@ -1475,10 +1485,42 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		First:     shareCountries,
 	}
 
-	// 清 DNS 缓存:内核(读正式配置里的控制接口)、dnsmasq(给进程发 SIGHUP)、systemd-resolved
+	// DNS 重写服务(127.0.0.1:7854):flush 时要能同步让它丢掉规则缓存(上游 v0.1.521)。
+	kernelDNS := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp", system.DefaultKernelDNSAddr)
+	}}
+	dnsRewriteSrv := &dnsrewrite.Server{
+		Log: log,
+		Rules: func(ctx context.Context) ([]dnsrewrite.Rule, error) {
+			p, err := profileSvc.Get(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return dnsrewrite.RulesFromProfile(p), nil
+		},
+		Resolve: func(ctx context.Context, host string, ipv6 bool) ([]netip.Addr, error) {
+			network := "ip4"
+			if ipv6 {
+				network = "ip6"
+			}
+			return kernelDNS.LookupNetIP(ctx, network, host)
+		},
+	}
+	var refreshNodeDirectForFlush func(context.Context) bool
+	// 清 DNS 缓存顺序对齐上游 v0.1.521:节点直连 IP → 内核 → 7854 重写 → dnsmasq → systemd-resolved。
 	dnsFlushLayers := dnscache.Layers{
+		NodeDirect: func(ctx context.Context) bool {
+			if refreshNodeDirectForFlush != nil {
+				return refreshNodeDirectForFlush(ctx)
+			}
+			return false
+		},
 		Kernel: func(ctx context.Context) error {
 			return kctl.FlushDNS(ctx)
+		},
+		Rewrite: func(context.Context) bool {
+			dnsRewriteSrv.Invalidate()
+			return true
 		},
 		Dnsmasq:  func(context.Context) bool { return system.FlushDnsmasq("/proc", system.SignalHUP) },
 		Resolved: func(ctx context.Context) bool { return system.FlushResolved(ctx, system.ExecRunner) },
@@ -2130,7 +2172,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Selections: func(context.Context) map[string]any {
 			return selectionsStore.Effective()
 		},
-		UnlockTokens: unlockW.tokens,
+		UnlockTokens: unlockTokensFn,
 		LiveSelections: func(ctx context.Context) (map[string]string, error) {
 			secret, err := gen.ClashSecret()
 			if err != nil {
@@ -2444,7 +2486,29 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		return m
 	}
 	// 同一份生成器:正常部署用它 BuildMihomo(与 sing-box 那条的 Build 同形)。
-	mihomoBuilder := kernelgen.MihomoBuilder{Gen: kg}
+	mihomoBuilder := recordingMihomoBuilder{inner: kernelgen.MihomoBuilder{Gen: kg}}
+	// v0.1.521:清 DNS 缓存前刷新节点直连 IP。sing-box 的 obnode-direct / obnode-direct-ip
+	// 是 source 规则集,内核 fswatch 自动重载,只需按当前档案重新解析并写回(内容变了才算 updated)。
+	// mihomo 的直连 IP 内联在 yaml 规则中,不能只改 meta 冒充已生效。
+	refreshNodeDirectForFlush = func(ctx context.Context) bool {
+		if k, err := kernelOf(); err == nil && k == system.KernelMihomo {
+			return false
+		}
+		built, err := gen.Build(ctx)
+		if err != nil || built == nil || built.Config == nil || built.DirectHosts == nil {
+			return false
+		}
+		raw, err := os.ReadFile(filepath.Join(cfg.ConfigDir, "config.json"))
+		if err != nil {
+			return false
+		}
+		var deployed map[string]any
+		if json.Unmarshal(raw, &deployed) != nil {
+			return false
+		}
+		written, err := (singbox.Files{SingBox: cfg.SingBox, GeoDir: cfg.GeoDir}).WriteNodeDirectSets(ctx, deployed, built.DirectHosts)
+		return err == nil && len(written) > 0
+	}
 	// mihomo 的在线更新:只在差异限于 proxies / proxy-groups(只有节点变了)时重载,别的段落一变就
 	// 交给重启(见 hotapply.MihomoSwap 的说明)。
 	hotSvc.Mihomo = &hotapply.MihomoSwap{
@@ -2633,6 +2697,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				sbMeta["firstLayer"] = mergedFL
 			}
 			if built != nil {
+				if len(built.UnlockDerived) > 0 {
+					sbMeta["unlockDerived"] = built.UnlockDerived
+				}
+				if len(built.PolicyUnlockBindings) > 0 {
+					sbMeta["policyUnlockBindings"] = built.PolicyUnlockBindings
+				}
+				if built.UnlockEffectiveHash != "" {
+					sbMeta["unlockEffectiveHash"] = built.UnlockEffectiveHash
+				}
 				owners := built.DNSRuleOwners
 				if owners == nil {
 					owners = []any{}
@@ -2673,8 +2746,20 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			"restartSnapshot": snapshot,
 			"routingHash":     routingHash,
 		}
+		if mhRes == nil {
+			mhRes = getLastMihomoBuilt()
+		}
 		var mhFL map[string]any
 		if mhRes != nil {
+			if len(mhRes.UnlockDerived) > 0 {
+				meta["unlockDerived"] = mhRes.UnlockDerived
+			}
+			if len(mhRes.PolicyUnlockBindings) > 0 {
+				meta["policyUnlockBindings"] = mhRes.PolicyUnlockBindings
+			}
+			if mhRes.UnlockEffectiveHash != "" {
+				meta["unlockEffectiveHash"] = mhRes.UnlockEffectiveHash
+			}
 			mhFL = mhRes.FirstLayer
 			if mhRes.NodeDirectResolution != nil {
 				meta["nodeDirectResolution"] = mhRes.NodeDirectResolution
@@ -3032,6 +3117,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Kernel: func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) },
 		// 链路里的 DIRECT / REJECT 换成配置里的「直连」「拒绝」(界面只该出现后者)
 		Builtin: builtinNames,
+		UnlockMeta: func(context.Context) map[string]any {
+			return system.ReadUnlockMeta(cfg.ConfigDir)
+		},
 		// 连接表里没认到时用内核记的最近拨号记录补规则与线路(只有 Open-Box 的 mihomo 补丁有这接口;
 		// 上游 v0.1.511 的「真实路由」就是这么拿到被拒绝 / 解析失败那两类连接的结果的)
 		RecentRoutes: func(ctx context.Context) ([]singbox.RecentRoute, error) {
@@ -3170,10 +3258,12 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	// 第一层:原样回传部署时写进 config.meta.json 的 firstLayer(上游 v0.1.511 的口径),不再自己推算。
 	penetrationFirstLayer := penetration.MetaFirstLayer(cfg.ConfigDir)
+	penetrationUnlockMeta := func(context.Context) map[string]any { return system.ReadUnlockMeta(cfg.ConfigDir) }
 	penetrationSvc := &penetration.Service{
-		Config: penetrationConfig,
-		Sets:   func(c map[string]any) routedecide.Sets { return penetrationSets.Bind(dnsdecide.SetDefsFromConfig(c)) },
-		DNS:    dnsPredictor,
+		Config:     penetrationConfig,
+		Sets:       func(c map[string]any) routedecide.Sets { return penetrationSets.Bind(dnsdecide.SetDefsFromConfig(c)) },
+		DNS:        dnsPredictor,
+		UnlockMeta: penetrationUnlockMeta,
 		// 命中前置自定义分流时要它的名字:取档案的路由交给核心规范化(和 policies/entries 同一条路径);核心不可用就不给 owner
 		CustomName: func(ctx context.Context) string {
 			if peCore == nil {
@@ -3987,30 +4077,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		if withRewrite != nil {
 			wait = withRewrite(ctx)
 		}
-		kernelDNS := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "udp", system.DefaultKernelDNSAddr)
-		}}
-		rw := &dnsrewrite.Server{
-			Log: log,
-			Rules: func(ctx context.Context) ([]dnsrewrite.Rule, error) {
-				p, err := profileSvc.Get(ctx)
-				if err != nil {
-					return nil, err
-				}
-				return dnsrewrite.RulesFromProfile(p), nil
-			},
-			Resolve: func(ctx context.Context, host string, ipv6 bool) ([]netip.Addr, error) {
-				network := "ip4"
-				if ipv6 {
-					network = "ip6"
-				}
-				return kernelDNS.LookupNetIP(ctx, network, host)
-			},
-		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			if err := rw.Run(ctx); err != nil {
+			if err := dnsRewriteSrv.Run(ctx); err != nil {
 				log.Warn("DNS 重写服务没能监听,配置里有重写规则时这些域名会解析失败", "addr", dnsrewrite.DefaultAddr, "error", err)
 			}
 		}()
@@ -4278,6 +4348,42 @@ func getLastSingboxBuilt() *singbox.Built {
 	lastSingboxBuiltMu.Lock()
 	defer lastSingboxBuiltMu.Unlock()
 	return lastSingboxBuilt
+}
+
+// recordingMihomoBuilder 记住最近一次 mihomo 构建的产物,给部署路径写 config.meta.json 用。
+type recordingMihomoBuilder struct{ inner kernelgen.MihomoBuilder }
+
+func (b recordingMihomoBuilder) BuildMihomo(ctx context.Context) (*mihomo.BuildResult, error) {
+	res, err := b.inner.BuildMihomo(ctx)
+	if err == nil && res != nil {
+		setLastMihomoBuilt(res)
+	}
+	return res, err
+}
+
+func (b recordingMihomoBuilder) BuildMihomoPatch(ctx context.Context, patch map[string]any) (*mihomo.BuildResult, error) {
+	res, err := b.inner.BuildMihomoPatch(ctx, patch)
+	if err == nil && res != nil {
+		setLastMihomoBuilt(res)
+	}
+	return res, err
+}
+
+var (
+	lastMihomoBuiltMu sync.Mutex
+	lastMihomoBuilt   *mihomo.BuildResult
+)
+
+func setLastMihomoBuilt(r *mihomo.BuildResult) {
+	lastMihomoBuiltMu.Lock()
+	lastMihomoBuilt = r
+	lastMihomoBuiltMu.Unlock()
+}
+
+func getLastMihomoBuilt() *mihomo.BuildResult {
+	lastMihomoBuiltMu.Lock()
+	defer lastMihomoBuiltMu.Unlock()
+	return lastMihomoBuilt
 }
 
 // readMetaMap 读当前 config.meta.json。

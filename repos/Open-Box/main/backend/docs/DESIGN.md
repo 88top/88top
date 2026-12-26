@@ -401,3 +401,42 @@
 - 接线：`profile` 默认与校验（`autoRestart must be an object`、`enabled must be a boolean`、`hour must be an integer 0-23`、`days must be an integer 1-30`；显式 null 在 `Service.Patch` 写回 nil 使校验报类型错误而非被 Merge 删除）；`profileKeyIgnored` 忽略 `autoRestart` 防止 PUT 返回 applied；`profileapi.OnAutoRestartPlanChanged` 仅旧新 `Plan.Changed` 后 `Reset`；`update.Scheduler.Tick` 改为 `justStarted=false → tickPrepare → AfterTick → wait`，使自动重启在升级真正开始前看到 `JustStarted`，主程序 `updateSched.AfterTick = autoRestartSched.Tick`；`main.go` 复用 `timezone.Service` 给调度器提供 Location，`RunAutoRestartCore` 先复查更新运行再查内核运行并调用 `deploySvc.Run`，`RestartPanel` 按 `InContainer`/systemd/其它选择 platform 与 `cfg.PanelService`（container 用 `<InstallRoot>/docker/bin/openbox-panel-ctl`）。
 - 面板：`api/openbox.ts` 的 `OpenboxProfile.autoRestart` 类型；`OpenboxAutoRestartControls.vue` 在 `KernelServiceCard` 按钮行内呈现 toggle/间隔/整点下拉与保存提示；提示段落位于按钮行下（`obAutoRestartHint`/`obAutoRestartHintContainer`），更新卡片采用 526 的 `border-t` 分段；保存失败回滚并 toast `ob-auto-restart-plan`；三语键与 `timezoneDescription` 对齐 526。
 - 验证与边界：单测覆盖 Plan/State 只保留 subscriptions 与 0600、DST 日历日、三种面板脚本、成功/停内核/内核错误（清 lastAt/lastTry）/更新刚启动/更新运行与节流/时钟回拨/空结果 busy/间隔/时区/面板失败（清 lastAt/lastTry）/规划代际变化/Reset 仅清四字段；真实设备 `.5` vs `.6` 覆盖 DOM（中文/英文）、`.5`/`.6` 开关与下拉保存、16 组校验、sing-box/mihomo/停内核调度、错误 core/panel、busy:update-running、mid-flight 计划变化、PUT 重置（丢弃未知顶层字段/保留 subscriptions）与状态保留，测后恢复两机基线；仅 `skipped:update-started`、warning 结果与 systemd/container 面板脚本分支未真机触发，由单测/反汇编覆盖。
+
+
+## 43. v0.1.521 统一节点延迟检测同步与移动端订阅标题宽度（对齐 526）
+
+- 延迟历史 store：以 `latencyHistoryVersion` 通知命令式浮层重建；请求序号与 `updatedAt` 水位保护并发快照/批量响应，`applySnapshot` 接受新快照、回退、低于水位保留批量合并名字、同水位旧 seq 丢弃，`sanitizeHistory` 过滤原型键并 `markRaw` 列表，`pollLatencyHistoryVersion` 仍只读比较。
+- 有效地址与历史过滤：`getEffectiveTestUrl` 统一直连→`directTestUrl`、托管组→组 `testUrl`、其余→独立延迟测试/全局设置；`getHistoryByName` 按 block/直连/独立测试/托管组（含故障转移 lane）/普通节点服务端 url+expected 过滤，缺失退回内核 history；`getManagedHistoryByName` 对负载均衡标 node，组自身样本过滤后追加当前叶子较新样本并标 node；`filterLatencyHistory` 成功后保留 `>at` 样本并取末 10 条。`LatencyTag`/`ProxyNodeCard`/`FailoverLaneDetail`/`nodeScore` 点击测速统一走 `getEffectiveTestUrl`。
+- 浮层重建：`NodeLatencyTip` 与 `helper/nodeTip.ts` 在 rich/非富浮层均监听 `latencyHistoryVersion`（rich 另监听 `getLatencyByName` 与故障转移组 `lastRoundAt`），`replaceChildren(makeHistory())` 重建时间线，非富浮层 `onDestroy` 释放 watch；时间线 DOM 带 `data-node-detection-history="latency"` 与每行 `data-detection-value-bar="latency"`/`data-detection-slot`。
+- 移动端订阅卡片：`SubscriptionCard` 增加隐藏测量 sizer（`subscription-title-measure`，绝对定位/隐藏/nowrap）、名称 `minWidth=min(natural,64)` 与 `title` 全名、计数 `whitespace-nowrap tabular-nums`，ResizeObserver 监听标题行及除名称外子元素；仅做名称宽度保护，不引入多 WAN 胶囊（例外 H）。
+- 验证：本地 type-check/build/i18n/静态断言通过；真机 `.5` vs `.6` sing-box/mihomo 浮层 live 更新、不可达 URL 过滤、有效地址请求、节点/策略/订阅页 DOM、390/360 三语长名布局逐项对照，测后恢复基线；既有 `.5` 历史 >10 与 `.6` 旧基线 collector 样本差异未在本项修改。
+
+## 44. v0.1.523 统一圆角下发、概览 Open-Box 内存分项与带宽取消保留历史（对齐 526）
+
+- 客户端圆角同步：`clientapp.Service.GlobalRadius()` 优先读 `config/corner-radius`，缺失才回退 `config/global-radius`，`math.Round` 后夹 0..50，非法回落 16，旧键 15/16 归一 16；`ClientBundle` 顶层加 `globalRadius`（`marshalClientBundle` 同步输出，`fingerprintOf` 保持不含），`RegionsPayload` 加 `globalRadius`，共享配对 `SharePairPost` 将 `globalRadius` 放进配对码封装的明文（与 `gen/link` 一起），HTTP 外层仍只回 `sealed`。客户侧离线和按路由器分别保存属于客户端行为，路由器按请求/同步时刻下发当前值。
+- 系统资源内存分项：`sysres.Memory` 增加 `openboxPanel/openboxKernel/openboxBridge` 指针字段；`parseResidentMemory` 取 `/proc/<pid>/status` 的 `RssAnon+RssShmem`（任一缺失回退 `VmRSS`）；`readOpenboxBreakdown` 统计后端自己、当前内核（沿用 `runsOurConfig` 过滤一次性命令）与 `nut-bridge` 进程，5 秒缓存并在内核 comm 变化时立刻重算；`openbox` 恒为三项之和，无桥接进程时桥接字段为 0。
+- 带宽取消：`RunOnce` 在首次测量后和限流降档重试循环结束后都检查 `measureCtx.Err()`，被取消（父 ctx 取消/服务停止，及既有的前台抢占）时 `requeue` 保留待测项并直接返回，不调用 `record`，因此不覆盖/追加取消样本，原有 `History` 原样保留；恢复后的成功结果才追加一条。
+- 概览 UI：`HardwareLoadCard.vue` 数据改为 `{metric, detail}` 列表；CPU 卡（多核）与 Open-Box 卡（后端返回任一分项）按 `detail` 渲染可点击按钮，`data-cpu-expand`/`data-openbox-expand` 与 `aria-expanded/aria-controls` 对齐；展开区共用 `ExpandTransition`，`openRows` 固定先 CPU 后内存，CPU 行 `contents`、内存行 `app-card-gap col-span-full grid ... col-start-5 / col-start-6`，分别带 `data-cpu-cores`/`data-openbox-memory-breakdown`；三张内存分项曲线共用历史最大 `openbox` 作纵轴；侧栏未改，仍只显示 Open-Box 合计。三语补 `systemMemoryOpenboxPanel/Kernel/Bridge`。
+- 验证与边界：见 `backend/STATUS.md` 2026-12-26 v0.1.523 段；纯客户端的内容过滤重试/降内存与故障转移复核不在本仓库，仅回归路由器接口；`.5` 与 `.6` 的 bundle/regions/共享配对明文、内存分项与三语 UI 逐项对照，测后恢复基线。
+
+## 45. v0.1.524 ChatGPT 解锁检测、部署快照、策略穿透与带宽日测补测（对齐 526）
+
+- 解锁探测（`internal/nodeunlock`）：ChatGPT 首页请求带 512 KiB capture，返回 `cf-mitigated: challenge` 或挑战正文记 `failed/challenge`（前端单独显示「需人机验证」），不再把正常页面误判为可用；同地区近期通过节点按地区保留资格并清理旧版已移除节点；同批复核 Gemini（ISO3→ISO2 地区映射 239 项、最多 2 跳重定向/Cookie）、4GTV（JSON `success` 判定）与 Disney+（GraphQL `RefreshTokenInput`、`QueryEscape`、403 处理）。`internal/unlockfilter` 新增 526 筛选元数据与 `meta_test.go`；账本/调度（`ledger.go`/`scheduler.go`）配合新判定更新。
+- 升级/部署快照：`openbox-panel deploy` 进程置 `deployUnlockSnapshotMode`，`unlockWiring.tokens` 经 `cachedUnlockTokens` 包成只读一次快照（`sync.Once`），整次 `deployOnce` 生成配置都读同一份已保存有效解锁记录；重启内核时派生组不因账本/目录变化丢节点。`internal/nodeunlock` 另增 ChatGPT/Gemini/4GTV/Disney+ 单测（`v524_test.go`）。
+- 策略穿透（`internal/penetration`、`routetest/connview.go`、sing-box/mihomo 生成）：`__uf:p:<policyID>` 包装 selector 承接规则、`__uf:<groupID>:<hash8>` 派生组按启用能力 AND/OR 匹配，`__uf:block` fail-closed；无匹配/待检测时保留前置组链路并给出 `reason`（`目标分流「AI」要求解锁 [...]，当前组内无匹配节点（已拒绝）`），穿透状态区分 active/inactive/blocked/untested/未启用不高亮。
+- 带宽 526 字段：`Status` 增 `maxDailyBytesWithRetries`、`todayDownloadedBytes`、`todayAttemptCount`；`dailyBytes = ceil(24/intervalHours) × 节点 × maxDownloadMB × 1_000_000`，按天周期 `maxDailyBytesWithRetries = 3 × 节点 × maxDownloadMB × 1_000_000`（按小时等于 dailyBytes）；今日用量持久化 `openbox/bandwidth-daily-usage`（`day` 本地日 `2006-01-02`/`bytes`/`attempts`），`recordTodayUsage` 每次尝试累加；失败后 30 分钟自动补测、当日最多补测 2 次、单节点单日最多 3 次（`EnqueueDue` 按 `RetryAt` 重入队，`record` 维护 `Retries/Attempts`，手动失败不安排补测），跨日清零。
+- 前端/三语：新增 `UnlockPolicyPopover.vue`、`openboxPolicyState.ts`，接入代理组标题/移动端、策略穿透与嵌入式组状态、UDP 胶囊（`data-node-udp-pill`/`data-node-udp-transport`）；`RoutingPoliciesCard.vue` 对齐 526 解锁筛选下拉/弹窗/状态与三语（活跃/未启用/检测中/已拒绝/需人机验证等）；`verify-i18n.py` 通过（2793 键）。
+- 验证与边界：见 `backend/docs/RECONCILE-524-STATIC.md` 与 `backend/STATUS.md` 2026-12-26 v0.1.524 段；`.5` v0.1.526 原版 vs `.6` 临时构建 `e799d374…` + dist `335945ac…` 的节点解锁 12 项、sing-box/mihomo 解锁筛选 hash 与穿透链、active/inactive/blocked_untested UI、三语、UDP 胶囊、带宽字段逐项真机对照，测后两机恢复基线哈希；A~H 例外未触碰。
+
+## 46. v0.1.520 Docker 转发伪装排除 openbox-tun 与 Debian 旁路由 send_redirects（对齐 526）
+
+- Docker：`docker/bin/entrypoint` 的 `openbox_docker` `postrouting` 规则改为 `meta iif != 0 iifname != "openbox-tun" oifname "eth0" masquerade`，排除内核 TUN 入向流量进入伪装，避免局域网终端 Full Cone/STUN/WebRTC 的异源新入向 UDP 源地址被改写成容器地址；`OPENBOX_MASQUERADE=0` 仍完全不安装该表。
+- Debian/Ubuntu：`debian/bin/openbox-ctl` 的 `openbox_enable_forward`/`openbox_restore_forward` 支持 fake proc root 环境变量；启动时保留原有 ip_forward/ipv6 forwarding 开关记录（追加去重，不覆盖已记值），并遍历 `conf/*/send_redirects`，跳过 `lo`、`openbox-tun`、非法字符与超过 15 字符的接口名，只把原值 1 的改为 0 并记 `send_redirects:<scope>=1`；停止时从不含符号链接的状态文件恢复 1 并删除，可写 proc 文件直接写，否则回退 sysctl（带点接口名用 slash 形式）。不引入例外 H 的多 WAN 清理。
+- 验证与边界：见 `backend/docs/RECONCILE-520-STATIC.md` 与 `backend/STATUS.md` 2026-12-26 v0.1.520 段；shell 单测进入 CI，真机用 `.5` 526 原版脚本 vs `.6` main 脚本执行同一 fake-proc 脚本（43/43）与真实内核 `nft -c`；`.5`/`.6` 无 Docker/Debian systemd，容器 Full Cone 与 systemd 启停未实测。
+
+## 47. v0.1.521 DNS 刷新与缓存残留（对齐 526）
+
+- DNS 刷新链路：`dnscache.Result` 增 `rewrite/nodeDirectUpdated`，成功判定仍只含内核/dnsmasq/resolved；清缓存前刷新节点直连 IP（sing-box 重写 source 规则集；mihomo 路径不伪报更新），随后内核 flush → `dnsrewrite.Server.Invalidate()` → dnsmasq/resolved。
+- 缓存与 dnsmasq：`EffectiveDomainsMaxCacheTTL` 1..600 默认 600；`system/dnstakeover` 与 initd 支持 `cachesize/max_cache_ttl` 接管、状态、比较、备份头升级与还原，不固化 domains 默认 TTL；不带入 WAN 清理。
+- 内核/入口：core 移除 dnsmasq 出站与 53 回送改 `hijack-dns`；mihomo 纯 TUN 写 DNS 上游 bypass；节点直连解析（`kernelgen.lookupDirectHosts` 与 `mihomo.FilterProfileFakeDirectCIDRs`）过滤 FakeIP 占位段（198.18/15、2001:2::/48、fc00::/18、自定义 `fakeIpRange`），避免 `.6` 旧 main 写出 `198.18.x` 直连 IP。
+- 验证与边界：见 `backend/STATUS.md` 2026-12-26 v0.1.521 DNS 段与 `docs/RECONCILE-521-DNS-STATIC.md`；`.5` `.6` 真机逐项对照并恢复基线，mihomo 节点直连 IP 刷新仅保持不写文件/返回 false。
