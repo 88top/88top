@@ -1044,9 +1044,9 @@ type Settings struct {
 	// (gateway.videomaker).
 	ImageGen string `json:"imageGen,omitempty"`
 	// VideoGen is the model a video request that names none is made with
-	// (generate_video, the gateway's /v1/videos): a model's id, or empty
-	// for one magpie picks (gateway.videomaker). ImageGen's "off" turns it
-	// off too.
+	// (generate_video, the gateway's /v1/videos): a model's id, "off", or
+	// empty for one magpie picks (gateway.videomaker). ImageGen's "off"
+	// turns it off too.
 	VideoGen string `json:"videoGen,omitempty"`
 	// SpeechToText and TextToSpeech are the models speech is turned into
 	// text with, and text read aloud with, when a request names none
@@ -3071,6 +3071,14 @@ func defaultsRef() *Settings {
 	if s := lastDefaults.Load(); s != nil && s.TextSize == DefaultTextSize() {
 		return s
 	}
+	return newDefaults()
+}
+
+// newDefaults is not inlined: its Settings by value, 4 KB, were on the
+// stack of every read.
+//
+//go:noinline
+func newDefaults() *Settings {
 	s := defaultSettings()
 	lastDefaults.Store(&s)
 	return &s
@@ -3104,12 +3112,22 @@ func Ref() *Settings {
 		if os.IsNotExist(err) {
 			return defaultsRef()
 		}
-		s := load()
-		return &s
+		s, _ := owned()
+		return s
 	}
 	if s := sharedFor(b); s != nil {
 		return s
 	}
+	return refParsed(b)
+}
+
+// refParsed is Ref of b, which isn't parsed yet, and owned a copy of
+// loadChecked's. Each has a frame of its own, for the Settings by value on
+// the way: 4 KB each, on the stack of every reader otherwise, a gateway
+// request's among them, though it finds them parsed.
+//
+//go:noinline
+func refParsed(b []byte) *Settings {
 	s, err := parse(b)
 	if err == nil {
 		if s := sharedFor(b); s != nil {
@@ -3117,6 +3135,12 @@ func Ref() *Settings {
 		}
 	}
 	return &s
+}
+
+//go:noinline
+func owned() (*Settings, error) {
+	s, err := loadChecked()
+	return &s, err
 }
 
 // SharedChecked is Shared with LoadChecked's error: the settings without
@@ -3143,8 +3167,19 @@ func RefChecked() (*Settings, error) {
 			return defaultsRef(), nil
 		}
 	}
-	s, err := loadChecked()
-	return &s, err
+	return owned()
+}
+
+// Counted is what the user lets magpie send of itself once a day
+// (internal/stats): that it is used, and with it what it is used with.
+// Settings that can't be read may hold their No, so they let neither go:
+// Shared's defaults for such a file would say yes to both.
+func Counted() (used, with bool) {
+	s, err := RefChecked()
+	if err != nil {
+		return false, false
+	}
+	return !s.NoStats, !s.NoStats && !s.NoUsageStats
 }
 
 // SharedModelIDs is Shared().ModelIDs, read for each model a list is
@@ -4269,8 +4304,8 @@ func saveOwn(s Settings, recording, reads bool) error {
 		}
 	}
 	s.VideoGen = strings.TrimSpace(s.VideoGen)
-	if s.VideoGen != "" && !strings.Contains(s.VideoGen, "/") {
-		return fmt.Errorf("the video generation model must be a model's id such as grok/grok-imagine-video, not %q", s.VideoGen)
+	if s.VideoGen != "" && s.VideoGen != "off" && !strings.Contains(s.VideoGen, "/") {
+		return fmt.Errorf("the video generation model must be a model's id such as grok/grok-imagine-video, or off, not %q", s.VideoGen)
 	}
 	rules, err := redact.CheckRules(s.RedactRules)
 	if err != nil {

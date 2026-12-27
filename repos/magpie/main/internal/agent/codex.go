@@ -325,6 +325,7 @@ var (
 	noticeCodexList    = newNotice("magpie's model list for Codex ({path}) is gone.")
 	noticeCodexDesk    = newNotice("Codex's config names no model list of magpie's for the Codex app (model_catalog_json, {path}), so the app shows ChatGPT's own models alone.")
 	noticeCodexDirect  = newNotice("Codex's config no longer sends its model through magpie (no openai_base_url or model_provider of magpie's), so Codex asks OpenAI for a model OpenAI doesn't have.")
+	noticeCodexRules   = newNotice("This ChatGPT workspace's admin limits which providers Codex may use, so Codex goes past magpie and shows none of its models. Only the admin can change that.")
 	noticeCodexThreads = newNotice("Codex's {key} sends to {url}, not magpie's gateway: a Codex thread started on it goes there when reopened, a magpie model picked in it too.")
 )
 
@@ -836,10 +837,13 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 		return (givenKey(k, "codex") || keyHolds(k, at.gwKey())) && (onGateway(u) || u == at.v1())
 	}
 	putProvider := func() error {
+		table := "model_providers." + magpieID
+		if _, err := codexNameBack(at, path, table, true); err != nil {
+			return err
+		}
 		// a table of the user's own under magpie's id is kept as written,
 		// for dropOwnTable to put back as Codex leaves magpie: Codex keys
 		// its threads on the id, so magpie's has to be there meanwhile
-		table := "model_providers." + magpieID
 		if key := at.key(codexTableWasKey); stashShared()[key] == "" {
 			t, err := edit.GetTOMLTable(path, table)
 			if err != nil {
@@ -1780,8 +1784,16 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 		if on, ok := sessions.CodexThreadOn(dir, magpieID); on || !ok {
 			return nil
 		}
+		// a name magpie gave it by itself isn't kept as the user's; while
+		// that can't be told, the table stays for a later Sync
+		if known, err := codexNameBack(at, path, table, false); err != nil || !known {
+			return err
+		}
+		if t, err = edit.GetTOMLTable(path, table); err != nil || t == nil {
+			return nil
+		}
 		// the Account name field reads the same after (codexNameField)
-		if n := strings.TrimSpace(t["name"]); n == "" || n == magpieID || n == osUserName() {
+		if n := strings.TrimSpace(t["name"]); n == "" || n == magpieID {
 			forget(at.key(codexNameKey))
 		} else {
 			stash(map[string]string{at.key(codexNameKey): t["name"]})
@@ -2518,6 +2530,10 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 			if err := tidyTables(); err != nil {
 				return err
 			}
+			// a name magpie gave its table by itself goes, wired or not
+			if _, err := codexNameBack(at, path, "model_providers."+magpieID, false); err != nil {
+				return err
+			}
 			// model_catalog_json naming magpie's list with the list gone,
 			// as an older magpie's Disconnect could leave it (zwaydot on
 			// X): Codex loads no config at all then. Connected or not, the
@@ -2755,6 +2771,14 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 				if u != at.v1() {
 					return noticeCodexThreads.say("key", "[model_providers."+id+"]", "url", u)
 				}
+			}
+			return ""
+		},
+		// made its provider, magpie isn't left out quietly: Codex says
+		// itself that the workspace doesn't permit it
+		Outside: func() string {
+			if viaBase() && codexKeptOnChatGPT(at, dir, get("model_provider")) {
+				return noticeCodexRules.String()
 			}
 			return ""
 		},

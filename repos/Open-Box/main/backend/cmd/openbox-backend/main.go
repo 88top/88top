@@ -139,6 +139,7 @@ import (
 	subpkg "github.com/timeflysoon/Open-Box/backend/internal/sub"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
 	"github.com/timeflysoon/Open-Box/backend/internal/subshare"
+	"github.com/timeflysoon/Open-Box/backend/internal/sysctx"
 	"github.com/timeflysoon/Open-Box/backend/internal/sysres"
 	"github.com/timeflysoon/Open-Box/backend/internal/system"
 	"github.com/timeflysoon/Open-Box/backend/internal/targetrouting"
@@ -1031,6 +1032,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 算运行时长,侧边栏「运行时长」才有值。CoreComm 读当前内核名(sing-box / mihomo)当进程名。
 	svcCtl := &system.Services{Kind: initKind, Run: system.ExecRunner, RunLog: system.ExecRunnerCap(1 << 20), ProcUptime: system.ReadProcUptime,
 		CoreComm: func() string { k, _ := kernelOf(); return k }}
+	// service/status 整体响应缓存(对齐 526 的 5s 缓存):store 写入(档案/节点/订阅/部署记录等)后失效;
+	// 服务动作与内核切换另在各自入口显式失效。
+	serviceStatusCache := serviceapi.NewStatusCache()
+	st.AddOnChange(func(string) { serviceStatusCache.Invalidate() })
 	// 冲突名单与判定和上游 system/conflicts.mjs 同一份:六个代理插件的 init 脚本 + 运行目录。
 	// 自己的内核服务不在名单里,不用排除。
 	conflictDetector := &system.ConflictDetector{
@@ -1208,6 +1213,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Pending:     pendingWatch,
 		DNS:         dnsSync,
 		Deploy:      coreDeploy,
+		StatusCache: serviceStatusCache,
 		Kind:        initKind,
 		CoreService: cfg.CoreService, PanelName: cfg.PanelService, SingBox: cfg.SingBox,
 		Mihomo: cfg.Mihomo, KernelFile: cfg.RouterKernelFile(),
@@ -1771,6 +1777,14 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	nodeHistory.Observe = nqSvc.ObserveLatency
 	nodequalityapi.Register(srv.Mux(), nodequalityapi.Deps{Service: nqSvc})
+	// v0.1.522:节点/订阅/档案(评分权重、测速周期等)变化后清空订阅评分复用缓存，
+	// 对齐上游 526 Store.OnChange 对 nodes/subscriptions/profile 的 clearCurveCache。
+	st.AddOnChange(func(name string) {
+		switch name {
+		case "nodes", "subscriptions", "profile":
+			nqSvc.ClearCurveCache()
+		}
+	})
 
 	// 自动组后台延迟探测:对齐 462/511 的 latency-scheduler + probeCoordinator。
 	// 定时按 urltest / url-test 组的 interval 探测到期节点,结果写延迟历史并联动节点质量;
@@ -2256,6 +2270,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	kernelapi.Register(srv.Mux(), kernelapi.Deps{
 		Engine: kernelSwitch,
 		Switch: func(ctx context.Context, kernel string) kernelswitch.Result {
+			defer serviceStatusCache.Invalidate()
 			var res kernelswitch.Result
 			gerr := dnsTransitionGuard.Run(ctx, func(gctx context.Context) error {
 				res = switcher.Switch(gctx, kernel)
@@ -2313,7 +2328,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// DNS 域名过滤:设置读写、名单预览、下载名单并应用(应用 = 编规则集 + 走一次完整部署:校验 → 原子替换 → 重启 → 健康检查 → 失败回滚)。
 	// 内核没在运行时只更新名单、不部署,不会为了应用名单把代理启动起来。
 	rulesDir := filepath.Join(cfg.DataDir, "rulesets")
-	fetchList := func(ctx context.Context, u string) ([]byte, error) { return rulelist.Fetch(ctx, nil, u) }
+	fetchList := func(ctx context.Context, u string) ([]byte, error) {
+		return rulelist.FetchForSys(ctx, nil, u, sysctx.Env{})
+	}
 	failoverPlanPath := filepath.Join(cfg.ConfigDir, failover.PlanFileName)
 	// 故障转移检测管理器:按已部署的计划定时测各页签、确认后切换主备。对内核的动作经控制接口(内核没在运行就读不到,
 	// 管理器据此不测不切、稍后重试);启动时先载入已存的计划,每次部署成功后换上新计划
@@ -2900,6 +2917,12 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			}
 			return nil
 		},
+		Core: func() string {
+			if k, err := kernelOf(); err == nil && k == system.KernelMihomo {
+				return "mihomo"
+			}
+			return "sing-box"
+		},
 	}
 	gen.WithFilter(filterSvc)
 	// 查询记录与统计:读 dnsmasq 的查询日志(路径由 -dns-query-log / OPENBOX_DNS_QUERY_LOG 给,默认在内存盘,写 off 就不读);
@@ -2932,7 +2955,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Preview: dnsfilter.NewPreviewer(func(ctx context.Context, u string) ([]byte, error) {
 			return dnsfilter.PreviewFetchURL(ctx, nil, u)
 		}).Preview,
-		Log: qlog,
+		Preflight: filterSvc.PreflightSave,
+		Log:       qlog,
 	})
 
 	// 延迟历史:每个节点 / 组最近 10 次测速,后端记、各浏览器共享;sync 读一次内核的 /proxies 把成功的结果记下来
@@ -3058,9 +3082,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 站点延迟(概览页):请求经内核的面板入站走一遍路由,从内核连接列表认出线路;历史单独存 site-latency-history,不和节点历史混
 	// GET 用面板设置里的「测试站点」;clientAppSvc 在下面才建,所以这里通过闭包取(建好之前为空,用上游默认四个)
 	var clientTestSites func(ctx context.Context) []clientapp.TestSite
+	siteHistory := &latencyhistory.Service{Store: st, File: "site-latency-history"}
 	sitelatencyapi.Register(srv.Mux(), sitelatencyapi.Deps{
 		Service: &sitelatency.Service{
-			Hist: &latencyhistory.Service{Store: st, File: "site-latency-history"},
+			Hist: siteHistory,
 			Snapshot: func(ctx context.Context) (singbox.KernelSnapshot, error) {
 				return kctl.Connections(ctx)
 			},
@@ -3781,7 +3806,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		factoryreset.ClearDirs("过滤名单和内容过滤文本", filepath.Join(cfg.DataDir, "dns-filter"), filepath.Join(cfg.DataDir, "content-filter")),
 		factoryreset.RemoveFiles("内核缓存", filepath.Join(cfg.DataDir, "cache.db")),
 		// 订阅、节点、节点组、档案、面板设置、背景图、各种状态……全部 .json;访问密码留到最后,DNS 接管和虚拟终端的记录是撤销用的、不删
-		factoryreset.Step{Name: "已保存的数据", Run: func(context.Context) error { _, err := st.Clear("auth", "dns-takeover", "terminal-net"); return err }},
+		// 延迟历史现在有内存缓存,清库后同步丢弃缓存与未落盘脏数据,避免旧历史复活或被定时器写回。
+		factoryreset.Step{Name: "已保存的数据", Run: func(context.Context) error {
+			if _, err := st.Clear("auth", "dns-takeover", "terminal-net"); err != nil {
+				return err
+			}
+			nodeHistory.Reset()
+			siteHistory.Reset()
+			return nil
+		}},
 		// 面板设置刚被清空,按随包默认重新播种(上游 wipeAll 之后也再播一次):恢复出厂后面板还是
 		// 上游那套默认外观,而不是前端代码里的出厂值(透明度 90 / 模糊 10 / 没有背景图)
 		factoryreset.Step{Name: "面板默认设置", Run: func(context.Context) error { _, err := panelseed.Seed(st); return err }},
@@ -4157,6 +4190,30 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		}
 		sysresSvc.Start(ctx)
 		return wait
+	}
+	// 最后:等后台采集(含 Collect / 延迟调度器)都停下来后,把延迟历史尚未到防抖时间的脏数据补写盘。
+	// 同时挂上 SQLite 后台维护循环：30s 检查 WAL 截断、180s 做空洞回收，ctx 取消即退出。
+	withResources := background
+	background = func(ctx context.Context) func() {
+		wait := func() {}
+		if withResources != nil {
+			wait = withResources(ctx)
+		}
+		maintenanceDone := make(chan struct{})
+		go func() {
+			defer close(maintenanceDone)
+			store.RunMaintenanceLoop(ctx, cfg.DataDir, log)
+		}()
+		return func() {
+			wait()
+			<-maintenanceDone
+			if err := nodeHistory.Close(); err != nil {
+				log.Warn("延迟历史落盘失败", "error", err)
+			}
+			if err := siteHistory.Close(); err != nil {
+				log.Warn("站点延迟历史落盘失败", "error", err)
+			}
+		}
 	}
 	return srv, background, nil
 }

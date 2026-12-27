@@ -293,7 +293,8 @@ warm-up and model test `askClaude`, `/usage`, and the sign-in's
 `netproxy.EnvForBunWith`: the account's own proxy, else the
 subscription's, else the global one (`netproxy.EnvWith`), with a SOCKS5
 proxy replaced by magpie's loopback HTTP bridge to it (`netproxy.Bridge`,
-as for every bun magpie starts, #1409). Claude Code is built with Bun,
+as for every bun magpie starts, #1409; the bridge's address holds a login
+of its own, and whoever comes without it is answered 407). Claude Code is built with Bun,
 which takes only http:// and https:// proxies: given `socks5://`, every
 request failed as `UnsupportedProxyProtocol`, after about three minutes of
 Claude Code's own retries, as a 502 (#2651). A Claude Code in a WSL
@@ -333,7 +334,8 @@ line (`toolChoiceAsk`) name it as the run was offered it.
 in `toolStart`, for streamed and whole messages, and in `mcpCall` (#2649).
 `tuitools.RunMCP` likewise reports `serverInfo.name = "tools"`; bridge
 internal fallback tools (`waitTool = "tool_wait"`, `web_search_2`,
-`web_fetch_2`), temp folders (`claude-work[-<uid>]`, `claude-run-*`,
+`web_fetch_2`), temp folders (`claude-work[-<n>]`, n being the uid, or
+the account's number on Windows with `%TEMP%` on a drive, `claude-run-*`,
 `claude-images-*`, `claude-tap-*`, `claude-wsl-*`, `claude-preload-*`,
 `tui-tools-*`), and child environments (`cleanClaudeEnvTTL` and
 `claudetui.childEnv` strip all `MAGPIE_*` variables) carry no `magpie`
@@ -2779,9 +2781,10 @@ in magpie's log.
 Claude Code tells its model the folder it runs in as the "Primary working
 directory". A run has no tools of its own: the client's run in the
 client's folder. Run in magpie's shared work folder (`claudeWorkDir`,
-`<tmp>/claude-work-<uid>`), the model was told that folder. It then
-wrote the client's files there, through the client's own tools, while the
-client's own prompt named another folder. Under a real Claude Code client,
+`<tmp>/claude-work-<uid>`, plain `claude-work` in a Windows profile), the
+model was told that folder. It then wrote the client's files there,
+through the client's own tools, while the client's own prompt named
+another folder. Under a real Claude Code client,
 `pelican.html` landed in magpie's folder.
 
 A run therefore starts in the folder the caller names. `clientWorkDir`
