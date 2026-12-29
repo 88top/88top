@@ -6,7 +6,8 @@ Renamed a project folder? See [relocating Claude Code sessions](session-relocati
 
 Every plan you pay for, in one pool, for any agent: Claude Code on your
 ChatGPT Pro, Codex on your Claude Max, Claude Desktop on your GLM Coding
-Plan. When one runs out, the next takes over. [usemagpie.ai](https://usemagpie.ai)
+Plan. When one runs out, the next takes over. Memory, skills and MCP servers
+aren't tied to one agent either. [usemagpie.ai](https://usemagpie.ai)
 
 [![Discord](https://img.shields.io/badge/Discord-join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/vGSnD3ZKQF)
 
@@ -3177,6 +3178,13 @@ With either of those ticked, *Switch Codex's account automatically* or
 auto-switch <codex|claude> off`) turns magpie's own move off: the agent
 stays on the account you sign it in to, even once that is used up, till
 you pick another (xiaoyumuxi on Discord). It is on till you turn it off.
+Under it, once there are two accounts to move to, *Next account* says
+which it goes to: *In order*, the next in the list, or *Soonest weekly
+reset*, the one with room whose weekly allowance resets soonest, as what
+that one has left is lost first (`magpie accounts auto-switch
+<codex|claude> soonest`, `in-order` for the list again; nidhogg1024 on
+X). An account whose 5 hours are used up, or that is past the limit you
+set it, is passed over either way.
 
 Pi's own ChatGPT login (its `openai-codex` entry in `auth.json` under
 `PI_CODING_AGENT_DIR`, else `~/.pi/agent`) can be signed in to a saved
@@ -3455,8 +3463,8 @@ It exposes:
 | `/v1/messages`           | Anthropic Messages         |
 | `/v1/messages/count_tokens` | Anthropic token counting |
 | `/v1beta/models/{model}:generateContent` | Google Gemini (also `:streamGenerateContent`, `:countTokens`) |
-| `/v1/audio/transcriptions`, `/v1/audio/translations` | OpenAI speech to text (multipart, passed through) |
-| `/v1/audio/speech`       | OpenAI text to speech (JSON in, the vendor's audio or SSE streamed back) |
+| `/v1/audio/transcriptions`, `/v1/audio/translations` | OpenAI speech to text (multipart, passed through; DeepSeek's own is asked at its API) |
+| `/v1/audio/speech`       | OpenAI text to speech (JSON in, the vendor's audio or SSE streamed back; DeepSeek's own is asked at its API) |
 | `/v1/models`, `/v1beta/models` | the catalog            |
 | `/v1/codex/models`       | the catalog as Codex's `model_catalog_url` reads it ([Codex on another computer](#providers-and-the-gateway)) |
 | `/api/version`, `/api/tags`, `/api/show` | the catalog as an Ollama server lists it, for a client that takes a custom endpoint only as Ollama (below) |
@@ -3547,6 +3555,26 @@ models are named `provider/model`.
   The answer comes back in the vendor's own format (`json`, `text`, `srt`,
   `vtt`). A provider with no OpenAI-style API is refused; one that has no
   such endpoint answers its own 404.
+- DeepSeek's own speech APIs, with a key of DeepSeek's at
+  `api.deepseek.com`, are two models: `deepseek/deepseek-transcribe`
+  (`/v1/audio/transcriptions`) and `deepseek/deepseek-tts`
+  (`/v1/audio/speech`). The ids are magpie's; DeepSeek's APIs name no
+  model. They are in Settings › Models › Speech as DeepSeek ASR and
+  DeepSeek TTS, and Automatic takes them only when no other provider has a
+  model of that kind.
+  - `deepseek-transcribe` takes a 16-bit PCM WAV (at 8000, 16000, 22050,
+    24000, 32000, 44100 or 48000 Hz) or Opus audio in an Ogg or WebM file,
+    at most 8 MiB and 120 seconds; any other file is a 400 that says so.
+    `response_format` is `json`, `text` or `verbose_json` (with no
+    segments); `srt`, `vtt`, `timestamp_granularities` and
+    `/v1/audio/translations` are a 400. `prompt` and `language` have no
+    field there and aren't sent.
+  - `deepseek-tts` reads up to 10,000 characters in one of DeepSeek's
+    voices, `stella` or `tide` (an OpenAI voice becomes the nearer one).
+    The answer is a WAV, or its samples alone for `pcm`; asked for `mp3`,
+    `opus`, `aac` or `flac` it is a WAV too, and its `Content-Type` says
+    so. `speed` and `instructions` are left out; `stream_format: "sse"` is
+    a 400.
 - Text to speech (`/v1/audio/speech`) takes OpenAI's JSON body
   (`model`, `input`, `voice`, `response_format`, `speed`, `instructions`,
   `stream_format`), its `model` a magpie id such as
@@ -3814,8 +3842,10 @@ there. It prints the file and the runtime's numbers the gateway sends in
 `X-Magpie-Heap-Stats`: the process, `HeapAlloc` (and what is live after the
 collection), `HeapInuse`, `HeapSys`, `StackSys`, `Sys` (all Go took from
 the system; a footprint far above it is outside Go, such as the webview),
-`NumGC` and the goroutine count. The route answers only a program on this
-computer calling it as `localhost` or a loopback address: another machine,
+`samples` (the stacks Go keeps to write this profile; it samples once in
+1 MB, at most 20 frames a stack), `NumGC` and the goroutine count. The
+route answers only a program on this computer calling it as `localhost` or
+a loopback address: another machine,
 a proxy's or tunnel's client, any request with a browser's marks (an
 Origin, listed or not, `null`, `Sec-Fetch-*`, a `Mozilla/` user agent) and
 any other `Host` are refused 403, with a gateway key too. With
@@ -4869,7 +4899,9 @@ assets-pack` also writes the page's scripts without their comments and
 indentation, every statement on its own line still (`internal/jsslim`, which
 reads what it wrote again and stops the build when it isn't the same script),
 and in ASCII (`internal/jsascii`: WebKit keeps a script with one character past
-Latin-1 at two bytes a character for as long as a window is open).
+Latin-1 at two bytes a character for as long as a window is open). The page's
+own stylesheets go in without their comments, indentation and empty lines, and
+in ASCII too (`internal/cssslim`), a fifth smaller.
 `build/datapack` gzips the JSON snapshots the library's market and Codex's
 catalog ship with, about 0.9 MB more. The chat page's zip goes in with its text
 as Zstandard and without the KaTeX .woff and .ttf fonts no browser loads beside
@@ -5785,13 +5817,14 @@ For GitHub:
 
 ## OTLP export
 
-Settings → Observability can export gateway request metadata over OTLP/HTTP
-(JSON). Export is off by default. Set the collector's base URL and optional
-headers, then enable **OTLP export**. **Export metrics** is separately off by
-default; enable it for a collector that accepts duration and token histograms.
-No restart is needed for saved settings. The export is the built-in plugin
-`otel` (Observability in Plugins › Built-in), which stays on while settings
-or the environment say to export.
+Settings → Observability can export gateway request metadata over OTLP/HTTP,
+as JSON, or as Protobuf to a collector that answers JSON with 415 (Phoenix):
+magpie changes over by itself. Export is off by default. Set the collector's
+base URL and optional headers, then enable **OTLP export**. **Export metrics**
+is separately off by default; enable it for a collector that accepts duration
+and token histograms. No restart is needed for saved settings. The export is
+the built-in plugin `otel` (Observability in Plugins › Built-in), which stays
+on while settings or the environment say to export.
 
 For `magpie serve`, environment variables override the saved preferences:
 
@@ -5856,7 +5889,14 @@ Traces include agent, provider, model, token counts (including cache and
 reasoning), HTTP status, timing, route ID, and the name of the gateway key the
 request came with (`magpie.gateway_key.name`, absent without a key; never the
 key's ID or secret). Attempts with the same route ID
-share a trace ID. Chat, Responses, Anthropic and Gemini gateway requests
+share a trace ID. With **Trace agent
+conversations** on, each span of a request also carries its conversation as
+`session.id`, so Phoenix's Sessions, Langfuse's and any backend that follows
+OpenTelemetry's name group a conversation's requests: the session ID the agent
+sends, or, for an agent that sends none (Antigravity's CLI), an ID magpie makes
+by hashing how the conversation opens, which holds none of its text. Without a
+session of its own, an SDK's or an unknown client's call and an agent's helper
+call (a title, a web search) have no `session.id`. Metrics never carry it. Chat, Responses, Anthropic and Gemini gateway requests
 also export a parent request span and child spans for every routing attempt,
 including unbilled failures, retries and fallbacks, so Langfuse can render a
 waterfall. A valid incoming W3C version-00 `traceparent` connects these spans
@@ -5883,7 +5923,8 @@ catalog prices are API-equivalent estimates, not subscription charges.
 
 Enable **Trace agent conversations** to instead export one trace per
 user interaction, grouping model calls and tool executions under an agent
-root. Conversation IDs group those traces into Langfuse sessions. Gateway traces
+root. Conversation IDs group those traces into sessions (`langfuse.session.id` and
+`session.id`). Gateway traces
 remain available until a visible local store covers that exact agent/session.
 For Codex and Pi, a readable session header establishes readiness without
 waiting for a model/tool span. The first request checks a header bounded to

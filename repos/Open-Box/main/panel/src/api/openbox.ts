@@ -1031,6 +1031,14 @@ export interface OpenboxFailoverLane {
   // 手动选择:多节点页签不按测速自动择优,在代理页点选节点(不稳时不会来回跳);不写 = 自动优选
   manual?: boolean
   members: string[]
+  // 动态页签(对齐上游 526):按关键词从当前节点里现挑;不写 mode = 静态
+  mode?: OpenboxGroupMode
+  keywords?: string[]
+  keywordMode?: OpenboxKeywordMode
+  excludeKeywords?: string[]
+  excludeKeywordMode?: OpenboxKeywordMode
+  subscriptionIds?: string[]
+  subscriptionId?: string
 }
 export interface OpenboxFailoverSettings {
   // 单次节点端到端探测的等待上限
@@ -1825,10 +1833,12 @@ export interface OpenboxUpdateProgress {
   total: number | null
   message: string
   running: boolean
-  // 上游 v0.1.493 起:当前下载源(直连 / 某个镜像)、下载速率、切源记录。
+  // 上游 v0.1.526:当前下载源 / 下载进度 / 下载速率 / 切源记录。
   // 都是可选:后端没给就不显示那一行(旧版本后端也能正常跑)。
   source?: string
+  sourceLabel?: string
   transfer?: string
+  speedBps?: number | null
   attempts?: string
 }
 export interface OpenboxUpdateStatus {

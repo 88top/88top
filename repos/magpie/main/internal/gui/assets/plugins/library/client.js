@@ -14,53 +14,7 @@
 function libKey() {
   return hiddenIds().join() + "|" + (state.agents?.length ? arrangeAgents().shown.map((a) => a.id).join() : "");
 }
-// libWay: a row's way to give agents magpie's own server name in the
-// Library, or to turn it on; none in gateway mode (#2091, matrix0487).
-// Settings' rows draw it (app.js, plugins/search), at render time, once
-// app.js is up.
-function libWay(name, label, cls) {
-  if (gatewayMode) return [];
-  const libOff = featuresOff.has("library");
-  const go = el("button", "link " + cls, libOff ? t("Turn on the Library") : label);
-  go.type = "button";
-  go.onclick = async () => {
-    if (!libOff) {
-      if (await show("library") !== false) magpie.call("library", "server", name);
-      return;
-    }
-    go.disabled = true;
-    try {
-      const next = await api("plugins/builtin", { id: "library", on: true });
-      if (state.settings) state.settings.builtins = next;
-      applyFeatures(next);
-      status(t("The Library is on"), "ok", 1500);
-      renderSettings();
-    } catch (err) {
-      go.disabled = false;
-      status(t(err.message), "err");
-    }
-  };
-  const line = el("div", "sub lib-way");
-  line.append(go);
-  return [line];
-}
 
-// agentEnvActs: an agent row's menu item on the Agents page (app.js
-// openAgentMenu) that adds a variable for that agent alone (SecSummers on
-// X), for an agent magpie can give one (agentJSON.Env); with its settings,
-// as one more of its own
-window.agentEnvActs = (a) => a.env && !gatewayMode && !featuresOff.has("library")
-  ? [{ name: t("Add environment variable"), literal: true, icon: "M5.5 3.5h-1.5v9h1.5 M10.5 3.5h1.5v9h-1.5 M6.5 8h3", sep: !agentPrefsOf(a) && !a.fields.length, run: async () => { if (await show("library") !== false) magpie.call("library", "env", a.id); } }]
-  : [];
-
-// libHidden: an entry is hidden on the Library's pages with the plugin's
-// agent it covers, the same client (TRAE CN with trae-local,
-// one_client.go), with every detected host app that shares its folder
-// when the CLI itself isn't here (GitHub Copilot with VS Code /
-// Copilot (JetBrains), #10798), as with its own id
-const libHidden = (a) => isHidden(a)
-  || !!a.covers?.some((id) => isHidden({ id }))
-  || !!(a.sharedBy?.length && a.sharedBy.every((id) => isHidden({ id })));
 
 magpie.plugin("library", (ctx) => {
   // every check of the plugin's below is libHidden's; bare { id } checks
@@ -1723,30 +1677,14 @@ magpie.plugin("library", (ctx) => {
     }
     return new Set(now.split(",").filter(Boolean));
   }
-  function allTabs(n = () => "") {
-    const off = tabsAgentless() ? null : untaken();
-    return tabsAgentless() ? [
-      ["instructions", t("Instructions")],
-      ["memory", t("Memory")],
-      ["mcp", t("MCP servers") + n("mcp")],
-      ["skills", t("Skills") + n("skills")],
-    ] : [
-      ["instructions", t("Instructions")],
-      ["memory", t("Memory")],
-      ["mcp", t("MCP servers") + n("mcp")],
-      ["skills", t("Skills") + n("skills")],
-      ["hooks", t("Hooks") + n("hooks")],
-      ["env", t("Environment variables") + n("env")],
-      ["subagents", t("Subagents") + n("subagents")],
-      ["commands", t("Slash commands") + n("commands")],
-      ["rules", t("Rules") + n("rules")],
-      ["plugins", t("Claude plugins") + n("plugins")],
-      ["rtk", "RTK"],
-      ["bili", "billion-context"],
-      ["ctxmode", "context-mode"],
+  function allTabs(n) {
+    const few = tabsAgentless();
+    if (few) return libTabs(few, n);
+    const off = untaken();
+    return libTabs(few, n, [
       ...(hasPi() ? [["pi", t("Pi packages")]] : []),
       ...(hasOmp() ? [["omp", t("omp plugins")]] : []),
-    ].filter(([id]) => !off.has(id) || id === askedTab);
+    ]).filter(([id]) => !off.has(id) || id === askedTab);
   }
   const hiddenTabs = () => new Set(String(ctx.config.hide || "").split(",").map((x) => x.trim()).filter(Boolean));
   let askedTab = ""; // a hidden tab another page opened, shown while it is open
@@ -15695,6 +15633,15 @@ magpie.plugin("library", (ctx) => {
   // a search API (provider.SearchVendors)
   const WEB_SEARCHES = { tavily: true, "brave-search": true, exa: true, firecrawl: true, anysearch: false };
 
+  // An added one's sheet: its name in the library, and the way out of it
+  // again, asked for as its own row does (KkitHello31319 on X: once a skill
+  // was added, nothing here took it out, only its row in Skills did).
+  function addedBar(x, list, remove) {
+    const own = (list || []).find((o) => o.name === x.have);
+    return [...(own ? [button(t("Remove from the library"), "danger", () => remove(own))] : []),
+      el("span", "mk-have", t("In the library as {name}", { name: x.have }))];
+  }
+
   // A market server up close: what it is, what it needs, and who gets it.
   function serverSheet(x, checked) {
     const all = mcpAgents();
@@ -15794,7 +15741,7 @@ magpie.plugin("library", (ctx) => {
       });
       bar.append(go);
       save = () => go.click();
-    } else bar.prepend(el("span", "mk-have", t("In the library as {name}", { name: x.have })));
+    } else bar.prepend(...addedBar(x, lib.servers, confirmRemoveServer));
     ed.append(bar);
     modal = { save };
     openLib(ed);
@@ -16365,7 +16312,7 @@ magpie.plugin("library", (ctx) => {
       });
       bar.append(go);
       save = () => go.click();
-    } else bar.prepend(el("span", "mk-have", t("In the library as {name}", { name: x.have })));
+    } else bar.prepend(...addedBar(x, lib.skills, confirmRemoveSkill));
     ed.append(bar);
     modal = { save };
     openLib(ed);

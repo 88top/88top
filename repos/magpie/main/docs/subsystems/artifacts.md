@@ -506,6 +506,9 @@ Declaring:
   notification shows. `Menu.popup` has the one dialog's place, so a question
   of the shell's closes it. On Windows it is opened for a window of its own,
   made for it on the thread that shows it (`nativePopupMenu`).
+  A page's tray icon is made while magpie runs, so Wails puts it up as it
+  is made (`newTray`); a second `Run` puts up another that can't be taken
+  away.
   An icon is decoded by magpie and handed to the system as a PNG
   (`decodeDesktopIcon`), never as the page sent it. A global shortcut has
   Command, Control or Option, or is a function key (`parseMacAccelerator`):
@@ -1057,7 +1060,10 @@ served only in the shell, in a browser with `MediaRecorder`.
   speech-to-text model (`AudioModel(catalog.ServesTranscription)`,
   Automatic the first one a provider serves) through `transcribe` as
   the `artifacts` agent, so masking, routing and Usage are the
-  transcription route's. With no such model, or with it off, it answers `unavailable`,
+  transcription route's. The recording goes as the browser made it, except
+  to DeepSeek, which takes no WebM (its Opus is put in an Ogg) and no MP4
+  (a WKWebView older than Safari 18.4 records nothing else, and is told
+  so). With no such model, or with it off, it answers `unavailable`,
   and at most 120 pieces a minute per artifact (`rate_limited`).
 - While it listens, the shell shows "Listening" and Stop at the bottom.
   Stop, Escape in the shell, or an Escape in the page that nothing there

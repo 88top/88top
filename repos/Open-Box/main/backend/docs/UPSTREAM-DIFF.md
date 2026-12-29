@@ -377,13 +377,13 @@ main 以前只有“档案”会按默认值算，面板设置完全没播种 �
 ### 改法
 
 1. **随包播种**（`backend/internal/panelseed`，新增）：内嵌 509 的
-   `defaults/storage-defaults.json`（80 个 key，含 `config/access-*` 过滤规则）与
-   `defaults/background-image.txt`；`Seed(st)` 在「库里还没有任何 `config/*`」时写入 80 条设置
+   `defaults/storage-defaults.json`（上游 80 个 key 另加 `config/custom-background-enabled=true`，共 81 条，含 `config/access-*` 过滤规则）与
+   `defaults/background-image.txt`；`Seed(st)` 在「库里还没有任何 `config/*`」时写入 81 条设置
    + `__background_image__`（裸 data URL，与上游一致；main 读取时两种写法都认）。
 2. **一次性补账**（同包 `Repair(st)`）：给“在这套逻辑之前装上的机器”补一次默认背景 ——
-   仅当**既没有背景图、也没有背景地址**时写入随包图 + `local-image-…`；透明度 / 模糊
+   仅当**既没有背景图、也没有背景地址**时写入随包图 + `local-image-…` + `custom-background-enabled=true`；透明度 / 模糊
    **只在还是前端出厂值 90 / 10 时**才改成 75 / 7（用户调过的值不动）。标记键
-   `openbox/repair/panel-defaults-20261209`，只跑一次；用户之后清掉背景不会被塞回来。
+   `openbox/repair/panel-defaults-20261228`，只跑一次；用户之后清掉背景不会被塞回来。
 3. **恢复出厂设置**：在清空数据之后补一步 `panelseed.Seed`，重置完还是上游那套默认外观
    （上游 `wipeAll` 之后也再播一次）。
 4. 顺带修 `store.Clear`：官方库里有带子路径的 key（`openbox/repair/…`、`openbox/private/…`、
@@ -441,11 +441,11 @@ iconify 走 `https://api.iconify.design/search?query=&limit=&start=` 与
 
 ### 复验
 
-- `go test ./internal/panelseed/`：全新安装播 81 行（80 设置 + 背景图）、已有设置不覆盖、
-  幂等、补账只做一次、用户调过的 60/20 不动、已有背景图不覆盖。
+- `go test ./internal/panelseed/`：全新安装播 82 行（81 设置 + 背景图）、已有设置不覆盖、
+  幂等、补账只做一次、用户调过的 60/20 不动、已有背景图不覆盖；默认图解码 SHA256 锁定为 526 值。
 - `go test ./cmd/openbox-backend/`：`TestFreshInstallSeedsPanelDefaults` 走完整装配 →
-  `GET /api/storage` 返回 80 条（`corner-radius=16`、`dashboard-transparent=75`、
-  `blur-intensity=7`、`custom-background-image=local-image-1788361724032`）、
+  `GET /api/storage` 返回 81 条（`corner-radius=16`、`dashboard-transparent=75`、
+  `blur-intensity=7`、`custom-background-enabled=true`、`custom-background-image=local-image-1788361724032`）、
   `GET /api/background-image` 返回 `data:image/jpeg;base64,…`。
 - `.6`（v1.1.525 真机，换新后端 + 新 dist）启动日志
   `已补上随包默认面板背景(此前没有播种逻辑的老安装)`；`/api/storage` 变为 75 / 7 /
@@ -1505,3 +1505,75 @@ detour 算法实测（改 `dns.proxy` → 部署 → 读 `config.json` → 恢�
 - 上游差异（对比 v0.1.526 `.5` 源码树与 main 旧补丁集）：sing-box 72 相对 70 新增 nftables `userdata.Get/GetUint32` 非 TLV/截断边界保护、probe 启动 barrier/StartedAt/reusable、urltest keepAlive 注销、DNS 响应 TTL clamp 到 600s、带宽目标放宽（518）与结构化 409、memory RSS `RssAnon+RssShmem` 优先/回退 VmRSS、rule_set 共享 fsnotify watcher、fw4 非 TLV 忽略等；mihomo .33 新增 `replace github.com/metacubex/nftables => ./deps/nftables` 与同款 userdata 边界修复、masque `NodeResolver` 透传、sing-tun legacy iptables pass mark 兼容、`listener/sing_tun/server.go` pass mark/auto-redirect mark 修复、`hub/route/openbox_bandwidth.go` 518 放宽与结构化 409；上游同时带入 C（`openbox_business*`/`business_preference`）与 H（`wan_exits*`/`ResolveWanExit`/`SetWanExitResolver`/`ResetOpenBoxTransport`/`PaceStateless`/相关 dialer mark 与 deps rebind）实现。
 - 对齐：按 A~H 例外过滤后合入全部非 C/H 变更。sing-box 锁升 `1.14.4-openbox-72`，补丁集 `87a3bd07…75d7`，整树 `b1a1bb0e…4ed5e0`；mihomo 锁升 `v1.19.34-openbox.33`，补丁集 `f69a636f…441c`，整树 `6a05fc93…4d5483`；mihomo `deps/baselines.json` 增至五个分叉（新增 nftables 基线/overlay/补丁），主模块补丁 71 文件覆盖；`prepare-source.sh`/`versions.sh`/`versions.env`/`upstream-state.json`/锁与文档同步；`publish-kernel-sources` 在推送后上传新整树资产供 `verify-replay.sh` 按锁校验。C/H 未引入。
 - 验证与真机：两内核 fresh replay 与目标树逐文件一致（2384/2384、1583/1583），对照上游 526 只剩 C/H 例外；sing-box userdata/fw4 回归、mihomo nftables userdata/sing-tun legacy iptables 测试在 `.6` Linux 实机通过；Linux amd64/arm64 静态构建通过；`.5` 原版与 `.6` 临时部署对照双内核版本、health、service/status、pendingRestart、conflicts、API Key、真实 `/api/open/probe/url` 探测与异常 userdata 注入回归后恢复基线。详见 `backend/STATUS.md` 2026-12-28 段与 `backend/docs/RECONCILE-526-KERNELS-STATIC.md`。
+
+## v0.1.526 Docker x64/arm64 离线镜像包（追加，对齐 526）
+
+- 上游 526：Release 发布 `open-box-v0.1.526-docker-linux-x64.tar.gz`（70,074,095 B）与 `-arm64.tar.gz`（66,027,436 B）及同名 `.sha256`；`docker/install.sh` 按 `open-box-$VERSION-docker-linux-$ARCH.tar.gz` 下载并要求同名 `.sha256`、`--offline --archive/--image`；`scripts/build-docker.sh` 校验 `meta.version` 为 `vX.Y.Z`、`meta.sourceCommit` 40 位 hex（`EXPECTED_COMMIT` 可强制）、tag 默认 `open-box:<版本去v>` 并拒绝不匹配；`docker/bin/panel-env` 526 档位为 <384MiB `48MiB/65`、<768MiB `72MiB/75`、<1152MiB `104MiB/75`、<1536MiB `176MiB/100`、其余 `224MiB/100`。
+- main 对齐：`scripts/build-docker.sh` 与上游 526 同步；`backend/packaging/build-package.sh` 的 `meta.json` 增 `sourceCommit`（`GITHUB_SHA` 优先/本地 `git rev-parse HEAD`，40 位 hex 校验）；新增 `scripts/build-docker-archive.sh` 导出离线镜像 tar.gz+`.sha256` 并核对镜像架构；`.github/workflows/release-backend.yml` 新增 `docker-image` 双架构 job（amd64→x64、arm64→arm64，QEMU+Buildx，needs prepare/package）与 release 汇总/归档校验/notes，Release 自动带 Docker x64/arm64 资产；`docker/bin/panel-env` 同步 526，`docker/README.md` 更新自研版本/离线构建说明。`docker/install.sh`/`Dockerfile`/entrypoint/compose 除主仓库地址与 520 既有修正外保持 526。
+- 验证与边界：见 `backend/STATUS.md` 2026-12-28 Docker 段与 `backend/docs/RECONCILE-526-DOCKER-STATIC.md`。WSL2 Docker 26 完成 x64 构建/加载/容器 health/`openbox_docker` 表（=1 有、=0 无）与 `open-box:0.1.526` 原镜像对照、arm64 QEMU 构建/加载/架构核对、`build-package` meta `sourceCommit` 两种来源实测、`panel-env` 8 点边界与拒绝路径；`install.sh --offline --archive` 因上游 526 install/compose 未设置 `eth0.send_redirects=0`（entrypoint 要求 all/default/eth0）在 WSL Docker 26 启动阶段失败，已如实记录且未改上游脚本；arm64 未做原生运行（仅 QEMU 构建/加载/哈希核对），实际 Release 资产与在线安装解析在下一项发版后复核。
+
+
+## v0.1.526 Geo 快照与三语分类（追加，对齐 526）
+
+- 上游 526 基线：`.5` meta/manifest 与上游 `v0.1.526` Release 的 `geodata-0683769f25b4b938e7242632837e846df546de38-sources.tar.xz`（sha256 `e32b0cf2…d3d1`）为 GeoSite 2041 + GeoIP 261，源码包 2041/261 个 JSON 与 526 dist `geo-catalog-BENzR0Zr.js` 名单一一对应；526 dist 导出 `GEO_CATALOG_VERSION="0683769f…de38"`（与 manifest/manifest geoVersion 同值），三语含 `telemetry` 属性拼词；462 旧基线为 `4629f768…`/2025+260。main 源码 `panel/src/constant/geo-catalog.ts` 只有 1899+260 且无版本导出；`gen-geo-catalog.mjs` 仍取 SagerNet；发布端追 MetaCubeX `sing` 头，v1.1.557 误用 `1cd84e0c…`（2052/261），与 `.5` 不一致。
+- main 对齐：`panel/src/constant/geo-catalog.ts` 按 526 dist 转为 TS（`GEO_CATALOG_VERSION=068…`、2041/261、467 条 @ 变体、三语文本与 526 一致，移除 3 个已删 `@ads`）；`gen-geo-catalog.mjs` 改用 MetaCubeX `geo/` 快照（默认 068，支持 `GEO_SOURCE_DIR` 离线/API 在线）并输出版本；新增 `verify-geo-catalog.mjs`（`npm run check:geo`）；`versions.env` 更新 `GEODATA_PIN_REF/ASSET/SHA256` 为 526 值，`check-upstream.py`/`.sh` 支持 pinned 提交号，`release-backend.yml` 固定 `GEODATA_SOURCE=pinned` + `OPENBOX_GEODATA_BASE=…/v0.1.526`。`geo-catalog` 构建产物 SHA256 与 526 dist 解压值完全一致；A~H 未改。
+- 验证与边界：见 `backend/STATUS.md` 2026-12-28 Geo 段与 `backend/docs/RECONCILE-526-GEO-STATIC.md`。本地离线/在线生成脚本幂等、目录门禁/type-check/build/三语 2793/Go 全量（仅 Windows 既有 mihomo/nsprobe 失败）通过；WSL pinned 编译的 2302 份 `.srs` 与 `.5` geodata 解包件逐文件 SHA256 全等；`.6` 临时部署后 `/api/openbox/update/status` geoVersion/counts 与 `.5` 一致、2302 文件与 manifest 全等、Edge 三语下拉 4 个查询与 `.5` 逐项一致；测后 `.6` 恢复 v1.1.557 基线。`geoDate` 的 YYYY-MM-DD 与 `.5` manifest 时间戳语义差异按 main 现有 `geodata.json` 契约保留。另记录 v1.1.557 Release 资产复核（Docker x64 加载/健康/规则、arm64 config、OpenWrt 包 meta），实际 `docker/install.sh --offline --archive` 因上游 526 未设 `eth0.send_redirects=0` 仍失败，按对齐约束未改上游脚本。
+
+## v1.1.558 发布资产、Geo 校准加载与 LuCI 上传边界（追加，对齐 526）
+
+- 发布结果：`release-backend.yml` run `52207366765`（`ba269f6f`）8 job 全 success，Release `v1.1.558` 非 draft，`target_commitish=ba269f6f…f4f6`；发布后工作流自动提交 `004c6c77` 把 `backend/packaging/upstream-state.json` 的 `geodata.ref/commit` 更新为 526 pin `0683769f…de38`（未手改上游状态文件）。
+- Release 资产：下载 x64 `.apk/.ipk`、x64/arm64 Docker `.tar.gz` 与 `.sha256`，`sha256sum -c` 全 OK；各包内 `meta.json` 的 `version=v1.1.558`、双内核 `openbox-72`/`openbox.33`、`sourceCommit=ba269f6f…f4f6`、`geoVersion=0683769f…de38` 一致；`.apk` 内 `geo-catalog-BENzR0Zr.js` SHA256 `2084b2a3…4712` 与 `.5` 相同，`geodata.json` 2041+261。x64 Docker 归档 `docker load` 后 `open-box:1.1.558`（amd64/linux），容器内 `openbox-panel version=v1.1.558`、`geodata` 目录 2303 项，补 `--sysctl net.ipv4.conf.eth0.send_redirects=0` 后 `healthy` 且 `/api/health` 200；arm64 仅 config/meta 架构核对，未原生运行；测试后清理镜像，WSL 回基线。见 `backend/docs/RECONCILE-526-DOCKER-STATIC.md` 4.5。
+- `.6` 真机安装与 LuCI 边界：ImmortalWrt 25.12.1（apk-tools 3.0.5）上真实 Edge headless 登录「系统→软件包→上传软件包…」上传 Release `.apk`，确认框显示大小 59.19 MiB、SHA256 与 Release 一致；点击安装时标准 LuCI `/usr/libexec/package-manager-call` 执行 `apk add /tmp/upload.apk`，因包未签名返回 `ERROR: /tmp/upload.apk: UNTRUSTED signature`（退出码 99）。README 离线安装段已注明该现象与 `apk add --allow-untrusted` SSH 兜底；按该口径真机安装 Release `.apk` 成功（v1.1.558-r0、health 200、`/api/openbox/update/status` 的 geoVersion `068…de38`/2041+261/双内核版本与 `.5` 一致，dist index 与 Release 包相同），随后精确恢复 `.6` 测前 v1.1.557 手工基线（含 apk DB 哈希 `5578d477…b27d`、apk 未登记、文件哈希、health/服务状态），`.5` 未改。本轮未改路由器系统脚本/未伪造签名；`.ipk` 无 OpenWrt 24/opkg 真机仅做结构与 meta 核对。证据见 `backend/STATUS.md` 2026-12-28 v1.1.558 段与 `backend/docs/RECONCILE-526-GEO-STATIC.md` 3.4/3.5。
+
+## v1.1.559–v1.1.562 升级解包、LuCI 上传/页升级与 526 进度对齐（追加）
+
+- 上游/主支差异：526 用 `scripts/update.sh` 的 `tar -xzf` 解包扁平 Release 且冒烟跑 `bin/openbox-panel version`；main 自研 Go 更新器曾把根级 `BUILD-INFO.json`/`uninstall.sh`/`update.sh` 判作第二顶层目录并仍冒烟旧名 `bin/openbox-backend`。526/自研发布包均不带签名，ImmortalWrt 25.12 的 `/usr/libexec/package-manager-call` 不传 `--allow-untrusted`，标准 LuCI 上传安装未签名 `.apk` 报 99。526 的升级进度/弹窗使用 `source/sourceLabel/item/attempts/speedBps` 与三行详情（源/进度+速度/切源记录），main 缺字段且面板重启后无 job 时 `Status()` 回落 `idle`。526 升级脚本回退完整包时不会保留可选 `components.json` 失败造成的直连禁用标志。
+- main 对齐：`backend/internal/update` 根级普通文件按扁平包接收、冒烟改 `openbox-panel version`；`job.go` 补 526 进度字段与 0.5s 速率，`service.go` 从 `update/journal.json` 恢复 `committing/restarting_core/done/failed`（按当前版本过滤旧日志）；`panel/src/api/openbox.ts`、`composables/openboxUpdate.ts`、`OpenboxUpdateDialog.vue` 对齐 526 三行弹窗/格式化。`openwrt/bin/package-manager-call`+`luci-apk-compat.sh` 仅在 OpenWrt+apk+root 下包装 `install` 的本地 `.apk` 为 `apk add --allow-untrusted`，保留 `.openbox-orig`，面板启动/init 幂等安装、`cleanup` 还原，不改固件原脚本/签名/例外 F。`scripts/update.sh` 条件把根 `geodata/` 纳入 `COMPONENTS`，并在 `prepare_go_component_update` 的可选清单缺失/schema:1/plan 失败回退分支复位 `TRUSTED_DIRECT_BROKEN=0`，修复 LuCI 页升级报 `.sha256` 下载失败。未触碰 A~H，`uninstall.sh`/例外 F 语义未改。
+- 验证与边界：`backend/STATUS.md` 2026-12-28 v1.1.559/560/561/562 段与 `backend/docs/RECONCILE-526-UPGRADELUCI-STATIC.md` 第 3 节；v1.1.559/560/561/562 Release run `52219653622`/`52221580212`/`52227693103`/`52230838249` 全 success。`.6` 实测 `update.sh` 与 LuCI 页升级跨版本成功、根 Geo 与 `.5` 一致、LuCI 上传未签名 `.apk` 走 `--allow-untrusted` 成功、面板升级弹窗字段/完成状态与重启后 `done` 保持；测后 `.6` 精确恢复 v1.1.557 基线，`.5` 未改。边界：浏览器脚本 `ui_update_result.json` 的 `ok:false` 为隐藏弹窗 DOM 计数导致，独立 `after_reload_verify.json` 已确认无可见弹窗/无 `idle`；重载前首采样短暂显示初始 `idle`，同期 API 已 `probing`。
+
+## v1.1.526 API Key 空态加号、面板背景默认开启与首次水合（追加）
+
+- 上游/主支差异：526 `EmptyState` 的 action 按钮用 Heroicons PlusIcon（dist path `M12 4.5v15m7.5-7.5h-15`），main 用 `ArrowRightIcon`；526 新装默认开启面板背景并显示 `local-image-1788361724032` + 随包 JPEG（解码 29,187 B，SHA256 `77479b6d…a066e8`），main 图片/地址相同但 `panelseed` 种子缺 `config/custom-background-enabled`，且首次 `/api/storage` 水合只写 localStorage 不派发 StorageEvent，Vue 设置 ref 不更新而显示空地址/无背景。
+- main 对齐：`panel/src/components/common/EmptyState.vue` 改 `PlusIcon`；`panel/src/helper/persistentStorage.ts` 初次水合改 `replaceLocalSnapshot(mergedSnapshot, true)` 同步设置 ref 与背景 watcher。`backend/internal/panelseed/defaults/storage-defaults.json` 加 `custom-background-enabled=true`（共 81 条），`RepairKey` 升为 `openbox/repair/panel-defaults-20261228` 并为无图/空地址旧安装补默认图、地址与开关；默认图单测锁定 526 JPEG SHA256。
+- 验证：见 `backend/STATUS.md` 2026-12-28 面板背景段与 `backend/docs/RECONCILE-526-BACKGROUND-EMPTYSTATE-STATIC.md`。`.6` 临时构建对旧数据与删除 data 后全新安装均显示开关开启/默认地址/背景图（新装日志 `rows=82`，`/api/background-image` 38,939 B），API Key 空态为加号；测后 `.6` 完整恢复 v1.1.557 基线并还原 `/usr/libexec/package-manager-call` 原文件，`.5` 保持 v0.1.526。边界：开关仍可切换（与 526 一致），默认开启；用户主动清空后 Repair 不回填。
+
+## 内核版本探测失败缓存修复（追加）
+
+- 问题：`cachedVersion`（`internal/singbox/version.go`）把失败（含 context 取消/升级瞬时无法执行导致的 `ok:false,raw:""`）按 binary size+mtime 永久缓存，面板不重启就一直显示“内核版本未知/不可用”，即使二进制已可执行。修复为只缓存成功（`v.OK`）结果，失败不落缓存，后续请求重试成功；成功仍按 size+mtime 命中避免重复起进程。新增取消 context 与瞬时失败重试 Linux 单测；`.6` 验证重启前接口 `ok:false`、重启后 `ok:true`，详见 `backend/STATUS.md` 2026-12-28 内核版本段与 `backend/docs/RECONCILE-526-KERNEL-VERSION-CACHE-STATIC.md`。
+
+## 更新检查/升级网络链路（2026-12-28，追加）
+
+- 上游 526 对照：`scripts/update.sh`（upstream/main 与 v0.1.526 应用包同 sha256 `584840b2…`）明文使用 `OPENBOX_FETCH_PROXY=127.0.0.1:7891` 与 `BUILTIN_MIRRORS`（ghfast/gh-proxy/gh.llkk），依次尝试直连/镜像；526 应用包内 LuCI `main.js` 与本仓库仅差 `REPO` 一处。
+- 修复：backend `internal/update/{check,fetch,job}.go` 按 526 面板策略改为本机 7891 代理感知、内置镜像（gh-proxy 优先）、releases/latest 302 + 镜像 API + atom 兜底、下载来源回退与 32KB/s 低速换源、open 重试 3 次；`scripts/update.sh` 所有来源在有代理时先走 7891 重试 6 次（镜像顺序 gh-proxy 优先）、探测连接超时 3s、获取脚本阶段 status 用 `probing`；Go 单来源 6 秒上限；`openwrt/bin/open-box` 的 `fetch`/`_ob_head_tag` 同样代理重试；发布工作流新增 `release-notes.md` 资产供说明兜底。
+- 验证与边界：见 `backend/docs/RECONCILE-526-UPDATE-NETWORK-STATIC.md`（本地单测、`.6` 检查/后端更新/LuCI 更新/LuCI CLI 检查、v1.1.563 基线恢复）；未改例外 F/H 与安装事务语义，未改 `.5`。
+
+## 更新检查/升级网络链路追加（v1.1.565/v1.1.566/v1.1.567 预备）
+- `openwrt/bin/open-box check`：有本机代理时按 gh-proxy → ghfast → gh.llkk → 直连顺序，优先用镜像 GitHub API 返回 `tag_name`，缺失时回退 `releases/latest` 302 与 `releases.atom`；拿到不小于当前版本的明确最新号立即返回，不再串行校验各源 `update.sh.sha256`。`fetch` 对 curl rc=22（HTTP 4xx，如缺 `components.json` 404）不再重试。
+- `scripts/update.sh`：`fetch_to_file_probe` 遇 rc=22 立即返回（组件清单 404 不再按重试次数白探多轮）。
+- 上述 CLI/脚本改动已在 main `fc76bd24`，本地单测与 `.6` 临时部署验证通过；v1.1.567 Release 待触发。
+
+## update.sh 回归上游 526 明文（2026-12-28 修正）
+- `scripts/update.sh` 改为 upstream/main v0.1.526 整份脚本；仅保留 `REPO`/安装 URL、根 `geodata/` 组件适配、`components.json` 缺失时的 `TRUSTED_DIRECT_BROKEN=0` 复位。本轮自行添加的 `OPENBOX_FETCH_TRIES` 重试、镜像顺序、超时、`probing` 改写均已删除。
+
+## 订阅拉取自动回退与删除确认（2026-12-28，对齐 526）
+- 526 `configapi.fetchOneURL` 在 Go HTTP 直连传输失败且地址非内网/本机时用本机面板代理 `http://127.0.0.1:7891` 重试，仍失败再用系统 curl 回退（`curlFetch`/`curlChildEnv`/`curlFetchText` 等）。main 原默认 Fetcher 只有一次 Go HTTP 直连。
+- 对齐：`subs.New` 默认 Fetcher 增加 `localPanelProxyURL` 探测与 Go HTTP 经 7891 重试；仍失败用系统 curl（URL/UA 经 stdin `--config -`，避免进程参数泄露），返回与 Go 路径一致的 `FetchError`/用量；`sub.DescribeHTTPStatus` 导出共用。显式 `proxyOutbound` 的请求不改变出口。`SubscriptionsPage.vue` 删除确认弹窗按钮移入 `#footer` 与 526 一致（弹窗标题/文案原先已存在）。
+- 验证：见 STATUS 2026-12-28 段；`.6` 真机预览/刷新在首个连接 RST 后回退成功，删除弹窗实测存在；测后恢复 v1.1.563 基线。
+
+## 订阅删除耗时与添加订阅忙碌底栏（2026-12-28，对齐 526）
+- 删除订阅：526 前端/后端均同步等待热更新（`handleSubscriptionDelete` → `runApplyNow`），但 `PrepareMihomoRuleProviders` 用源 `.srs` 内容 sha256 + `boundedLRU` 缓存已转换的 Mihomo provider；main 修复前每次热更新都对全部规则集重新 decompile + convert-ruleset（`.6` 实测 `Converter.Convert` 约 8.36s，整次删除约 9.8s）。main 在 `mihomo.Converter` 增加同口径源指纹缓存并校验目标文件存在，删除耗时降到约 1.4s（UI 端到端约 1.7s）。
+- 添加订阅底栏：526 的进度 helper 仅在总条目数 > 1 时给确定百分比（`oeProbeForEagerK22 > 1`）；单条时 `percent=null`，只显示 `loading loading-spinner loading-xs text-primary shrink-0` +「正在热更新到内核…」。main `subscriptionProgressPercent` 修复前对单条也返回 88/92/96/98，导致多出绿色确定进度条；改为 `total <= 1` 返回 `null` 后与 526 截图一致（保存按钮 spinner 类名两边一致）。
+- 验证与恢复：见 `backend/docs/RECONCILE-526-SUBSCRIPTION-DELETE-PROGRESS-STATIC.md` 与 STATUS 2026-12-28 段；未改例外 F。
+
+## 订阅节点卡片悬停/选中底色（2026-12-29，对齐 526）
+- 526/462：`:root --app-interactive-hover:#f1ead6`，暗色主题列表（含 forest、不含 emerald）才覆盖 `#264b3d`；订阅管理页节点卡片高亮为 `:hover` 使用该变量，实测 526 hover `rgb(241,234,214)`、深色文字。main 修复前把 emerald 也套成 `#264b3d`（`.6` 实测 hover `rgb(38,75,61)` 深底深字），且残留 337 时代的 `.proxy-node-card-active` 强制实心底色旧规则。
+- 对齐：`panel/src/assets/main.css` 仅让 `[data-theme='forest']` 使用 `#264b3d`（emerald 保持 `#f1ead6`），并删除过时的 `.proxy-node-card-active` 强制底色规则；未改 `ProxyNodeCard.vue`。
+- 验证与恢复：见 `backend/docs/RECONCILE-526-SUBSCRIPTION-CARD-HOVER-STATIC.md` 与 STATUS 2026-12-29 段；测后 `.6` 恢复测前 v1.1.570 dist，`.5` 未改；未改例外 F。
+
+
+## 添加分组四项与故障转移动态页签（2026-12-29，对齐 526）
+- 526 添加分组四项值为 `selector/urltest/failover/loadbalance`，故障转移弹窗页签栏/当前页签操作位于顶部工具栏，动态组/静态组切换在其下；故障转移 lane 支持 `mode:"dynamic"`、关键词/排除关键词/订阅范围与旧 `subscriptionId`，动态 lane 按当前节点现算（含链式代理，成环不收），单节点 single、多节点手选 selector/自动 urltest 子组 `__fo:<groupID>:<laneID>`，父 selector refs 去重+rejectTag/default；保存按非空页签校验；负载均衡默认间隔 300s、切类型保留；GET groups `types` 顺序按 526。
+- 对齐：`core/internal/groups/{group,emit}.go` 增加动态 lane 规范化/生成与 300s 默认，`backend/internal/nodegroups/service.go` 排 `Types`，`panel/src/api/openbox.ts` 与 `NodeGroupsPanel.vue` 对齐工具栏/动态静态切换/关键词范围/命中预览/间隔保留与保存校验；新增 `dynamic_lanes_test.go` 与向量用例更新。
+- 验证与恢复：本地 core/backend 单测、panel type-check/build 通过；`.6` 临时部署与 `.5` 逐项 UI/API/sing-box/mihomo 配置对照通过后，两机均从测前备份恢复基线（`.5` sing-box，`.6` v1.1.570 mihomo，pending=false）。既有 mihomo 基线差异 `timeout:5000`（以及例外 C 的 `business_preference:null`）非本轮引入，已在 RECONCILE 记录；未改例外 F。
+
+- 发布与验证（v1.1.573，tag → `0aa73876…`）：Release 30 资产齐全，`.sha256`/`SHA256SUMS` 校验 OK，`update.sh`/`install.sh`/`uninstall.sh` 与 tag 树字节一致；`.6` 用 Release x64 apk 安装后 update check `current=latest=v1.1.573`，添加分组四项/顺序/默认 300 与 `.5` 526 逐项一致，动态 lane PUT→mihomo `__fo:tmp-rel573-dyn:l1`（18 代理 url-test 300s）+父 select+REJECT，还原后基线相等、`pending=false`；`.5` 未改。
