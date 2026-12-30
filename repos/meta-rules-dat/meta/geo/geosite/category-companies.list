@@ -5961,6 +5961,7 @@
 +.reg.com
 +.reg.ru
 +.registeridm.com
++.regprivate.ru
 +.relap.mail.ru
 +.relateiq.com
 +.renderingtoolkit.org
@@ -7432,11 +7433,16 @@
 +.youtube.co.id
 +.youtube.co.il
 +.youtube.co.in
++.youtube.co.it
 +.youtube.co.jp
 +.youtube.co.ke
 +.youtube.co.kr
 +.youtube.co.ma
++.youtube.co.me
++.youtube.co.ni
++.youtube.co.nl
 +.youtube.co.nz
++.youtube.co.rs
 +.youtube.co.th
 +.youtube.co.tz
 +.youtube.co.ug
@@ -7454,6 +7460,7 @@
 +.youtube.com.br
 +.youtube.com.by
 +.youtube.com.co
++.youtube.com.cy
 +.youtube.com.do
 +.youtube.com.ec
 +.youtube.com.ee
@@ -7467,6 +7474,7 @@
 +.youtube.com.hr
 +.youtube.com.jm
 +.youtube.com.jo
++.youtube.com.kh
 +.youtube.com.kw
 +.youtube.com.lb
 +.youtube.com.lv
@@ -7499,6 +7507,7 @@
 +.youtube.cz
 +.youtube.de
 +.youtube.dk
++.youtube.ec
 +.youtube.ee
 +.youtube.es
 +.youtube.fi
@@ -7507,8 +7516,10 @@
 +.youtube.gr
 +.youtube.gt
 +.youtube.hk
++.youtube.hn
 +.youtube.hr
 +.youtube.hu
++.youtube.id
 +.youtube.ie
 +.youtube.in
 +.youtube.iq
@@ -7519,6 +7530,7 @@
 +.youtube.kr
 +.youtube.kz
 +.youtube.la
++.youtube.li
 +.youtube.lk
 +.youtube.lt
 +.youtube.lu
@@ -7560,6 +7572,7 @@
 +.youtube.ug
 +.youtube.uy
 +.youtube.vn
++.youtubebrandcast.com
 +.youtubecisco.com
 +.youtubeeducation.com
 +.youtubefanfest.com
@@ -7572,6 +7585,8 @@
 +.youtubego.in
 +.youtubekids.com
 +.youtubemobilesupport.com
++.youtubemusic.com
++.youtubetv.com
 +.ypncdn.com
 +.ysm.yahoo.com
 +.yt.be
@@ -7800,6 +7815,7 @@ dc1.ksn.kaspersky-labs.com
 dd-cdn.origin-apple.com.akadns.net
 dejavu.apple.com
 developer.microsoft.com
+device-config.pcms.apple.com
 devimages-cdn.apple.com
 devstreaming-cdn.apple.com
 dg-meta.video.google.com

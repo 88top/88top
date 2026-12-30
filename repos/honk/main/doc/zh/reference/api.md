@@ -319,7 +319,7 @@ Media type 不区分大小写。`Content-Type` 重复或不是文本时返回 `4
 
 凭据任务最多同时跑一个，放在 Tokio worker 之外执行；重叠的请求返回 429 和 `Retry-After: 1`。HTTP 请求取消不会释放这个名额，也不会丢掉它已经算出的凭据处理结果。发现接口只读一份短时持有的凭据状态，不会去等跨越 KDF 或数据库 I/O 的锁。
 
-session token 是 `hnk1_…` 形式的不透明值，用 `Authorization: Bearer <session>` 提交。每个 session 固定有效 12 小时。进程只保存 token 的 SHA-256 摘要，最多保留 32 个有效 session。
+session token 是 `hnk1_…` 形式的不透明值，用 `Authorization: Bearer <session>` 提交。每个 session 默认有效 12 小时。[运行时设置](#原生日志与运行时设置)的 `auth.session_lifetime_seconds` 可调整之后签发的 session 的有效期，已签发的 session 仍按原来的 `expires_at` 到期。进程只保存 token 的 SHA-256 摘要，最多保留 32 个有效 session。
 
 签发新 session 时会淘汰最早的 session，重启则结束全部 session。session 因注销、过期或被淘汰而结束时，它打开的 `/events` 和 `/logs` 流也随之关闭，客户端要重新认证后再连。
 
@@ -428,7 +428,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `2f386ad6e1204634dd5a1fcbc8f233dfd2d6ea90a236c828bce6832324b72d06`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `b880e6ce9496d5b7e3552e4c52713e7a794099f3d8afb06e09a55e9eb3b2bb0d`。
 
 这个固定版本无法确定对应的已发布前端版本。
 
@@ -960,6 +960,8 @@ HTTP 用配置里的检查 URL，不跟随重定向。DNS 执行真实的 UDP �
 
 探测目标和节点服务器名使用接纳探测时的 DNS 配置。若这份配置无法回答（例如使用 `asis` 路由），探测使用同一份配置的 bootstrap DNS，不会改用重载后的解析器。IPv4-mapped IPv6 会规范化成 IPv4；选中的 IP 保持固定，HTTP Host 和 TLS SNI 保留配置里的名称。探测、geodata 和共享下载都使用配置里的目标，不设地址或端口白名单，私网、loopback 地址和非默认端口也无需额外放行。
 
+代理入口指定了 ECH 查询名，但接纳时的 DNS 配置缺少 `ech_upstream` 时，HTTP、DNS 探测和出口 IP 检测返回 `local_refusal`，不解析物理入口或分离下载端，也不写入健康样本。同批其他候选和裸 `tcp_connect` 探测不受影响。
+
 能够写入配置或控制订阅内容的人，决定这些目标是什么。provider 内容属于可信的配置。
 
 对 `direct`、`block` 节点做 `tcp_connect`、以[链式节点](./nodes.md#链式节点)为目标做 `tcp_connect`，或对不支持 UDP 的节点做 UDP 探测，会在这项测量开始之前返回 `422 unsupported_value`。对组做 `tcp_connect` 探测时，其他成员照常测量；链式节点成员结果行的 `state` 为 `unavailable`，`error` 为 `no_node_address`，因为链式节点没有自己的服务端地址。
@@ -1169,6 +1171,8 @@ reload 被拒绝时保留旧的表达式。历史流保留各自 generation 捕�
 
 拉取失败时，`last_error.code` 为 `fetch_failed`。订阅的下载路由暂时没有可用节点时为 `route_unavailable`，见[订阅参考](./subscription.md#拉取持久化与恢复)。已分类的 `fetch_failed` 错误会用 `details` 给出失败阶段 `stage`，例如 `connection_failed`、`download_timeout`、`tls_failed`、`parse_failed`，以及选中的节点 `node` 和选中该节点的组 `group_id`。无效 URL 或未分类的重定向错误返回 `details: null`。允许 HTTP 订阅。即使起始地址是 HTTP，只要上一步是 HTTPS，就会在访问下一跳 HTTP 地址之前拒绝降级。订阅和刷新操作均返回 `fetch_failed`，`details.stage` 为 `redirect_downgrade`；操作详情不含 URL 或套接字错误。直连下载、选中节点之前就失败，以及解析失败到无法保留下载归属时，`node` 为 null；没有组归属，或对应的组已经不在目录里时，`group_id` 为 null。配置校验拒绝发布时，例如节点和静态节点重复，`last_error.code` 为 `publication_rejected`，诊断代码写在 `details.diagnostic_code` 里，例如 `duplicate-node-id`。
 
+下载成功但无法从正文解析出可用节点时，刷新操作失败，`error.code` 为 `fetch_failed`，`error.details` 仅为 `{"stage":"parse_failed"}`。订阅的 `last_error.details` 仍为 `{"stage":"parse_failed","node":null,"group_id":null}`。当前生效的节点和 `updated_at` 保持不变。`supervisor_stopped` 和 `provider_replaced` 都不会沿用上次拉取的 `parse_failed` 阶段。
+
 订阅服务器返回不接受的 HTTP 状态时，`last_error.details.http_status` 和刷新操作的 `error.details.http_status` 都给出整数状态码（如 403、404、503）。404 的阶段是 `http_not_found`，其他被拒绝的状态对应 `http_status_rejected`。其他失败省略 `http_status`。两处错误都不含 URL、凭据或响应正文。
 
 `Provider.last_error.details.socket_error` 是可选的首跳物理套接字证据，仅保存在内存中，重启后不保留。
@@ -1219,12 +1223,15 @@ reload 被拒绝时保留旧的表达式。历史流保留各自 generation 捕�
 | `flows.retention_seconds` | 1–300 | 300 |
 | `geodata` | 见 [Geodata 来源与自动更新](#geodata-来源与自动更新) | 单独存储，激活时只替换配置文件里改动过的 URL 和出口 |
 | `subscriptions.auto_update` | 布尔值 | `true`；保存在状态数据库中，不因重启或激活重置 |
+| `auth.session_lifetime_seconds` | 3600–7776000（1 小时到 90 天） | 43200；保存在状态数据库中，不因重启或激活重置 |
 
-未知字段、null、空对象和越界值都算结构或边界错误，返回 `400 invalid_request`。`geodata: null` 是例外，它表示清除已存储的 geodata 设置。匿名请求包含 `geodata` 或 `subscriptions` 时，在解析这些设置之前返回 `403 permission_denied`。以下字段在未声明支持时返回 `422 unsupported_value`，包括配置禁止了对应记录器时的 `log.*`、`dns_log.*`、`flows.*`，或没有状态数据库和 geodata owner 时的 `geodata`。
+未知字段、null、空对象和越界值都算结构或边界错误，返回 `400 invalid_request`。`geodata: null` 是例外，它表示清除已存储的 geodata 设置。匿名请求包含 `geodata`、`subscriptions` 或 `auth` 时，在解析这些设置之前返回 `403 permission_denied`。以下字段在未声明支持时返回 `422 unsupported_value`，包括配置禁止了对应记录器时的 `log.*`、`dns_log.*`、`flows.*`，没有状态数据库和 geodata owner 时的 `geodata`，以及非密码模式下的 `auth`。
 
 有状态数据库时，`resources.runtime_settings.fields` 包含 `subscriptions.auto_update`。提交 `{"subscriptions":{"auto_update":false}}` 可暂停自动拉取，订阅管理器仍恢复缓存节点、接受手动刷新，各订阅的间隔保留。有凭据但没有状态数据库时，写入返回 `404 capability_not_supported`。
 
-GET 和成功的 PATCH 返回内部一致的记录器设置快照，含 `source: "config"|"runtime"`。持久化的 geodata 与订阅设置单独读取，可能已经反映了并发更新。
+密码模式支持 `auth.session_lifetime_seconds`。提交 `{"auth":{"session_lifetime_seconds":2592000}}` 后，下次首次设置或登录签发的 session 有效 30 天。重启后设置保留，session 不保留。
+
+GET 和成功的 PATCH 返回内部一致的记录器设置快照，含 `source: "config"|"runtime"`。持久化的 geodata、订阅与 session 设置单独读取，可能已经反映了并发更新。
 
 整个合并结果通过校验后，记录器设置由同一个 owner 原子发布，`source` 为 `runtime`。只改 geodata 或订阅设置时，顶层 `source` 保持不变。缩容会淘汰旧记录，并让受影响的游标失效。
 
@@ -1232,7 +1239,7 @@ capability 声明的是取值范围，不是当前值：`logs.min_buffered_recor
 
 这些记录器覆盖值不会写进 `.dae` 或缓存数据库。每次显式配置激活被接受时，包括 no-op 或提交后 degraded 的激活，都会恢复配置里的级别、启动时的控制台与日志文件过滤器、初始留存上限，并把记录模式重置成 `"auto"`。激活被拒绝、provider 刷新或网络刷新时，运行时设置保留。
 
-`resources.runtime_settings.log_level_if_match` 为真时，客户端可以恢复临时日志级别而不覆盖更新的设置。每次成功写入 `log.level`，即使级别相同，也返回新的 `log.level_version` UUID。修改其他字段不影响版本，配置激活后版本为 `null`。如需条件更新，请将 UUID 加双引号作为 `If-Match`，并在 PATCH 中包含 `log.level`，不含 `geodata` 或 `subscriptions`。仅强标签匹配；`*` 要求当前存在覆盖值。版本过期或弱标签返回 `412 stale_revision`，语法错误或不适用的条件返回 `400 invalid_request`。设置响应不发送 `ETag`。
+`resources.runtime_settings.log_level_if_match` 为真时，客户端可以恢复临时日志级别而不覆盖更新的设置。每次成功写入 `log.level`，即使级别相同，也返回新的 `log.level_version` UUID。修改其他字段不影响版本，配置激活后版本为 `null`。如需条件更新，请将 UUID 加双引号作为 `If-Match`，并在 PATCH 中包含 `log.level`，不含 `geodata`、`subscriptions` 或 `auth`。仅强标签匹配；`*` 要求当前存在覆盖值。版本过期或弱标签返回 `412 stale_revision`，语法错误或不适用的条件返回 `400 invalid_request`。设置响应不发送 `ETag`。
 
 在顶层记录字段里，`"on"` 让已放行的记录器一直开着，`"off"` 强制关闭。初始的 `"auto"` 让流、日志、DNS 日志各自按对应的独立诊断需求决定。省略的字段保持不变。
 

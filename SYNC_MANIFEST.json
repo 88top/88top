@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "6eeb1918dc95d7605dcf4aefad95b877bce67f5c"
+      "remote_sha": "a5679cd11aa712714755f56cb501edcdd1e6c3e8"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -85,7 +85,7 @@
       "remote_sha": "c2744d72aa173b47b5945eb799684f13148f5f21"
     },
     "master": {
-      "remote_sha": "50742e9e11e072c7b0acc3a84dca50bfe7901976"
+      "remote_sha": "af92971d6513dc7884f88187a37094b5a9544c9f"
     }
   },
   "timeflysoon/ImmortalWrt-ImageBuilder_x86-64": {
@@ -185,7 +185,7 @@
   },
   "timeflysoon/apk": {
     "master": {
-      "remote_sha": "e9d1e76158fbcf770803b7588f3fce2fc330405f"
+      "remote_sha": "72b9fb9344ada14e892668e10a8e1972939a3ffe"
     }
   },
   "timeflysoon/apk-extra": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "e22f5f114cefad4a06307a134a7698716fabd60c"
+      "remote_sha": "6fe722d527f15a0e7225dab3504137b700a3063e"
     }
   },
   "timeflysoon/dae": {
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "cd5bae9ae05acfc0b11c0a4ad357a74974025bfb"
+      "remote_sha": "ac5711d3b6adf3f818b9e01d07facbfbf55a0eff"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -304,13 +304,13 @@
       "remote_sha": "1c2632157e3aa3e80c66d0ac74a9bc620a61e18d"
     },
     "meta": {
-      "remote_sha": "339cbd70d827d5461fa04a83a11319a637cb5a87"
+      "remote_sha": "c3dbd7350b5bb4ec507cd13aa0e1d6f0811014e4"
     },
     "release": {
-      "remote_sha": "5c441ce8182db57b8b7ae07faf36e5a95505a419"
+      "remote_sha": "041e1cb664ed8df4f91f9c329d07face2565a1ec"
     },
     "sing": {
-      "remote_sha": "d2e804b9da5c4b468bac66973ce2a52682ca0e3b"
+      "remote_sha": "dea562c6dce7f434e47d711b836a31a182daab65"
     }
   },
   "timeflysoon/quickstart": {
@@ -353,12 +353,12 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "d909034d304edb6a5038b6f8df71ea575f120756"
+      "remote_sha": "48e55b316317b454d72cc69e9652ef2c72e6cb5f"
     }
   },
   "timeflysoon/store": {
     "master": {
-      "remote_sha": "7d68c85c1236d9482b867737eaff425d224b2e79"
+      "remote_sha": "70e037e05308839ed1ab75c605f2aa002b49c70f"
     }
   },
   "timeflysoon/store-extra": {
@@ -376,10 +376,10 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "339cbd70d827d5461fa04a83a11319a637cb5a87"
+      "remote_sha": "c3dbd7350b5bb4ec507cd13aa0e1d6f0811014e4"
     },
     "release": {
-      "remote_sha": "5c441ce8182db57b8b7ae07faf36e5a95505a419"
+      "remote_sha": "041e1cb664ed8df4f91f9c329d07face2565a1ec"
     }
   },
   "timeflysoon/turboacc": {
@@ -392,7 +392,7 @@
   },
   "timeflysoon/v2rayN": {
     "master": {
-      "remote_sha": "2951b21682fa07fd7d511205653e76408a413ac8"
+      "remote_sha": "565b03df92254412a9365bee3c4d6cc8fbd334c6"
     },
     "v7_16": {
       "remote_sha": "654d7d83d09d1683c60501c9fa853a19c3dd9d6b"
@@ -408,12 +408,12 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "426b9aff9929cc361f99f13416990a01565e9326"
+      "remote_sha": "e456b440238fe6b0652dd3d95f5db0f02f1a5820"
     }
   },
   "timeflysoon/weasel": {
     "master": {
-      "remote_sha": "3c7b5a5fbd08441d3016fc187559304074ffca2e"
+      "remote_sha": "397bd7fe709e1a8a0f412d39fe307f6491e28529"
     }
   },
   "timeflysoon/x-ui": {
@@ -467,7 +467,7 @@
       "remote_sha": "6a7183b85bf228cc4de2e1f4cb16ed5ff45e1bf3"
     },
     "main": {
-      "remote_sha": "8cba5777eb57193393c34ec1ace4b3a673d816ce"
+      "remote_sha": "a1590bf3c0247ac4988610087d50ff68143d509a"
     },
     "backup": {
       "remote_sha": "75eaa877c975575a25d11f7e297042036ff63c57"
@@ -483,7 +483,7 @@
   },
   "timeflysoon/honk": {
     "main": {
-      "remote_sha": "69b7d08842cbef3b7b543490fac3ed7d17663e41"
+      "remote_sha": "b4002098dc38b700c2a1056f6a07ff944bb8e56b"
     }
   },
   "timeflysoon/RunFilesBuilder": {
@@ -498,7 +498,7 @@
   },
   "timeflysoon/magpie": {
     "main": {
-      "remote_sha": "2a446695595e15744bec7518f98a5e636ac475b2"
+      "remote_sha": "c733729fff1a6a9fceb69490bbd0050f3b7317de"
     }
   },
   "timeflysoon/mu300-linux": {

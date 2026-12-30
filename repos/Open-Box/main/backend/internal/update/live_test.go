@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// testUpdateShSha256 是 update.sh.sha256 附件内容的校验和部分(64 位小写十六进制,后面跟两个空格和 update.sh)。
+const testUpdateShSha256 = "653c0b0b448ee2fa1690c9652018cc52b516bd304ffe429dcbbf439b7629419d"
+
 // useLiveTestServer 把“GitHub 直连/镜像/API”都指到本地假服务器,且不探测真实本机代理。
 func useLiveTestServer(t *testing.T, github, api string, mirrors []string, proxy string) {
 	t.Helper()
@@ -31,6 +34,10 @@ func TestLiveLatestDirectRedirect(t *testing.T) {
 		methods = append(methods, r.Method)
 		paths = append(paths, r.URL.Path)
 		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/releases/download/v1.1.600/update.sh.sha256") {
+			_, _ = io.WriteString(w, testUpdateShSha256+"  update.sh")
+			return
+		}
 		http.Redirect(w, r, "https://github.com/timeflysoon/Open-Box/releases/tag/v1.1.600", http.StatusFound)
 	}))
 	defer srv.Close()
@@ -42,8 +49,9 @@ func TestLiveLatestDirectRedirect(t *testing.T) {
 	if err != nil || tag != "v1.1.600" || via != "direct" {
 		t.Fatalf("tag=%q via=%q err=%v", tag, via, err)
 	}
-	if len(methods) != 1 || methods[0] != http.MethodGet || !strings.HasSuffix(paths[0], "/releases/latest") {
-		t.Fatalf("应 GET releases/latest 一次(不跟随跳转): methods=%v paths=%v", methods, paths)
+	if len(methods) != 2 || methods[0] != http.MethodHead || !strings.HasSuffix(paths[0], "/releases/latest") ||
+		methods[1] != http.MethodGet || !strings.HasSuffix(paths[1], "/releases/download/v1.1.600/update.sh.sha256") {
+		t.Fatalf("应 HEAD releases/latest 一次(不跟随跳转)+ 取该版本 update.sh.sha256 一次: methods=%v paths=%v", methods, paths)
 	}
 	res, err := c.Check(context.Background(), "v1.1.563")
 	if err != nil || !res.HasUpdate || res.Latest != "v1.1.600" || res.Via != "direct" {
@@ -51,7 +59,7 @@ func TestLiveLatestDirectRedirect(t *testing.T) {
 	}
 }
 
-func TestLiveLatestFallsBackToMirrorAfterRetries(t *testing.T) {
+func TestLiveLatestFallsBackToMirrorSequentially(t *testing.T) {
 	var mu sync.Mutex
 	directHits, mirrorHits := 0, 0
 	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +73,10 @@ func TestLiveLatestFallsBackToMirrorAfterRetries(t *testing.T) {
 		mu.Lock()
 		mirrorHits++
 		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/releases/download/v1.1.700/update.sh.sha256") {
+			_, _ = io.WriteString(w, testUpdateShSha256+"  update.sh")
+			return
+		}
 		if !strings.HasSuffix(r.URL.Path, "/releases/latest") {
 			http.NotFound(w, r)
 			return
@@ -80,8 +92,9 @@ func TestLiveLatestFallsBackToMirrorAfterRetries(t *testing.T) {
 	if err != nil || tag != "v1.1.700" || via != prefix {
 		t.Fatalf("tag=%q via=%q err=%v", tag, via, err)
 	}
-	if mirrorHits != 1 || directHits < 2 {
-		t.Fatalf("直连失败后应换镜像一次成功: direct=%d mirror=%d", directHits, mirrorHits)
+	// 直连只问一次 HEAD(502 再问一次 atom 兜底),随后按顺序换到镜像:HEAD 拿到 tag,再取一次 update.sh.sha256 确认是路由器正式版。
+	if mirrorHits != 2 || directHits != 2 {
+		t.Fatalf("直连失败后应换镜像成功(HEAD + update.sh.sha256): direct=%d mirror=%d", directHits, mirrorHits)
 	}
 }
 
@@ -96,6 +109,8 @@ func TestLiveLatestAtomFallbackOrdersVersions(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
 			// 有些镜像不回跳转，只回 200；应继续走 atom，而不是把 200 当版本号。
 			_, _ = io.WriteString(w, "<html>not a redirect</html>")
+		case strings.HasSuffix(r.URL.Path, "/update.sh.sha256"):
+			_, _ = io.WriteString(w, testUpdateShSha256+"  update.sh")
 		case strings.HasSuffix(r.URL.Path, "/releases.atom"):
 			_, _ = io.WriteString(w, `<?xml version="1.0"?><feed>
 <entry><link href="https://github.com/timeflysoon/Open-Box/releases/tag/v1.1.599"/></entry>
@@ -118,6 +133,67 @@ func TestLiveLatestAtomFallbackOrdersVersions(t *testing.T) {
 	}
 }
 
+// 526 的 isRouterRelease:没有 update.sh.sha256(或内容不是 64 位十六进制)的发布不算路由器正式版,
+// HEAD 指到它也要跳过,回退 atom 按版本从高到低找第一个带升级脚本校验和的版本。
+func TestLiveLatestRequiresRouterReleaseAsset(t *testing.T) {
+	feed := `<?xml version="1.0"?><feed>
+<entry><link href="https://github.com/timeflysoon/Open-Box/releases/tag/v1.1.900"/></entry>
+<entry><link href="https://github.com/timeflysoon/Open-Box/releases/tag/v1.1.899"/></entry>
+</feed>`
+	var mu sync.Mutex
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked = append(asked, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			http.Redirect(w, r, "/releases/tag/v1.1.900", http.StatusFound)
+		case strings.HasSuffix(r.URL.Path, "/releases.atom"):
+			_, _ = io.WriteString(w, feed)
+		case strings.HasSuffix(r.URL.Path, "/v1.1.900/update.sh.sha256"):
+			_, _ = io.WriteString(w, "not-a-checksum")
+		case strings.HasSuffix(r.URL.Path, "/v1.1.899/update.sh.sha256"):
+			_, _ = io.WriteString(w, testUpdateShSha256+"  update.sh")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	useLiveTestServer(t, srv.URL, srv.URL, nil, "")
+
+	tag, via, err := (&Checker{Arch: "amd64"}).latestLive(context.Background(), "auto")
+	if err != nil || tag != "v1.1.899" || via != "direct" {
+		t.Fatalf("应跳过没有升级脚本校验和的 v1.1.900 取 v1.1.899: tag=%q via=%q err=%v", tag, via, err)
+	}
+
+	// 所有候选都不带合法校验和:报 526 同款错误,而不是把不带升级脚本的版本当最新版。
+	none := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			http.Redirect(w, r, "/releases/tag/v1.1.900", http.StatusFound)
+		case strings.HasSuffix(r.URL.Path, "/releases.atom"):
+			_, _ = io.WriteString(w, feed)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer none.Close()
+	useLiveTestServer(t, none.URL, none.URL, nil, "")
+	_, _, err = (&Checker{Arch: "amd64"}).latestLive(context.Background(), "auto")
+	if err == nil || !strings.Contains(err.Error(), "没有找到包含升级脚本的路由器正式版") || !strings.Contains(err.Error(), "没能取到路由器最新版本号") {
+		t.Fatalf("应报没有路由器正式版: %v", err)
+	}
+}
+
+// 镜像顺序:ghfast.top 在前,其次 gh-proxy.com、gh.llkk.cc(同 462 的 UPDATE_MIRRORS / 上游 526 update.sh BUILTIN_MIRRORS)。
+func TestBuiltinUpdateMirrorsOrder(t *testing.T) {
+	if len(builtinUpdateMirrors) != 3 || !strings.Contains(builtinUpdateMirrors[0], "ghfast.top") ||
+		!strings.Contains(builtinUpdateMirrors[1], "gh-proxy.com") || !strings.Contains(builtinUpdateMirrors[2], "gh.llkk.cc") {
+		t.Fatalf("内置镜像顺序不对: %v", builtinUpdateMirrors)
+	}
+}
+
 func TestLiveLatestUsesLocalProxy(t *testing.T) {
 	var mu sync.Mutex
 	hits := 0
@@ -127,6 +203,10 @@ func TestLiveLatestUsesLocalProxy(t *testing.T) {
 		hits++
 		host = r.Host
 		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/update.sh.sha256") {
+			_, _ = io.WriteString(w, testUpdateShSha256+"  update.sh")
+			return
+		}
 		http.Redirect(w, r, "/releases/tag/v1.1.777", http.StatusFound)
 	}))
 	defer proxy.Close()
@@ -136,8 +216,8 @@ func TestLiveLatestUsesLocalProxy(t *testing.T) {
 	if err != nil || tag != "v1.1.777" || via != "direct" {
 		t.Fatalf("tag=%q via=%q err=%v", tag, via, err)
 	}
-	if hits != 1 || host != "github.test" {
-		t.Fatalf("应经本机 mixed 入站访问 github.test: hits=%d host=%q", hits, host)
+	if hits != 2 || host != "github.test" {
+		t.Fatalf("应经本机 mixed 入站访问 github.test(HEAD latest + update.sh.sha256): hits=%d host=%q", hits, host)
 	}
 }
 
@@ -145,6 +225,10 @@ func TestPlanLiveBuildsReleaseAssetURLs(t *testing.T) {
 	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/releases/latest") {
 			http.Redirect(w, r, "/releases/tag/v1.1.600", http.StatusFound)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/releases/download/v1.1.600/update.sh.sha256") {
+			_, _ = io.WriteString(w, testUpdateShSha256+"  update.sh")
 			return
 		}
 		http.NotFound(w, r)
@@ -157,6 +241,10 @@ func TestPlanLiveBuildsReleaseAssetURLs(t *testing.T) {
 	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/releases/latest") {
 			http.Redirect(w, r, "/releases/tag/v1.1.700", http.StatusFound)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/releases/download/v1.1.700/update.sh.sha256") {
+			_, _ = io.WriteString(w, testUpdateShSha256+"  update.sh")
 			return
 		}
 		http.NotFound(w, r)
@@ -192,23 +280,84 @@ func TestPlanLiveBuildsReleaseAssetURLs(t *testing.T) {
 	}
 }
 
-func TestFetchLiveTextRetriesServerErrors(t *testing.T) {
+func TestFetchLiveTextSingleAttemptOnServerError(t *testing.T) {
 	var mu sync.Mutex
 	hits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		hits++
 		mu.Unlock()
-		if hits == 1 {
-			http.Error(w, "temporary", http.StatusBadGateway)
-			return
-		}
-		_, _ = io.WriteString(w, "ok-body")
+		http.Error(w, "temporary", http.StatusBadGateway)
 	}))
 	defer srv.Close()
-	body, status, err := (&Checker{}).fetchLiveText(context.Background(), liveSource{attempts: 2}, srv.URL, 1024)
-	if err != nil || status != http.StatusOK || body != "ok-body" || hits != 2 {
-		t.Fatalf("body=%q status=%d err=%v hits=%d", body, status, err, hits)
+	_, status, err := (&Checker{}).fetchLiveText(context.Background(), liveSource{}, srv.URL, 1024)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 502") || status != 0 || hits != 1 {
+		t.Fatalf("5xx 不重试,只问一次: status=%d err=%v hits=%d", status, err, hits)
+	}
+}
+
+// 直连不通、第一个镜像也不行时,按顺序一个一个问(462 的 fetchLatestTag):全程同一时刻最多一个请求在飞。
+func TestLiveLatestMirrorsTriedOneByOne(t *testing.T) {
+	var mu sync.Mutex
+	var log []string
+	var inFlight, maxInFlight int
+	handler := func(name string, redirect bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			log = append(log, name+" "+r.Method+" "+r.URL.Path)
+			inFlight++
+			if inFlight > maxInFlight {
+				maxInFlight = inFlight
+			}
+			mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/update.sh.sha256") {
+				_, _ = io.WriteString(w, testUpdateShSha256+"  update.sh")
+				return
+			}
+			if redirect && r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/releases/latest") {
+				http.Redirect(w, r, "/releases/tag/v1.1.800", http.StatusFound)
+				return
+			}
+			http.Error(w, "nope", http.StatusBadGateway)
+		}
+	}
+	direct := httptest.NewServer(handler("direct", false))
+	defer direct.Close()
+	m1 := httptest.NewServer(handler("m1", false))
+	defer m1.Close()
+	m2 := httptest.NewServer(handler("m2", true))
+	defer m2.Close()
+	useLiveTestServer(t, direct.URL, direct.URL, []string{m1.URL + "/", m2.URL + "/"}, "")
+
+	tag, via, err := (&Checker{Arch: "amd64"}).latestLive(context.Background(), "auto")
+	if err != nil || tag != "v1.1.800" || via != m2.URL+"/" {
+		t.Fatalf("tag=%q via=%q err=%v", tag, via, err)
+	}
+	if maxInFlight != 1 {
+		t.Fatalf("来源只能逐个尝试,同一时刻最多一个请求: max=%d log=%v", maxInFlight, log)
+	}
+	// 顺序:直连(HEAD latest,再 atom)→ m1(HEAD latest,再 atom)→ m2(HEAD latest 拿到跳转就停)。
+	firstM2 := -1
+	for i, l := range log {
+		if strings.HasPrefix(l, "m2 ") {
+			firstM2 = i
+			break
+		}
+	}
+	if firstM2 < 0 || !strings.HasPrefix(log[0], "direct ") {
+		t.Fatalf("顺序不对: log=%v", log)
+	}
+	before := strings.Join(log[:firstM2], "|")
+	if !strings.Contains(before, "direct HEAD") || !strings.Contains(before, "m1 HEAD") {
+		t.Fatalf("m2 之前应先试过直连和 m1: log=%v", log)
+	}
+	after := strings.Join(log[firstM2:], "|")
+	if strings.Contains(after, "m1 ") || strings.Contains(after, "direct ") {
+		t.Fatalf("拿到版本号就停,不再回头问前面的来源: log=%v", log)
 	}
 }
 

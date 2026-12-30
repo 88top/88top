@@ -1053,4 +1053,73 @@ Backend 工作流(`.github/workflows/backend.yml`)是 main 上唯一的自动验
 - 资产复核（`E:/tmp/release573/all`）：30/30 下载 HTTP 200 且字节数与 API 一致；13 个 `.sha256` 全部 `sha256sum -c` OK，`SHA256SUMS` 的 amd64/arm64 两条 OK；`update.sh` `653c0b0b…`、`install.sh` `cd8e3f21…`、`uninstall.sh` `7323d86d…` 与 tag `v1.1.573` 树内脚本逐字节一致；x64 apk sha256 `fa7d9c5e…`，与 `.6` 安装所用 `/tmp/open-box-v1.1.573.apk` 同值（安装后 apk DB `open-box 1.1.573-r0 x86_64`）。
 - `.6` 真机：由 Release x64 apk 升至 v1.1.573，`/api/openbox/update/check` 返回 `current=v1.1.573, latest=v1.1.573, hasUpdate=false`；`/api/openbox/groups` 的 `types=["selector","urltest","failover","loadbalance"]`；headless Edge 打开「设置→分组→添加分组」，四项 `option` 的值/文案/顺序与 `.5`（526）逐项一致（`selector` 手动选择、`urltest` 自动优选、`failover` 故障转移、`loadbalance` 负载均衡），检测间隔/延时容差默认 300/100；发布 dist `SubscriptionsPage-Dk7J4lEB.js`（sha256 `50f3cfb7…`）中 option 顺序为 selector→urltest→failover→loadbalance，含动态 lane 字段 `excludeKeywordMode`（证据 `E:/tmp/release573/ui-573.json`、`ui-573-dialog.png`）。
 - Release 行为验收（`E:/tmp/verify_release573.mjs` → `E:/tmp/release573/verify.json`）：`.6` PUT 临时故障转移组 `tmp-rel573-dyn`（l1 动态：订阅范围+排除、l2 静态 1 节点）返回 200，保存后 lane1 为 `mode:"dynamic"`、`excludeKeywordMode:"and"`、`excludeKeywords:["__no_such_node_573__"]`、`subscriptionIds` 1 项；落盘 mihomo 子组 `__fo:tmp-rel573-dyn:l1` 为 18 代理 url-test（interval 300、tolerance 100），父 select 为 `["__fo:tmp-rel573-dyn:l1","🇭🇰香港HKT03","REJECT"]`；PUT 还原后 groups 与基线 `equal=true`、`pending=false`、mihomo 运行、1 订阅 18 节点 4 组；`.5` 未改，`.6` 现为 v1.1.573 发布版基线，`/tmp/open-box-v1.1.573.apk` 已清。
-- 说明：Release 由 `github-actions[bot]` 发布（`release-backend.yml`）；`backend/packaging/upstream-state.json` 与上次发布一致未变，无自动提交。GitHub Actions 运行列表/检查接口目前只返回 12-17 前的 4 条 run、`release-backend.yml` 页面显示 no runs，无法给出本次 run 链接；发布结果按 Release 全量资产与 `.6` 安装验收。`backend/internal/nodequality/tmp_verify5_test.go` 仍未跟踪/未提交。
+- 说明：Release 由 `github-actions[bot]` 发布（`release-backend.yml`）；`backend/packaging/upstream-state.json` 与上次发布一致未变，无自动提交。`0aa73876` 的 release run 在 Actions 列表和 `release-backend.yml` 页面查不到（当时列表只有 4 条旧 run），发布结果按 Release 全量资产与 `.6` 安装验收；docs 提交 `8cba5777` 触发 Backend CI run `52429882305`（2026-12-29T02:02:20Z→02:15:44Z），Test、Build (amd64)、Build (arm64) 三个 job 全 success。`backend/internal/nodequality/tmp_verify5_test.go` 仍未跟踪/未提交。
+
+## 2026-12-29 启停内核 / 检查更新资源占用对齐 526(core 调用合并、自适应 GC、更新检查串行)
+
+- 预检见 `backend/docs/RECONCILE-526-RESOURCE-STATIC.md`(462/main/526 三列)。526 反汇编:`main.applyAdaptiveMemoryLimit` 由 `runServe`/`runDeploy` 入口调用(GOMEMLIMIT 已设整套跳过;meminfo 与三个 cgroup 限额文件取小;表 <384MiB→(48MiB,65)、<768MiB→(72MiB,75)、<1152MiB→(104MiB,75)、<1536MiB→(176MiB,100)、否则→(224MiB,100));更新取版本 `fetchLatestTagFor` 无 goroutine,逐源 `HEAD releases/latest` 读 Location,不成再取同源 `releases.atom`(512KiB)。
+- `internal/core`:`WithMemo()` 打开纯方法(routingFingerprint/normalizeRouting/builtinTags/forwardPlan/classes)结果缓存 + 同参并发单飞,失败不缓存,带 CallOption 不缓存;`main` 全进程共用一个带缓存的 `*core.Client`(genCore/mihomoCall/policyentries/profile/nodegroups/翻面闸共用,并发名额全进程 2 个)。此前 `.6` 实测一次启动拉起 openbox-core 17 次(同参 `routingFingerprint` 两处、DNS 计划 BeforeRestart/AfterKernelStart 各 3 次等),现同参调用只起一次。
+- `cmd/openbox-backend/memlimit.go`:照 526 补上 serve / deploy 入口的自适应 GOMEMLIMIT/GOGC(GOMEMLIMIT 环境变量已设整套不动;GOGC 已设只设上限;读不到内存总量不动)。
+- `cmd/openbox-backend/expandmemo.go`:DNS 转发计划展开按「计划 JSON + 规则集文件 size/mtime」记一份,部署里两次 `dnsSync.Plan` 不再重复起 `sing-box rule-set decompile`;降级 all 的结果不缓存。
+- `internal/update/check.go`:检查更新改为逐源顺序尝试(462/526 同款):每源只 `HEAD releases/latest` 一次(8s、redirect manual)读 Location,有应答无跳转才看同源 `releases.atom`;删 `raceLatest` 并发与每源重试/API 兜底。
+- 本地:`gofmt -l` 无输出,`go vet` 通过;新增 `internal/core/memo_test.go`、`cmd/openbox-backend/memlimit_test.go`、`expandmemo_test.go`,更新 `internal/update/live_test.go`;`go test ./internal/core ./internal/update ./cmd/openbox-backend` 通过。本轮未跑真机(按维护者要求只对齐代码)。未触碰例外 A~H;`tmp_verify5_test.go` 仍未跟踪。
+- 推送:`a1660b31` 的 Backend CI run `52455207197`(Test / Build (amd64) / Build (arm64))全 success。
+
+## 2026-12-29(续) 进程内调用 core、检查更新补路由器正式版过滤与镜像顺序
+
+- 进程内 core(对齐 526 单进程,不再有 openbox-core 子进程):`core/engine` 新包(`Invoke`/`Serve`/`Methods`,与 `cmd/openbox-core` 共用注册表;调用互斥串行;`core/scripts/build.sh` buildID 源码集加 `engine/`);`backend/go.mod` require core + `replace => ../core`;`internal/core.WithInProcess`;`main.go` 的 `coreClient` 改为 `core.New(cfg.Core, core.WithMemo(), core.WithInProcess(coreengine.Invoke))`,`checkCore` 与恢复自检的 `CoreHello` 改进程内 hello;`openbox-core` 二进制仍随包(升级自检用),打包未动。`main_test.go` 的 TestAppWiring 备份断言改为进程内 core 下导出 200 + 导入 200。
+- 检查更新:`internal/update/check.go` 新增 `isRouterRelease`(取 `<repo>/releases/download/<tag>/update.sh.sha256` ≤1KiB,2xx 且首段 64 位小写 hex),HEAD 与 atom 候选都要过这一关,全不合格报「没有找到包含升级脚本的路由器正式版」;`builtinUpdateMirrors` 改为 ghfast.top → gh-proxy.com → gh.llkk.cc(462/上游 526 update.sh 顺序)。`DefaultRepo` 保持 timeflysoon/Open-Box 不动;nut-bridge GC 不适用。
+- 测试:core `go vet ./...`/`go test ./...` 通过;backend `go test ./internal/core ./internal/update ./cmd/openbox-backend -count=1` 通过、Linux arm64 静态交叉编译通过、`gofmt`/`go vet` 通过。预检与说明追加在 `backend/docs/RECONCILE-526-RESOURCE-STATIC.md` 第 4 节。
+- 推送:`0851fd23` 的 Backend CI run `52470721291`(Test / Build (amd64) / Build (arm64))全 success。
+
+
+## 2026-12-29 DNS 页签逐项对齐 526：DNS 上游弹窗 DoH 引导 DNS 显示口径
+
+- 预检与逐项结论：新增 `backend/docs/RECONCILE-526-DNS-STATIC.md`（18 行预检表 + 真机对照）。DNS 页 6 个板块（劫持/上游/指定域名 DNS/重写/域名过滤/域名解析查询）按 462 明文、main 源码、526 `.5` 运行态与 526 分块核对：三语键除例外 G 的 `customDnsAdd` 外无差异；`DnsPage` 520→526 非混淆字面量一致；除例外 E（fakeIpFilter）与 G（指定域名 DNS 多上游/备用 DNS）外，真机 UI/弹窗/校验/上游测试/四接口及两内核一致。
+- 修复：`panel/src/components/dns/DnsUpstreamCard.vue` 的 `needsBootstrap` 改为调用 `@/helper/dohAddress.needsDnsBootstrap(protocol, server, port, dohPath)`（删除本地 `dotHostOf`/旧判断）；526 的 DoH 仅在地址为域名时显示「DoH/DoT 解析 DNS」，地址为空或 IP 不显示，main 改前 DoH 恒显示并保存 bootstrap。仅前端改动；未动 A~H。
+- 验证：`npm run type-check`、`npm run build`（635 `.gz`）、`verify-i18n.py --upstream E:/tmp/up526-i18n` 通过；新 dist 部署 `.6` 后 `.5`/`.6` 10 组输入弹窗 DOM 全等、上游弹窗 4 协议 tour `diff=0`；真机逐项对照两内核与三语，临时修改均恢复（sing-box/dnsmasq/fakeIpForProxy=true/pending=false）。`.6` 保留新 dist，`.5` 无持久改动。
+
+- 推送:`87e7210c` 的 Backend CI run `52483919680`(Test / Build (amd64) / Build (arm64))全 success。
+
+
+## 2026-12-29 「后端设置」页签逐项对齐 526（带宽按天文案/今日已测、解锁检测分段高亮、导出诊断包）
+
+- 预检与逐项对照：`backend/docs/RECONCILE-526-KERNEL-STATIC.md`（15 项拆成 18 行预检表 + 第 2 节真机对照/修复）。三语（zh-CN/zh-TW/en-US）整页卡片文本+控件抓取与 sing-box/mihomo 两内核下 `.5` 对照：除版本号、例外 A `使用教程`、例外 C `业务优选`、设备动态值外其余卡片一致；发现并修了三处：带宽测试按天文案+今日已测、解锁检测周期 `v-segmented` 高亮层、诊断包 526 新增段。
+- 带宽测试：`panel/src/components/kernel/BandwidthSettingsCard.vue` 按 526 增加 `bandwidthDailyWithRetry`（`days/retries=2/maxTimes=3`，`scheduledSize/maxSize`）和 `bandwidthTodayUsed`（`prettyBytesHelper` 十进制），`panel/src/api/openbox.ts` 的 `OpenboxBandwidthStatus` 补 `maxDailyBytesWithRetries/todayDownloadedBytes/todayAttemptCount`。真机临时按天档案 `.5/.6` 文本逐字一致；mock `todayDownloadedBytes=1536000` 两侧都追加「今日已测下载 1.54 MB。」；测后两机 profile `bandwidth` 恢复原样（无 intervalUnit/startHour）。
+- 解锁检测：`panel/src/components/kernel/UnlockScheduleCard.vue` 检测周期 tablist 加 `v-segmented="{ content: false }"`，`.6` 三语文本与 `.5` 一致（高亮复制层三档出现两遍）。
+- 导出诊断包：新增 `backend/internal/taskmetrics`（9 个任务、启动登记、16 个最近样本）并在 bandwidth/latencyhistory/latencyprobe/nodequality/traffic/nodeunlock/kernelwatchdog/store 循环埋点；新增 `backend/internal/diagnostics/runtime_metrics.go`，`upstream.go` 输出 `apiKeys/goRuntime/taskMetrics/logs.kernelCrash` 并去 `kernel.status` 尾换行；`main.go` 注入 TaskMetrics、settings `autoRestart/unlockSchedule`、measurements `bandwidth` 三字段+`degraded`、`unlock` 快照；`nodequality` 节点补回 `freshMs/lastProbeOK/sampleAgeMs`。`.6` 新二进制与 `.5` 诊断包对照：顶层/各段键一致（仅 H 的 `wanExits`、C 的 `businessPreference/business_pref.poll`、main 档案未显式写入的可选默认子键、设备内核配置内容不同）。
+- 本地：`go build ./...`、`go vet ./...`、相关包 `go test` 通过（`go test ./...` 仅既有 Windows `internal/mihomo`/`internal/nsprobe` 失败）；新增 `taskmetrics/taskmetrics_test.go`、`diagnostics/runtime_metrics_test.go` 并扩充 `diagnostics/upstream_test.go`；panel `npm run type-check`/`npm run build`（635 `.gz`）/`verify-i18n.py --upstream E:/tmp/up526-i18n` 通过。
+- 设备：`.6` 部署新 backend+dist；两机最终均 sing-box 运行中、`pendingRestart=false`；`.5` 临时档案已恢复，`.6` profile `bandwidth` 已恢复测前原样。
+- 推送:`493b56e8` 的 Backend CI run `52494575968`(Test / Build (amd64) / Build (arm64))全 success。
+
+
+## 2026-12-29 客户端页签对齐 526（前端）
+
+- 修复：`ShareRegionsList.vue`/`ShareNodeCodesCard.vue`/`LocalRoutingCard.vue`/`ContentFilterCard.vue` 卡片结构与无障碍标签对齐 526；`ShareRegionEditDialog.vue` 三页签懒挂载保留草稿、规则格式化按钮/ipaddr 校验、移动端 fullscreen；`ShareRegionDnsList.vue` placeholder/布局；`PairCodeRotateConfirm.vue`/`ConfirmDialog.vue` `max-w-lg` + `whitespace-pre-wrap`；`GeoRuleValue.vue` flex gap；`shareLink.ts` `serverProtocolLabel`/`isLocalAddress` 口径合并。
+- 真机：`.6` 部署自构建 dist，与 `.5` 对照 clients 页四卡、地区组添加/编辑（名称/规则/DNS）、内容过滤添加/编辑、确认框、规则格式化、DNS 开关；简/繁/英三语一致（仅示例数据/动态配对码与例外 D 下载卡不同）；sing-box/mihomo 切换均一致，最终均 sing-box running、`pendingRestart=false`；390px 弹窗几何一致；`.5`/`.6` 临时服务器已删除、`clientSystemDns=true`、shareRegions 默认。
+- 校验：`npx prettier`、`npm run type-check`、`npm run build`（635 gz）通过；`python panel/scripts/verify-i18n.py --upstream E:/tmp/up526-i18n` 通过；`go test ./internal/api/clientapp ./internal/api/contentfilter ./internal/api/service ./cmd/openbox-backend` 通过；后端未改。详见 `backend/docs/RECONCILE-526-CLIENT-STATIC.md` 第 2 节。
+- 推送:`2c427ec4` 的 Backend CI run `52517384869`(Test / Build (amd64) / Build (arm64))全 success。
+
+## 2026-12-29 设置页五组弹窗对齐 526（前端）
+
+- 预检与逐项结论：新增 `backend/docs/RECONCILE-526-DIALOGS5-STATIC.md`（开通前 10 行预检表 + 第 2 节对照记录）。5 组弹窗（出站节点添加/修改分组、目标分流添加/修改前置自定义、终端分流添加、链式代理添加、共享网络添加服务器）按 462 明文、main 源码、526 dist 与 `.5` 运行态核对；后端校验/接口无差异未改。
+- 修复（仅前端）：`NodeGroupsPanel.vue` 可接受状态码改 526 同款 `TagInput`（分隔符 `/[/,，\r\n]+/`、编辑拆分/保存合并、保存前 commit）、故障转移节点评分开关按「无自动多节点页签」置灰并清 `bandwidth:false`、补 `bandwidthHelpTitle` 无障碍标签与模式页签 `aria-selected`；`RoutingPoliciesCard.vue` 备注上限 40→60、规则 TagInput 补 label、格式化按钮常显并按类型置灰、自定义页签补 aria-label 与解锁模式补 `v-segmented`；`ChainProxyManager.vue` 移除名称 `maxlength=64`；终端/链式代理展开的自定义 DNS 面板补「自定义 DNS」标题（仍为单条，不加「添加 DNS」按钮，遵守例外 G）。
+- 真机：`.6` 部署新 dist，与 `.5` 对照 zh-CN 24 步交互、三语（zh-CN/zh-TW/en-US）五组弹窗快照、sing-box/mihomo 双内核；除例外 C（业务优选）/G（添加 DNS）与动态节点值外输入元数据/按钮/标签/下拉/文案一致。`.6` 临时注入 `routing.custom` 对照编辑/加规则/加页签后已还原，profile 与 groups 逐字段回到测试前，两机最终 sing-box running、`pending=false`。
+- 校验：`vue-tsc --build --force`、`vite build`（635 `.gz`）、`verify-i18n.py --upstream E:/tmp/up526-i18n` 通过；本轮无后端改动。
+- 推送:`6e5c432c` 的 Backend CI run `52533568844`（Test / Build (amd64) / Build (arm64)）全 success。
+
+## 2026-12-29~30 订阅管理与解锁小卡片对齐 526（前端+后端）
+
+- 预检与逐项结论：新增 `backend/docs/RECONCILE-526-SUBSCRIPTIONS-STATIC.md`（6 行预检表 + 2 节改动 + 3 节真机证据）。范围：添加订阅或节点、新增订阅分享、修改订阅、刷新订阅、测试这条订阅的节点延迟，以及节点悬浮小卡片「解锁检测」。
+- 前端：`AddSubscriptionDialog.vue` 订阅 DNS 折叠区移到带宽前；底栏进度统一 `footerProgress`（保存>登录>预览）并为登录接 `onProgress`；预览期间保存可用。`SubscriptionPreviewPanel.vue` 预览测速带 `occurrences`/`testUrl`/`timeoutMs`，按「原名+同名序号」存结果，单测失败提示用原名；`api/openbox.ts` 补 `untested` 状态和 item `at`。`NodeUnlockPanel.vue` 按 526 重写为三列网格（平台/地区/状态）、流媒体/AI 分组与分隔线、地区旗+名+代码、检测时间 tooltip、untested 灰态、同构骨架/空态刷新、页头刷新联动、客户端缓存/保留旧结论/toast key 与文案。保留例外 G（无添加 DNS）与 H（无多 WAN）。
+- 后端：`api/latency/latency.go` 预览测速支持合法 `testUrl` 覆盖（非法/非字符串回落）、`occurrences`（等长数组生效，正数向下取整，其余按本次同名出现次序回退）、按 `originalTag` 选节点、未命中回 `not-found`+`not found`；`singbox/gen.go` 新增 `PreviewOverrideTagged`，同名出站给临时配置唯一 tag 并返回映射；`nodeunlock/unlock.go` 新增 `untested` 占位（无缓存且非手动刷新立即返回、不探测不缓存不记账）、`Item.At`、显式 `cached:false`，`decisive` 排除 untested。
+- 真机：`.6` 部署新 backend（md5 `38508e98dc5393c712f5d3f5f8628362`）+ 新 dist；`.5`/`.6` 预览测速同名 occurrence 0/1/翻转/回退/浮点/越界与 `not-found` 逐项一致；真实订阅改名后按原名测速成功（`.6` 462ms~1070ms），UI 预览行内测速显示 `462ms`。解锁面板 API 行形状一致（`.6` 无缓存 0.0s 回 12 项 untested；refresh:true 8.0s 回 `cached:false` 且每项带 `at`）；三语（zh-CN/zh-TW/en-US）与双内核（sing-box/mihomo）DOM 快照逐项相等，untested 灰态与页头刷新 loading→结果→toast 验证通过。`.6` profile/groups/panelSettings 已恢复基线逐字段相等；`.5` 新增的 unlock record 已删除并重启；两机最终 sing-box running、pendingRestart=false。
+- 校验：`go test -count=1 -p 1`（除 mihomo/nsprobe）全通过、`GOOS=linux go vet ./...` 通过、定向 latency/nodeunlock/singbox/nodeinfo 通过；`npm run type-check`、`npm run build`（635 `.gz`）、`verify-i18n.py --upstream E:/tmp/up526-i18n` 通过。
+- 推送：`4188d28d`（测试断言修正 `de39df15`）的 Backend CI run `52567331751`（Test / Build (amd64) / Build (arm64)）全 success。
+
+## 2026-12-30 连接→路由四站点快速切换与占用对齐 526（前端+后端）
+
+- 预检与逐项结论：见 `backend/docs/RECONCILE-526-ROUTE-SITES-STATIC.md`（9 行 462/main/526 预检表 + 第 2 节改动 + 第 3 节真机证据）。前端 `RouteComparison.vue` 统一 watcher 失效旧请求并做 target/port/mode/method 快照校验，`api/openbox.ts` + `penetration.go`/`dnsdiag.go` 补规则查询端口参数，模式切换保留旧数据，三语 `aria-description`/`aria-label`/`v-tip` 对齐；后端最终测 `connected` 事件并行取证、去掉响应体读取与固定等待、`lookupKernel` 提前命中/旁路早退、vterm 复用租约缓存、sing-box 配置摘要缓存、终测 DNS 清缓存层按 526。A~H 未动。
+- 真机：`.6` md5 `34faf604f0f3fe0b5a4d8559623dea6b` + 新 dist，与 `.5` 快速轮点（zh-CN，sing-box/mihomo 各 8 连点）均只发 1 次 penetration + 1 次 capability + 1 次 terminal-test，最终「已推算/访问成功」、无残留 loading/toast；三语/双内核 DOM 属性一致；空载 VmRSS `.6` 34.5MB / `.5` 59.7MB。具体数字与切内核后首次规则查询冷缓存说明见文档。
+- 校验：`npm run type-check`、`npm run build`、`verify-i18n.py` 通过；后端相关包 `go test`、`go vet`、`gofmt` 通过（本机 nsprobe 既有 Windows 文本断言用 `-skip TestRunFailures`）；两机最终 sing-box running、pending=false，`.5` 无持久改动。
+- 推送：`efc77c9d` 的 Backend CI run `52592903410`（Test / Build (amd64) / Build (arm64)）全 success。

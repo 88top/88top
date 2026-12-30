@@ -1576,4 +1576,46 @@ detour 算法实测（改 `dns.proxy` → 部署 → 读 `config.json` → 恢�
 - 对齐：`core/internal/groups/{group,emit}.go` 增加动态 lane 规范化/生成与 300s 默认，`backend/internal/nodegroups/service.go` 排 `Types`，`panel/src/api/openbox.ts` 与 `NodeGroupsPanel.vue` 对齐工具栏/动态静态切换/关键词范围/命中预览/间隔保留与保存校验；新增 `dynamic_lanes_test.go` 与向量用例更新。
 - 验证与恢复：本地 core/backend 单测、panel type-check/build 通过；`.6` 临时部署与 `.5` 逐项 UI/API/sing-box/mihomo 配置对照通过后，两机均从测前备份恢复基线（`.5` sing-box，`.6` v1.1.570 mihomo，pending=false）。既有 mihomo 基线差异 `timeout:5000`（以及例外 C 的 `business_preference:null`）非本轮引入，已在 RECONCILE 记录；未改例外 F。
 
-- 发布与验证（v1.1.573，tag → `0aa73876…`）：Release 30 资产齐全，`.sha256`/`SHA256SUMS` 校验 OK，`update.sh`/`install.sh`/`uninstall.sh` 与 tag 树字节一致；`.6` 用 Release x64 apk 安装后 update check `current=latest=v1.1.573`，添加分组四项/顺序/默认 300 与 `.5` 526 逐项一致，动态 lane PUT→mihomo `__fo:tmp-rel573-dyn:l1`（18 代理 url-test 300s）+父 select+REJECT，还原后基线相等、`pending=false`；`.5` 未改。
+- 发布与验证（v1.1.573，tag → `0aa73876…`）：Release 30 资产齐全，`.sha256`/`SHA256SUMS` 校验 OK，`update.sh`/`install.sh`/`uninstall.sh` 与 tag 树字节一致；`.6` 用 Release x64 apk 安装后 update check `current=latest=v1.1.573`，添加分组四项/顺序/默认 300 与 `.5` 526 逐项一致，动态 lane PUT→mihomo `__fo:tmp-rel573-dyn:l1`（18 代理 url-test 300s）+父 select+REJECT，还原后基线相等、`pending=false`；`.5` 未改；docs 提交 `8cba5777` 的 Backend CI run `52429882305` 全 success。
+
+- 资源占用对齐 526（2026-12-29，`RECONCILE-526-RESOURCE-STATIC.md`）：`internal/core.WithMemo()` 纯方法结果缓存 + 同参单飞，`main` 共享一个带缓存的 core 客户端（合并启动/轮询里同参的 routingFingerprint、normalizeRouting、builtinTags、forwardPlan）；`cmd/openbox-backend/memlimit.go` 照 526 补 serve/deploy 入口自适应 GOMEMLIMIT/GOGC；`expandmemo.go` 复用未变的 DNS 转发展开；检查更新改回逐源顺序 HEAD `releases/latest`（+同源 releases.atom 兜底），去掉并发 race 与重试。
+
+- 进程内 core + 更新检查过滤/镜像顺序（2026-12-29 续）：`core/engine` 提供 `Invoke`/`Serve`，backend 以 `replace ../core` 进程内调用（`internal/core.WithInProcess`，`main.go` 全进程一个客户端，`checkCore`/`CoreHello` 进程内 hello），一次启动 0 个 openbox-core 子进程；`internal/update` 加 526 的 `isRouterRelease`（`update.sh.sha256` 64 位 hex 校验）与「没有找到包含升级脚本的路由器正式版」，镜像顺序改为 ghfast → gh-proxy → gh.llkk；仓库仍为 timeflysoon/Open-Box。
+
+
+## 2026-12-29 DNS 上游弹窗「DoH/DoT 解析 DNS」显示口径（追加，对齐 526）
+
+- 差异：`panel/src/components/dns/DnsUpstreamCard.vue` 的本地 `needsBootstrap` 对 DoH 恒真（地址为空或 IP 也显示「DoH/DoT 解析 DNS」、校验要求并随保存带 `bootstrap`）；526 DnsPage 分块调用 `dohAddress` 的 `needsDnsBootstrap` 帮助函数，只在 DoH/DoT 的地址主机是域名（非空且非 IP）时为真。`.5` 实测：`https` 空/IP 隐藏、域名/完整 URL 显示；`tls` 空/IP 隐藏、域名/`tls://` 显示；`udp/tcp` 隐藏。
+- 对齐：删除本地 `dotHostOf`/旧 `needsBootstrap`，直接复用同文件已引入的 `@/helper/dohAddress` 的 `needsDnsBootstrap(u.protocol, u.server, u.port, u.dohPath)`（与 `DnsDomainUpstreamCard` 同口径）；仅改前端该文件，后端/三语/端口链路不变。A~H 未动（指定域名 DNS 弹窗的 `customDnsAdd` 属例外 G 保持不做；例外 E 卡片保留）。
+- 验证：`vue-tsc`/`vite build`（635 `.gz`）通过；新 dist 部署 `.6` 后 `.5`/`.6` 10 组协议+地址输入弹窗 DOM/输入框/select 全等，DNS 上游弹窗 4 协议 tour `diff=0`；DNS 页 6 板块逐项真机对照（sing-box/mihomo、三语）见 `backend/docs/RECONCILE-526-DNS-STATIC.md` 第 3 节；`.5` 临时状态已恢复基线，`.6` 保留新 dist。
+
+
+## 2026-12-29 后端设置页签逐项对齐 526：带宽按天文案/解锁分段高亮/诊断包新增段
+
+- 预检与逐项结果：`backend/docs/RECONCILE-526-KERNEL-STATIC.md`（18 行预检表 + 第 2 节真机对照与修复）。15 项里 #12 带宽测试、#14 解锁检测（周期分段高亮）、#18 导出诊断包 三处发现实际差异，其余（内核切换/启停/重启/自动重启/检查更新自动更新/路由器标识/直连不进内核/屏蔽 QUIC/放行端口黑名单白名单/IPv6/TUN 高级设置/评分权重/分析数据保留时长/时区/导出与导入）按 462 明文与 526 真机逐卡对齐；三语 `zh-CN/zh-TW/en-US`、sing-box/mihomo 两内核整页文本与控件一致（仅版本号、例外 A `使用教程`、例外 C `业务优选`、设备动态值与 .5 `updates.openbox.days=5` 不在下拉选项的既有档案态不同）。
+- 带宽测试：526 `BandwidthSettingsCard` 在 `unit==='days'` 显示 `bandwidthDailyWithRetry({count,days,scheduledSize,retries:2,maxTimes:3,maxSize})`（`scheduledSize=nodes*maxMB/1e3`，`maxSize=nodes*maxMB*3/1e3`，`days=max(1,round(period||1))`），且 `todayDownloadedBytes>0` 句尾追加 `bandwidthTodayUsed({used})`（`pretty-bytes binary:false`）。main 原只显示 `bandwidthDaily`、无今日已测，`OpenboxBandwidthStatus` 类型也缺三字段。已改 `panel/src/components/kernel/BandwidthSettingsCard.vue`、`panel/src/api/openbox.ts`；后端三字段 524 已在。真机临时按天档案两侧文案逐字相同，注入 `todayDownloadedBytes=1536000` 两侧都追加「今日已测下载 1.54 MB。」；测后档案恢复原样。
+- 解锁检测：#14 526 的检测周期 tablist 带 `v-segmented="{content:false}"`，main 缺该指令（文本只出现一遍、无滑动高亮复制层）；`UnlockScheduleCard.vue` 补上后三语抓取与 `.5` 一样三档出现两遍。
+- 诊断包：#18 526 相对 main 旧 `CollectUpstream` 新增 `apiKeys`、`goRuntime`（7 个 runtime/metrics 指标 + gomaxprocs）、`taskMetrics`（9 个后台任务，例外 C 的 business_pref.poll 不补）、`logs.kernelCrash`、`measurements.bandwidth` 的 `degraded/maxDailyBytesWithRetries/todayDownloadedBytes/todayAttemptCount`、`measurements.unlock`、`settings.autoRestart/unlockSchedule`、`kernel.status` 去尾换行、`measurements.nodeQuality` 节点的 `freshMs/lastProbeOK/sampleAgeMs`；`wanExits` 属例外 H 不补。已加 `internal/taskmetrics` 并接入对应后台循环，新增 `diagnostics/runtime_metrics.go`、扩充 `diagnostics/upstream.go` 与 `main.go` 注入，`nodequality` 恢复三项字段；`.6` 新二进制对照 `.5`：上述结构与键一致（仅 H/C、main 档案未显式写入的可选默认子键、设备各自生成的内核配置内容不同）。
+- 验证：见 STATUS 2026-12-29 后端设置段；本地 backend 相关包测试/vet/build、panel type-check/build、i18n 校验通过；`.6` 部署新 backend+dist，两机最终 sing-box 运行、`pendingRestart=false`，`.5` 临时修改已恢复。
+
+
+## 526 「客户端」页签前端对齐（2026-12-29，追加）
+
+- 前端按 526 补齐客户端页签结构/交互：地区/节点/本地/内容过滤卡片类名、标题行、按钮与无障碍标签；节点码图标与协议标签；本地分流直连 DNS 开关改可点整行文字（仍 PUT `clientSystemDns`）。
+- 地区组编辑弹窗补 `mobile-fullscreen`、三页签按 526 懒挂载并保留已访问页草稿、规则行补 `data-rule-format` 格式化按钮与 ipaddr 校验、TagInput/GeoRuleValue/DNS 表单布局；内容过滤规则集行与按钮属性；确认弹窗默认 `max-w-lg` 与 `whitespace-pre-wrap`。
+- 仅改前端 `panel/src/components/clientapp/*`、`components/common/ConfirmDialog.vue`、`components/routing/GeoRuleValue.vue`、`helper/shareLink.ts`；后端无差异未改。`.6` 真机对照 `.5`（三语、sing-box/mihomo、390px、规则格式化、DNS 开关、弹窗与接口）通过，详见 `backend/docs/RECONCILE-526-CLIENT-STATIC.md` 第 2 节。
+
+## 2026-12-29 设置页五组弹窗对齐 526（追加）
+
+- 预检与结果：`backend/docs/RECONCILE-526-DIALOGS5-STATIC.md`（10 行预检表 + 第 2 节真机记录）。5 组弹窗（添加/修改分组、添加目标分流、修改前置自定义分流、添加终端规则、添加链式代理、添加服务器）后端校验/接口无差异；修复前端 4 个文件：`NodeGroupsPanel.vue` 可接受状态码改 TagInput、故障转移节点评分开关按自动多节点页签置灰并清 `bandwidth:false`、补无障碍标签；`RoutingPoliciesCard.vue` 备注上限 40→60、TagInput label、格式化按钮常显置灰、自定义页签 aria-label、解锁模式 `v-segmented`；`ChainProxyManager.vue` 移除名称 `maxlength=64`；终端/链式代理展开的自定义 DNS 面板补标题（仍单条，不加「添加 DNS」，遵守例外 G）。
+- 验证：`.6` 部署新 dist，与 `.5` 对照 zh-CN 24 步交互、三语快照、sing-box/mihomo 双内核一致（仅例外 C/G 与动态值）；`.6` 临时 `routing.custom`/groups 已还原；本地 type-check/build/verify-i18n 通过，Backend CI run `52533568844` 全 success。
+
+## 2026-12-30 订阅管理与解锁小卡片对齐 526（追加）
+
+- 预检与结果：新增 `backend/docs/RECONCILE-526-SUBSCRIPTIONS-STATIC.md`。订阅管理：添加/修改订阅弹窗节点 DNS 顺序、底栏保存/登录/预览进度与预览可保存对齐 526（例外 G 不补添加 DNS）；分享弹窗与刷新订阅提示无差异；预览测速补 `testUrl`（合法覆盖、非法回落）、`occurrences`（等长数组、正数 floor、其余按同名次序回退）、按 `originalTag` 映射、同名出站唯一内部 tag、`not-found`+`not found`，前端按原名+序号保存并带设置测速地址/超时。
+- 解锁小卡片：`NodeUnlockPanel.vue` 按 526 改三列网格/地区列/状态列/分组/分隔/检测时间/untested/骨架/空态刷新/缓存与保留旧结论；后端 `nodeunlock` 无缓存非刷新立即回 12 项 `untested` 占位（0.0s，不探测不落库），手动刷新才探测，item 带 `at`、顶层显式 `cached`。
+- 验证：`.6` 部署新 backend+dist，`.5`/`.6` API 与三语（zh-CN/zh-TW/en-US）双内核（sing-box/mihomo）DOM 快照一致；`.6` 基线恢复（profile/groups/panelSettings 逐字段相等），两机最终 sing-box running、pending=false。本地全量 backend 测试（除平台相关包）、vet、panel type-check/build、verify-i18n 通过；`4188d28d`（测试修正 `de39df15`）的 Backend CI run `52567331751` 全 success。
+
+## 2026-12-30 连接 → 路由快捷站点与快速切换对齐 526（追加）
+
+- 预检与结果：新增 `backend/docs/RECONCILE-526-ROUTE-SITES-STATIC.md`（9 行预检表 + 改动 + 真机证据）。前端 `RouteComparison.vue` watcher 取消防抖/旧响应并按 target/port/mode/method 快照校验，模式切换保留旧数据，三语 `aria-description`/`aria-label`/`v-tip` 对齐；`api/openbox.ts`、`penetration.go`、`dnsdiag.go` 补规则查询端口参数。后端终测 `connected` 事件并行取证、去掉响应体读取与固定等待、`lookupKernel` 提前命中/旁路早退、vterm 复用租约缓存、sing-box 配置摘要缓存；真机 `.5/.6` 快速轮点请求数与耗时、三语/双内核 DOM、内存占用均通过，详见文档。
