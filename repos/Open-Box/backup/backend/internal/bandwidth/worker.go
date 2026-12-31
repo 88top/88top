@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/egresscoord"
 	"github.com/timeflysoon/Open-Box/backend/internal/probe"
 )
 
@@ -16,6 +17,8 @@ type MeasureResult struct {
 	LowerBound bool
 	Error      string
 	Reason     string
+	// Bytes 是本次探测实际读到的字节数(526 今日下载量统计;失败时可能为部分字节或 0)。
+	Bytes int64
 }
 
 // Measurer 对某个节点名做带宽探测(真实环境应走该节点出站;测试可注入假实现)。
@@ -51,10 +54,10 @@ func DefaultHTTPMeasurer(url string) Measurer {
 			n = maxBytes
 		}
 		if err != nil && err != io.EOF {
-			return MeasureResult{Failed: true, Error: err.Error(), Reason: "network"}
+			return MeasureResult{Failed: true, Error: err.Error(), Reason: "network", Bytes: n}
 		}
 		mbps := (float64(n) * 8) / elapsed / 1e6
-		return MeasureResult{Mbps: mbps, LowerBound: lower}
+		return MeasureResult{Mbps: mbps, LowerBound: lower, Bytes: n}
 	}
 }
 
@@ -124,7 +127,64 @@ func (s *Service) RunOnce(ctx context.Context) {
 		s.record(name, item, DefaultSettings().Basis(), MeasureResult{Failed: true, Error: err.Error(), Reason: "settings"})
 		return
 	}
-	res := measurer(ctx, name, maxBytes)
+
+	measureCtx := ctx
+	var claim *egresscoord.Claim
+	var cancelBg context.CancelFunc
+	if s.Tracker != nil {
+		res := s.egressResources(name)
+		if item.Manual {
+			h, ok := s.Tracker.TryAcquire(egresscoord.KindBandwidthManual, res, nil)
+			if !ok {
+				h, aerr := s.Tracker.AcquireForeground(ctx, egresscoord.KindBandwidthManual, s.egressForegroundWait(), res)
+				if aerr != nil {
+					s.requeue(name, item)
+					return
+				}
+				claim = h
+			} else {
+				claim = h
+			}
+		} else {
+			mctx, cancel := context.WithCancel(ctx)
+			h, ok := s.Tracker.TryAcquire(egresscoord.KindBandwidthBg, res, cancel)
+			if !ok {
+				cancel()
+				s.requeue(name, item)
+				return
+			}
+			claim = h
+			measureCtx = mctx
+			cancelBg = cancel
+		}
+		defer func() {
+			if claim != nil {
+				claim.Release()
+			}
+			if cancelBg != nil {
+				cancelBg()
+			}
+		}()
+	}
+	interfered := func() bool { return claim != nil && claim.HadInterference() }
+	requeueIfInterfered := func() bool {
+		if !interfered() {
+			return false
+		}
+		s.requeue(name, item)
+		return true
+	}
+
+	res := measurer(measureCtx, name, maxBytes)
+	if requeueIfInterfered() {
+		return
+	}
+	// 路由器主动取消(进程退出 / 上层 ctx 取消)不是一次测速失败:放回队列,不覆盖/追加历史样本。
+	if measureCtx.Err() != nil {
+		s.requeue(name, item)
+		return
+	}
+	s.recordTodayUsage(res.Bytes, true)
 
 	// 上游 v0.1.493 #1009:Cloudflare 那类测速站在 403 / 429 时会拒绝大盘下载,
 	// 但小体积往往能过。这里按 1/4、再按 1/16 各降一档重试,能拿到数就按「下限」记 ——
@@ -137,18 +197,45 @@ func (s *Service) RunOnce(ctx context.Context) {
 			if smaller < minDowngradeBytes {
 				break
 			}
-			if ctx.Err() != nil {
+			if measureCtx.Err() != nil {
 				break
 			}
-			if retry := measurer(ctx, name, smaller); !retry.Failed {
+			retry := measurer(measureCtx, name, smaller)
+			if requeueIfInterfered() {
+				return
+			}
+			if measureCtx.Err() != nil {
+				break
+			}
+			s.recordTodayUsage(retry.Bytes, true)
+			if !retry.Failed {
 				// 降档测出来的数只保证「至少这么快」,标成 LowerBound 以免被当成精确值
 				retry.LowerBound = true
 				res = retry
 				break
 			}
 		}
+		if requeueIfInterfered() {
+			return
+		}
+	}
+	if measureCtx.Err() != nil {
+		s.requeue(name, item)
+		return
 	}
 	s.record(name, item, settings.Basis(), res)
+}
+
+// requeue 把因出口协调让路/被抢占的项放回队列；若期间已有同名新请求则保留新请求。
+func (s *Service) requeue(name string, item queueItem) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending == nil {
+		s.pending = map[string]queueItem{}
+	}
+	if _, exists := s.pending[name]; !exists {
+		s.pending[name] = item
+	}
 }
 
 // isRateLimitReason 判断这次失败是不是「站点拒绝 / 限流」这一类(值得降档重试)。
@@ -160,7 +247,9 @@ func isRateLimitReason(reason string) bool {
 const minDowngradeBytes = 2 << 20 // 2 MiB
 
 func (s *Service) record(name string, item queueItem, basis string, res MeasureResult) {
-	ts := s.now().UnixMilli()
+	now := s.now()
+	ts := now.UnixMilli()
+	day := usageDayKey(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// 上游 v0.1.493 #1010:测到一半时这个节点又被重新排了(用户手动点重测,或后台又排了一次),
@@ -168,6 +257,26 @@ func (s *Service) record(name string, item queueItem, basis string, res MeasureR
 	// 否则界面上会出现「刚点重测,结果却立刻变成上一次的数」。
 	if q, again := s.pending[name]; again && q.RequestedAt > item.RequestedAt {
 		return
+	}
+	if s.attempts == nil {
+		s.attempts = map[string]*nodeAttemptState{}
+	}
+	st := s.attempts[name]
+	if st == nil || st.Day != day {
+		st = &nodeAttemptState{Day: day}
+		s.attempts[name] = st
+	}
+	st.Attempts++
+	if res.Failed && !item.Manual {
+		// 526:测速失败当日最多自动补测 2 次(间隔 30 分钟),单节点单日最多 3 次尝试。
+		if st.Attempts < bandwidthMaxDailyPerNode && st.Retries < bandwidthMaxAutoRetries {
+			st.Retries++
+			st.RetryAt = now.Add(bandwidthRetryDelay).UnixMilli()
+		} else {
+			st.RetryAt = 0
+		}
+	} else if !res.Failed {
+		st.RetryAt = 0
 	}
 	if s.measures == nil {
 		s.measures = map[string]Measurement{}
@@ -191,5 +300,7 @@ func (s *Service) record(name string, item queueItem, basis string, res MeasureR
 	}
 	s.updated = ts
 	s.pruneHistoryLocked(context.Background())
-	s.saveHistoryLocked()
+	if err := s.saveHistoryLocked(); err != nil {
+		s.lastErr = err.Error()
+	}
 }

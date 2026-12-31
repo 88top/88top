@@ -16,6 +16,8 @@ import type {
   OpenboxKernelVersion,
   OpenboxServiceStatus,
   OpenboxSubscription,
+  OpenboxUnlockScheduleStatus,
+  OpenboxUserGroup,
 } from '@/api/openbox'
 
 export type AlertSeverity = 'error' | 'warning'
@@ -51,11 +53,17 @@ export interface AlertInputs {
   groupInfo?: Record<string, { type?: string; interval?: string }>
   subscriptions: OpenboxSubscription[]
   subscriptionsError?: string | null
+  // 订阅代理出口告警(512):当前节点组 / 可选节点清单是否已加载,以及清单本身。
+  managedOutbounds?: OpenboxUserGroup[]
+  availableNodeNames?: Set<string> | null
+  nodeGroupsLoaded?: boolean
   updateError?: string | null
   // 带宽测速的最近错误(后端 Status.LastError);有值时在铃铛里提示
   bandwidthLastError?: string | null
   // 测速目标限流解除的时刻(毫秒时间戳);后端目前没有这个字段,给了才显示
   bandwidthCooldownUntil?: number | null
+  // 目标分流解锁调度状态(514/515):无匹配被拒绝 / 待检测 / 关联探测冻结 / 热应用未生效
+  unlockScheduleStatus?: OpenboxUnlockScheduleStatus | null
   // 容器自检结果(服务状态的 container)。只在 Docker 里跑时有;为空则不判容器告警。
   container?: {
     tun?: boolean
@@ -300,6 +308,45 @@ export const buildSystemAlerts = (
     ),
   )
 
+  // 10b. 订阅代理出口失效 / 未配置(512):关闭直连的订阅必须选可用出口
+  {
+    const groups = new Set(
+      (input.managedOutbounds ?? [])
+        .filter((g) => !g.kind && g.enabled !== false && g.name)
+        .map((g) => g.name.trim()),
+    )
+    const avail = input.availableNodeNames
+    const missing: Array<{ name: string; label: string }> = []
+    for (const sub of input.subscriptions) {
+      const hasSource = Boolean(sub.account || sub.url || sub.urls?.length || sub.urlEntries?.length)
+      if (!hasSource) continue
+      const need = (!!sub.account && sub.directWebsite === false) || sub.directSubscription === false
+      if (!need) continue
+      const outbound = sub.proxyOutbound?.trim() || ''
+      if (!outbound) {
+        missing.push({ name: sub.name, label: t('systemAlertSubscriptionProxyOutboundEmptyItem', { name: sub.name }) })
+        continue
+      }
+      if (input.nodeGroupsLoaded && !groups.has(outbound) && !(avail && avail.has(outbound))) {
+        missing.push({
+          name: sub.name,
+          label: t('systemAlertSubscriptionProxyOutboundMissingItem', { name: sub.name, outbound }),
+        })
+      }
+    }
+    if (missing.length > 0) {
+      warnings.push({
+        id: 'subscription-proxy-outbound',
+        severity: 'warning',
+        title: t('systemAlertSubscriptionProxyOutboundTitle'),
+        target: missing.map((x) => x.name).join(t('listSeparator')),
+        detail: t('systemAlertSubscriptionProxyOutboundDetail'),
+        items: missing.map((x) => x.label),
+        suggestion: t('systemAlertSubscriptionProxyOutboundSuggestion'),
+      })
+    }
+  }
+
   // 11. 带宽测速失败 / 目标限流暂缓(上游 v0.1.498/499)
   const bwErr = input.bandwidthLastError?.trim() ?? ''
   if (bwErr) {
@@ -366,6 +413,75 @@ export const buildSystemAlerts = (
       detail: updErr,
       suggestion: t('systemAlertUpdateFailedSuggestion'),
     })
+  }
+
+  // 14. 目标分流解锁(514/515):无匹配被拒绝、待检测、关联探测冻结、热应用失败/元数据不可用
+  const unlock = input.unlockScheduleStatus
+  if (unlock) {
+    const blocked: Array<{ policy: string; target: string; total: number | undefined }> = []
+    const untested: Array<{ policy: string; target: string; untested: number | undefined; total: number | undefined }> = []
+    for (const [policy, state] of Object.entries(unlock.policies ?? {})) {
+      const target = state.logicalTarget || '—'
+      if (state.status === 'blocked_no_match') blocked.push({ policy, target, total: state.totalCount })
+      else if (state.status === 'blocked_untested')
+        untested.push({ policy, target, untested: state.untestedCount, total: state.totalCount })
+    }
+    if (blocked.length > 0) {
+      errors.push({
+        id: 'unlock-blocked-no-match',
+        severity: 'error',
+        title: t('systemAlertUnlockBlockedTitle'),
+        target: blocked.map((x) => x.policy).join(t('listSeparator')),
+        detail: t('systemAlertUnlockBlockedDetail'),
+        items: blocked.map((x) => t('systemAlertUnlockBlockedItem', { policy: x.policy, target: x.target, total: x.total })),
+        suggestion: t('systemAlertUnlockBlockedSuggestion'),
+      })
+    }
+    if (untested.length > 0) {
+      warnings.push({
+        id: 'unlock-blocked-untested',
+        severity: 'warning',
+        title: t('systemAlertUnlockUntestedTitle'),
+        target: untested.map((x) => x.policy).join(t('listSeparator')),
+        detail: t('systemAlertUnlockUntestedDetail'),
+        items: untested.map((x) =>
+          t('systemAlertUnlockUntestedItem', { policy: x.policy, target: x.target, untested: x.untested, total: x.total }),
+        ),
+        suggestion: t('systemAlertUnlockUntestedSuggestion'),
+      })
+    }
+    const holdPlatforms = unlock.correlatedHoldPlatforms ?? []
+    if (holdPlatforms.length > 0) {
+      warnings.push({
+        id: 'unlock-correlated-hold',
+        severity: 'warning',
+        title: t('systemAlertUnlockCorrelatedHoldTitle'),
+        target: holdPlatforms.join(t('listSeparator')),
+        detail: t('systemAlertUnlockCorrelatedHoldDetail', { platforms: holdPlatforms.join(t('listSeparator')) }),
+        suggestion: t('systemAlertUnlockCorrelatedHoldSuggestion'),
+      })
+    }
+    if (
+      unlock.active &&
+      unlock.hotApplyPending &&
+      (unlock.hotApplyState === 'metadata_unavailable' || unlock.hotApplyState === 'failed')
+    ) {
+      const metaUnavailable = unlock.hotApplyState === 'metadata_unavailable'
+      const reason = unlock.lastError?.trim() || ''
+      warnings.push({
+        id: 'unlock-hot-apply-pending',
+        severity: 'warning',
+        title: t('systemAlertUnlockHotApplyTitle'),
+        detail: metaUnavailable
+          ? reason
+            ? t('systemAlertUnlockHotApplyMetaDetailWithReason', { message: reason })
+            : t('systemAlertUnlockHotApplyMetaDetail')
+          : reason
+            ? t('systemAlertUnlockHotApplyFailedDetailWithReason', { message: reason })
+            : t('systemAlertUnlockHotApplyFailedDetail'),
+        suggestion: t(metaUnavailable ? 'systemAlertUnlockHotApplyMetaSuggestion' : 'systemAlertUnlockHotApplyFailedSuggestion'),
+      })
+    }
   }
 
   return [...errors, ...warnings]

@@ -67,7 +67,6 @@
               v-model="probeMethod"
               class="select select-sm w-auto"
               :aria-label="$t('routeProbeMethod')"
-              :title="$t('routeProbeMethod')"
               :disabled="actualLoading"
               @change="runActual"
             >
@@ -88,7 +87,8 @@
                 class="tab"
                 :class="mode === 'terminal' && 'tab-active'"
                 :disabled="actualLoading"
-                :title="$t('routeCmpTerminalSub')"
+                :aria-description="$t('routeCmpTerminalSub')"
+                v-tip="$t('routeCmpTerminalSub')"
                 @click="switchMode('terminal')"
               >{{ $t('routeModeTerminal') }}</button>
               <button
@@ -97,7 +97,8 @@
                 class="tab"
                 :class="mode === 'kernel' && 'tab-active'"
                 :disabled="actualLoading"
-                :title="$t('routeModeKernelHint')"
+                :aria-description="$t('routeModeKernelHint')"
+                v-tip="$t('routeModeKernelHint')"
                 @click="switchMode('kernel')"
               >{{ $t('routeModeKernel') }}</button>
             </div>
@@ -105,7 +106,8 @@
               type="button"
               class="btn btn-ghost btn-sm"
               :disabled="actualLoading"
-              :title="$t('routeTestRerun')"
+              :aria-label="$t('routeTestRerun')"
+              v-tip="$t('routeTestRerun')"
               @click="runActual"
             >
               <ArrowPathIcon class="h-3.5 w-3.5" />
@@ -126,7 +128,7 @@
           last
         >
           <template v-if="ruleError">
-            <span class="text-error text-xs">{{ ruleError }}</span>
+            <span class="text-base-content/50 text-xs">—</span>
           </template>
           <template v-else-if="!rule">
             <span class="text-base-content/50 text-xs">{{ $t('routeCmpWaiting') }}</span>
@@ -171,7 +173,7 @@
           last
         >
           <template v-if="actualError">
-            <span class="text-error text-xs">{{ actualError }}</span>
+            <span class="text-base-content/50 text-xs">—</span>
           </template>
           <template v-else-if="!hasResult">
             <span class="text-base-content/50 text-xs">{{ placeholderText }}</span>
@@ -688,7 +690,7 @@
         </RouteStage>
 
   </div>
-  <ConnectionTargetRoutingDialog v-model="routingTarget" />
+  <ConnectionTargetRoutingDialog v-model="routingTarget" :port="port ?? undefined" />
 </template>
 
 <script lang="ts">
@@ -709,6 +711,7 @@ import RouteStage from '@/components/rules/RouteStage.vue'
 import type { RouteStageState, RouteStageTone } from '@/components/rules/RouteStage.vue'
 import { serviceStatus } from '@/composables/kernelService'
 import { vEaseHeight } from '@/directives/easeHeight'
+import { dismissNotification, showNotification } from '@/helper/notification'
 import { ruleTypeLabelKey } from '@/helper/ruleType'
 import { outboundDisplayName, proxyMap } from '@/store/proxies'
 import { ArrowPathIcon, ArrowRightCircleIcon, BoltIcon, MapIcon, NoSymbolIcon } from '@heroicons/vue/24/outline'
@@ -719,6 +722,9 @@ import { useI18n } from 'vue-i18n'
 const props = defineProps<{ target: string; port?: number | null }>()
 const emit = defineEmits<{ matched: [index: number | null] }>()
 const { t } = useI18n()
+// 请求失败统一走右上角通知（v0.1.512，与上游同 key）；站内只留「—」，不再内联错误原文
+const RULE_ERROR_KEY = 'route-comparison-rule-error'
+const ACTUAL_ERROR_KEY = 'route-comparison-actual-error'
 
 // 「改分流」按钮点开的弹窗:按钮是从祖先 provide 的函数打开的,这个页面自己接住
 const routingTarget = ref('')
@@ -734,35 +740,38 @@ const ruleLoading = ref(false)
 const ruleError = ref('')
 let ruleTimer = 0
 let ruleSeq = 0
+let disposed = false
 const runRule = async () => {
+  window.clearTimeout(ruleTimer)
   const mine = ++ruleSeq
+  const queried = props.target
+  const queriedPort = props.port ?? undefined
   ruleLoading.value = true
   ruleError.value = ''
+  dismissNotification(RULE_ERROR_KEY)
   try {
-    const queried = props.target
-    const r = await queryPenetration(queried)
-    if (mine !== ruleSeq) return
+    const r = await queryPenetration(queried, queriedPort)
+    if (disposed || mine !== ruleSeq || queried !== props.target || queriedPort !== (props.port ?? undefined)) return
     rule.value = r
     ruleTarget.value = queried
+    dismissNotification(RULE_ERROR_KEY)
     emit('matched', r.matched ? r.matched.index : null)
   } catch (err) {
-    if (mine !== ruleSeq) return
+    if (disposed || mine !== ruleSeq || queried !== props.target || queriedPort !== (props.port ?? undefined)) return
     rule.value = null
     emit('matched', null)
-    ruleError.value = t('penetrationQueryFailed', { message: err instanceof Error ? err.message : String(err) })
+    const message = t('penetrationQueryFailed', { message: err instanceof Error ? err.message : String(err) })
+    ruleError.value = message
+    showNotification({ content: message, key: RULE_ERROR_KEY, type: 'alert-error', raw: true })
   } finally {
-    if (mine === ruleSeq) ruleLoading.value = false
+    if (!disposed && mine === ruleSeq) {
+      ruleLoading.value = false
+      void nextTick(() => {
+        if (!disposed && mine === ruleSeq && !ruleLoading.value) startReveal('left')
+      })
+    }
   }
 }
-// 边输入边查,停 400ms 再发请求(规则集匹配要起一次内核进程,不能每个字母都跑)
-watch(
-  () => props.target,
-  () => {
-    window.clearTimeout(ruleTimer)
-    ruleTimer = window.setTimeout(runRule, 400)
-  },
-  { immediate: true },
-)
 
 // ---------- 真实路由:模拟终端(默认)/ 内核诊断 ----------
 type ActualMode = 'terminal' | 'kernel'
@@ -792,55 +801,87 @@ const loadCapability = async () => {
   return cap
 }
 const runActual = async () => {
+  window.clearTimeout(actualTimer)
   const mine = ++actualSeq
+  const queried = props.target
+  const queriedPort = props.port ?? undefined
+  const queriedMode = mode.value
+  const queriedMethod = probeMethod.value
+  const current = () => !disposed && mine === actualSeq && queried === props.target && queriedPort === (props.port ?? undefined) && queriedMode === mode.value && queriedMethod === probeMethod.value
   actualLoading.value = true
   actualError.value = ''
+  dismissNotification(ACTUAL_ERROR_KEY)
+  resetReveal('right')
   try {
-    if (mode.value === 'terminal') {
+    if (queriedMode === 'terminal') {
       const cap = await loadCapability()
-      if (mine !== actualSeq) return
+      if (!current()) return
       // 不具备条件:停在这里如实提示,不悄悄改跑内核诊断
-      if (!cap.ok) { terminal.value = null; return }
-      const r = await testTerminal(props.target, props.port ?? undefined, probeMethod.value)
-      if (mine !== actualSeq) return
+      if (!cap.ok) { terminal.value = null; dismissNotification(ACTUAL_ERROR_KEY); return }
+      const r = await testTerminal(queried, queriedPort, queriedMethod)
+      if (!current()) return
       terminal.value = r
+      dismissNotification(ACTUAL_ERROR_KEY)
     } else {
-      const r = await testRoute(props.target, props.port ?? undefined, probeMethod.value)
-      if (mine !== actualSeq) return
+      const r = await testRoute(queried, queriedPort, queriedMethod)
+      if (!current()) return
       actual.value = r
+      dismissNotification(ACTUAL_ERROR_KEY)
     }
   } catch (err) {
-    if (mine !== actualSeq) return
+    if (!current()) return
     actual.value = null
     terminal.value = null
-    actualError.value = err instanceof Error ? err.message : String(err)
+    const message = (err instanceof Error ? err.message : String(err)) || t('routeCmpPillFailed')
+    actualError.value = message
+    showNotification({ content: message, key: ACTUAL_ERROR_KEY, type: 'alert-error', raw: true })
   } finally {
-    if (mine === actualSeq) actualLoading.value = false
+    if (current()) {
+      actualLoading.value = false
+      void nextTick(() => {
+        if (current() && !actualLoading.value) startReveal('right')
+      })
+    }
   }
 }
 const switchMode = (m: ActualMode) => {
   if (mode.value === m) return
   mode.value = m
-  actual.value = null
-  terminal.value = null
   actualError.value = ''
+  dismissNotification(ACTUAL_ERROR_KEY)
   window.clearTimeout(actualTimer)
   void runActual()
 }
-// 真实访问一次是有代价的(出网、占一条连接),等输入停下 600ms 再跑
+// 规则推算 400ms、真实访问 600ms 去抖;目标变化时立刻让旧请求失效、收起 loading 和结果,防止旧结果写回新目标
 watch(
   () => [props.target, props.port] as const,
   () => {
+    window.clearTimeout(ruleTimer)
     window.clearTimeout(actualTimer)
+    ++ruleSeq
+    ++actualSeq
+    ruleLoading.value = false
+    actualLoading.value = false
+    rule.value = null
+    ruleError.value = ''
     actual.value = null
     terminal.value = null
+    actualError.value = ''
+    dismissNotification(RULE_ERROR_KEY)
+    dismissNotification(ACTUAL_ERROR_KEY)
+    ruleTimer = window.setTimeout(runRule, 400)
     actualTimer = window.setTimeout(runActual, 600)
   },
   { immediate: true },
 )
 onBeforeUnmount(() => {
+  disposed = true
+  ++ruleSeq
+  ++actualSeq
   window.clearTimeout(ruleTimer)
   window.clearTimeout(actualTimer)
+  dismissNotification(RULE_ERROR_KEY)
+  dismissNotification(ACTUAL_ERROR_KEY)
 })
 
 // ---------- 通用 ----------
@@ -1574,15 +1615,6 @@ watch(
     resetReveal('right')
   },
 )
-watch(actualLoading, (v) => {
-  if (v) resetReveal('right')
-})
-watch(ruleLoading, (v, old) => {
-  if (!v && old) startReveal('left')
-}, { flush: 'post' })
-watch(actualLoading, (v, old) => {
-  if (!v && old) startReveal('right')
-}, { flush: 'post' })
 onBeforeUnmount(() => {
   for (const a of [...revealAnims.left, ...revealAnims.right]) a.cancel()
 })

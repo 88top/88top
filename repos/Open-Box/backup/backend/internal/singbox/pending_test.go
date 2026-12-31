@@ -101,7 +101,7 @@ func TestFingerprintReasonsAreIsolated(t *testing.T) {
 		{"屏蔽 QUIC", func(in *FingerprintInput) { in.Profile["rejectQuic"] = true }, []string{ReasonRoute}},
 		{"终端分流", func(in *FingerprintInput) { in.Profile["clientRoutes"] = []any{map[string]any{"id": "c1"}} }, []string{ReasonRoute}},
 		{"共享网络服务器", func(in *FingerprintInput) { in.Profile["servers"].([]any)[0].(map[string]any)["port"] = float64(9443) }, []string{ReasonInbounds}},
-		{"tun 参数", func(in *FingerprintInput) { in.Profile["tun"] = map[string]any{"stack": "gvisor"} }, []string{ReasonInbounds}},
+		{"tun 参数", func(in *FingerprintInput) { in.Profile["tun"] = map[string]any{"stack": "gvisor"} }, []string{ReasonSystem}},
 		{"进内核前放行的端口(黑名单)", func(in *FingerprintInput) { in.Profile["bypassPorts"] = "21114-21119, 2233" }, []string{ReasonSystem}},
 		{"进内核前放行的端口(白名单)", func(in *FingerprintInput) { in.Profile["bypassPortsWhitelist"] = "443" }, []string{ReasonSystem}},
 		{"进内核前放行的端口(切换模式)", func(in *FingerprintInput) { in.Profile["bypassPortsMode"] = "whitelist" }, []string{ReasonSystem}},
@@ -110,7 +110,7 @@ func TestFingerprintReasonsAreIsolated(t *testing.T) {
 		{"同时改两处", func(in *FingerprintInput) {
 			in.Profile["ipv6"] = true
 			in.Profile["tun"] = map[string]any{"stack": "system"}
-		}, []string{ReasonDNS, ReasonInbounds}},
+		}, []string{ReasonDNS, ReasonSystem}},
 	}
 	for _, c := range cases {
 		in := baseInput()
@@ -192,12 +192,13 @@ func (f *fpFilter) CoreArtifact(context.Context, map[string]any) (map[string]any
 	return nil, f.key, true, f.ready, f.err
 }
 
-// fullFingerprint 是 Generator.Fingerprint 的期望:原因指纹并上明细指纹。
+// fullFingerprint 是 Generator.Fingerprint 的期望:原因指纹并上明细指纹与节点 DNS 保留集合元数据。
 func fullFingerprint(in FingerprintInput) Fingerprint {
 	fp := ComputeFingerprint(in)
 	for k, v := range ComputeDetailFingerprint(in) {
 		fp[k] = v
 	}
+	fp[nodeDNSResolversKey] = nodeDNSMetaValue(in)
 	return fp
 }
 
@@ -459,12 +460,12 @@ func TestAppliedWithRealServices(t *testing.T) {
 	if got := pending(); !reflect.DeepEqual(got, []string{ReasonDNS}) {
 		t.Fatalf("%v", got)
 	}
-	// 再加一份订阅:节点也变了,顺序固定 nodes 在前
+	// 再加一份订阅:节点也变了,顺序固定 dns 在前(526 实测)
 	name2 := "B"
 	if _, err := sv.Create(ctx, subs.Input{Name: &name2, Source: &subs.Source{Content: "trojan://pw@us.example.com:443#US 01\n"}, Rename: map[string]any{"enabled": false}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := pending(); !reflect.DeepEqual(got, []string{ReasonNodes, ReasonDNS}) {
+	if got := pending(); !reflect.DeepEqual(got, []string{ReasonDNS, ReasonNodes}) {
 		t.Fatalf("%v", got)
 	}
 	// 重新部署(这里就是重新记一份)后清掉
@@ -654,10 +655,13 @@ func TestDetailFingerprintMapsChanges(t *testing.T) {
 		{"监听 53 端口", func(in *FingerprintInput) { dnsWith(in, "listen53", true) }, []string{DetailDNSListen53}, []string{ReasonDNS}},
 		{"FakeIP 网段", func(in *FingerprintInput) { dnsWith(in, "fakeIpRange", "198.20.0.0/16") }, []string{DetailDNSFakeIP}, []string{ReasonDNS}},
 		{"FakeIP 开关", func(in *FingerprintInput) { dnsWith(in, "fakeIpForProxy", true) }, []string{DetailDNSFakeIP}, []string{ReasonDNS}},
+		// 511 实测(.5):fakeIpFilter 变动明细归 dns_upstreams(不是 dns_fakeip)
 		{"不进 FakeIP 的域名", func(in *FingerprintInput) {
 			dnsWith(in, "fakeIpFilter", map[string]any{"enabled": true, "entries": []any{"DOMAIN,a.com,real-ip"}})
-		}, []string{DetailDNSFakeIP}, []string{ReasonDNS}},
+		}, []string{DetailDNSUpstreams}, []string{ReasonDNS}},
 		{"DNS 上游", func(in *FingerprintInput) { dnsWith(in, "proxy", "8.8.8.8") }, []string{DetailDNSUpstreams}, []string{ReasonDNS}},
+		// 511 实测:改 dns.split → details 同时报 dns_fakeip 与 dns_upstreams
+		{"分流 DNS(split)", func(in *FingerprintInput) { dnsWith(in, "split", false) }, []string{DetailDNSFakeIP, DetailDNSUpstreams}, []string{ReasonDNS}},
 		{"指定域名 DNS", func(in *FingerprintInput) {
 			dnsWith(in, "domainUpstreams", map[string]any{"enabled": true})
 		}, []string{DetailDNSDomainUpstreams}, []string{ReasonDNS}},
@@ -669,7 +673,7 @@ func TestDetailFingerprintMapsChanges(t *testing.T) {
 		{"终端分流", func(in *FingerprintInput) { in.Profile["clientRoutes"] = []any{"a"} }, []string{DetailClientRoutes}, []string{ReasonRoute}},
 		{"直连不进内核", func(in *FingerprintInput) { in.Profile["directBypass"] = true }, []string{DetailDirectBypass}, []string{ReasonRoute}},
 		{"屏蔽 QUIC", func(in *FingerprintInput) { in.Profile["rejectQuic"] = true }, []string{DetailRejectQUIC}, []string{ReasonRoute}},
-		{"TUN", func(in *FingerprintInput) { in.Profile["tun"] = map[string]any{"stack": "gvisor"} }, []string{DetailTunSettings}, []string{ReasonInbounds}},
+		{"TUN", func(in *FingerprintInput) { in.Profile["tun"] = map[string]any{"stack": "gvisor"} }, []string{DetailTunSettings}, []string{ReasonSystem}},
 		{"共享服务器", func(in *FingerprintInput) { in.Profile["servers"] = []any{} }, []string{DetailSharedServers}, []string{ReasonInbounds}},
 		{"绕过端口", func(in *FingerprintInput) { in.Profile["bypassPorts"] = "8443" }, []string{DetailBypassPorts}, []string{ReasonSystem}},
 		{"链式代理", func(in *FingerprintInput) { in.Profile["chainProxies"] = []any{"c"} }, []string{DetailChainProxies}, []string{ReasonNodes}},
@@ -677,7 +681,7 @@ func TestDetailFingerprintMapsChanges(t *testing.T) {
 		{"节点组", func(in *FingerprintInput) { in.Groups = []any{map[string]any{"id": "g2"}} }, []string{DetailNodesAndGroups}, []string{ReasonNodes}},
 		{"节点", func(in *FingerprintInput) { in.Nodes = in.Nodes[:1] }, []string{DetailNodesAndGroups}, []string{ReasonNodes}},
 		{"订阅地址", func(in *FingerprintInput) { in.Subs[0].URL = "https://a.example/other" }, []string{DetailNodesAndGroups}, []string{ReasonNodes}},
-		{"节点专用 DNS", func(in *FingerprintInput) { in.Subs[0].NodeDNS = map[string]any{"direct": "1.1.1.1"} }, []string{DetailDNSNodeResolver}, []string{ReasonNodes}},
+		{"节点专用 DNS", func(in *FingerprintInput) { in.Subs[0].NodeDNS = map[string]any{"direct": "1.1.1.1"} }, []string{DetailDNSNodeResolver, DetailNodesAndGroups}, []string{ReasonNodes}},
 		// 没有对应明细码的键:只有原因(前端按原因显示)
 		{"其它系统键", func(in *FingerprintInput) { in.Profile["somethingNew"] = true }, nil, []string{ReasonSystem}},
 		// 被忽略的键、没启用的订阅、刷新一次就变的字段:原因和明细都不变
@@ -729,7 +733,7 @@ func TestAppliedPendingDetails(t *testing.T) {
 	if err != nil || !p.Pending {
 		t.Fatalf("应有待重启: %+v %v", p, err)
 	}
-	if !reflect.DeepEqual(p.Details, []string{DetailDNSMode, DetailTunSettings}) || !reflect.DeepEqual(p.Reasons, []string{ReasonDNS, ReasonInbounds}) {
+	if !reflect.DeepEqual(p.Details, []string{DetailDNSMode, DetailTunSettings}) || !reflect.DeepEqual(p.Reasons, []string{ReasonDNS, ReasonSystem}) {
 		t.Fatalf("details/reasons: %+v", p)
 	}
 	// 只改了没有明细码的键:有原因、details 为空数组(前端回退到按原因显示)
@@ -751,15 +755,15 @@ func TestAppliedLegacyRecordGivesLegacyDeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := baseInput()
-	// 旧版本写的记录:只有五个原因的指纹,没有明细
-	if err := st.Save(fileApplied, appliedFile{Fingerprint: ComputeFingerprint(in), At: 1}); err != nil {
+	// 同一口径、但记录里一个明细哈希都没有(不带明细的 FingerprintSource 写的):仍按 legacy_deploy
+	if err := st.Save(fileApplied, appliedFile{Fingerprint: ComputeFingerprint(in), At: 1, DetailVersion: detailSchemeVersion}); err != nil {
 		t.Fatal(err)
 	}
 	in.Profile["tun"] = map[string]any{"stack": "gvisor"}
 	fp := fullFingerprint(in)
 	a := &Applied{Store: st, Source: &fakeSource{fp: fp}}
 	p, err := a.Pending(context.Background())
-	if err != nil || !p.Pending || !reflect.DeepEqual(p.Details, []string{DetailLegacyDeploy}) || !reflect.DeepEqual(p.Reasons, []string{ReasonInbounds}) {
+	if err != nil || !p.Pending || !reflect.DeepEqual(p.Details, []string{DetailLegacyDeploy}) || !reflect.DeepEqual(p.Reasons, []string{ReasonSystem}) {
 		t.Fatalf("旧记录应给 legacy_deploy: %+v %v", p, err)
 	}
 	// 重新部署一次(记录带上明细)之后恢复到按明细比
@@ -768,5 +772,47 @@ func TestAppliedLegacyRecordGivesLegacyDeploy(t *testing.T) {
 	}
 	if p, _ := a.Pending(context.Background()); p.Pending {
 		t.Fatalf("记录更新后不该再提示: %+v", p)
+	}
+}
+
+func TestAppliedRecordEntryClearsOnlyEntryDetails(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := baseInput()
+	src := &fakeSource{fp: fullFingerprint(cur)}
+	a := &Applied{Store: st, Source: src, Now: func() time.Time { return time.UnixMilli(1700000000000) }}
+	ctx := context.Background()
+	fp, _ := a.Snapshot(ctx)
+	if err := a.Record(fp); err != nil {
+		t.Fatal(err)
+	}
+	// 只改 bypassPorts:在线更新入口后 RecordEntry 应把 system/bypass_ports 清掉
+	cur.Profile["bypassPorts"] = "18080"
+	src.mu.Lock()
+	src.fp = fullFingerprint(cur)
+	src.mu.Unlock()
+	if p, _ := a.Pending(ctx); !p.Pending || !reflect.DeepEqual(p.Details, []string{DetailBypassPorts}) {
+		t.Fatalf("应报 bypass_ports: %+v", p)
+	}
+	if err := a.RecordEntry(ctx, DetailBypassPorts); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := a.Pending(ctx); p.Pending {
+		t.Fatalf("入口在线应用后应清掉 bypass_ports: %+v", p)
+	}
+	// 同时改了 tun(不在 codes 里):不能把 system 整组清掉
+	cur.Profile["tun"] = map[string]any{"stack": "gvisor"}
+	src.mu.Lock()
+	src.fp = fullFingerprint(cur)
+	src.mu.Unlock()
+	if err := a.RecordEntry(ctx, DetailBypassPorts); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := a.Pending(ctx)
+	if !p.Pending || !reflect.DeepEqual(p.Details, []string{DetailTunSettings}) {
+		t.Fatalf("有未应用的 tun 改动时应保留待重启: %+v", p)
 	}
 }

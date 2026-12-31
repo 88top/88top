@@ -54,8 +54,19 @@ func (s *InitdDNSState) update(mut func(meta map[string]any)) error {
 
 // Prepare 在动内核之前按此刻的 dns.mode 写 config.meta.json。dnsmasq 的接管 / 还原由 DNSTakeover 做,
 // 这里一个字都不碰那三个文件(以前在这里删过,会把刚写好的接管状态删掉,开机就重放不出来)。
+// 顶层 dnsMode、firstLayer.dnsMode 与 restartSnapshot.dnsMode 必须一起改:服务脚本用
+// grep "dnsMode": "dnsmasq" 判断接管模式,留下任意一处旧值都会让从 dnsmasq 切到 hijack/off 时
+// 内核重启被误判回 dnsmasq 并重新接管(真机 2026-12-24 复现)。
 func (s *InitdDNSState) Prepare(_ context.Context, mode string) error {
-	return s.update(func(meta map[string]any) { meta["dnsMode"] = mode })
+	return s.update(func(meta map[string]any) {
+		meta["dnsMode"] = mode
+		if fl, ok := meta["firstLayer"].(map[string]any); ok && fl != nil {
+			fl["dnsMode"] = mode
+		}
+		if rs, ok := meta["restartSnapshot"].(map[string]any); ok && rs != nil {
+			rs["dnsMode"] = mode
+		}
+	})
 }
 
 // RecordForward 把这次部署的 DNS 转发判定写进元数据的 firstLayer(上游 writeConfigAndMeta 里的
@@ -134,7 +145,7 @@ func ReadRoutingHash(configDir string) (string, bool) {
 }
 
 // RecordNodeDirectResolution 把这次 mihomo 部署时「节点域名 → 直连 IP 段」的解析结果写进
-// config.meta.json(与 <配置目录>/mihomo.inputs 里的 nodeDirectResolution 同一份,上游部署时两者都写)。
+// config.meta.json(上游 511 的部署元数据;mihomo.inputs 只存 64 位输入指纹,不存 nodeDirectResolution)。
 // 规则路由按当前设置推算时要用它把 obnode-direct-ip 内联成 ip_cidr:sing-box 那份规则集文件还是
 // 切内核之前的解析结果,只读它会把已经变了的节点 IP 漏掉(2026-12-11 真机复现)。
 // 传 nil 表示这次没解析(没有节点域名),把旧记录删掉,免得拿上一次的地址继续内联。
@@ -165,6 +176,29 @@ func ReadNodeDirectResolution(configDir string) (map[string]any, bool) {
 		return nil, false
 	}
 	return map[string]any{"key": doc.Resolution.Key, "cidrs": doc.Resolution.CIDRs}, true
+}
+
+// ReadUnlockMeta 读 config.meta.json 里的解锁派生元数据(unlockDerived / policyUnlockBindings),
+// 给策略穿透与真实路由展示前清理 __uf: 内部 tag 用。没有记录或读不懂返回 nil。
+func ReadUnlockMeta(configDir string) map[string]any {
+	raw, err := os.ReadFile(filepath.Join(configDir, initdMetaFile))
+	if err != nil {
+		return nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil
+	}
+	out := map[string]any{}
+	for _, k := range []string{"unlockDerived", "policyUnlockBindings", "unlockEffectiveHash"} {
+		if v, ok := doc[k]; ok && v != nil {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // dnsForwardKeys 是 firstLayer 里由 DNS 接管流程(RecordForward)写的键:接管应用之后才知道实际形态,

@@ -241,7 +241,7 @@ if (typeof window !== 'undefined') {
 }
 export const automaticDisconnection = useStorage('config/automatic-disconnection', true)
 export const truncateProxyName = useStorage('config/truncate-proxy-name', true)
-export const proxyPreviewType = useStorage('config/proxy-preview-type', PROXY_PREVIEW_TYPE.AUTO)
+export const proxyPreviewType = useStorage('config/proxy-preview-type', PROXY_PREVIEW_TYPE.DOTS)
 export const hideUnavailableProxies = useStorage('config/hide-unavailable-proxies', false)
 export const lowLatency = useStorage('config/low-latency', 500)
 export const mediumLatency = useStorage('config/medium-latency', 1000)
@@ -334,7 +334,7 @@ export const iconReflectList = useStorage<
     uuid: string
   }[]
 >('config/icon-reflect-list', [])
-export const groupProxiesByProvider = useStorage('config/group-proxies-by-provider', false)
+export const groupProxiesByProvider = useStorage('config/group-proxies-by-provider', true)
 export const useSmartGroupSort = useStorage('config/use-smart-group-sort', false)
 export const providerProxyCategoryFeatureEnabled = useStorage(
   'config/provider-proxy-category-feature-enabled',
@@ -377,8 +377,8 @@ export const groupTestUrls = useStorage<
 >('config/group-test-urls', [])
 
 // connections
-// PC 端默认表格、手机端默认卡片,各存各的;连接页和排序只读下面按屏幕宽度取值的 useConnectionCard
-export const useConnectionCardPC = useStorage('config/use-connection-card', false)
+// 511:PC 与手机默认都用卡片视图,各存各的;连接页和排序只读下面按屏幕宽度取值的 useConnectionCard
+export const useConnectionCardPC = useStorage('config/use-connection-card', true)
 export const useConnectionCardMobile = useStorage('config/use-connection-card-mobile', true)
 export const useConnectionCard = computed(() =>
   isMiddleScreen.value ? useConnectionCardMobile.value : useConnectionCardPC.value,

@@ -11,9 +11,9 @@ openbox-core 交接笔记(第 7 版,只管 core;后端另见 backend/HANDOFF.md)
 
 # 零、先读这一节
 
-- core 是什么:自己写的、开源的 Go 程序 openbox-core(目录 core/)。无状态的 stdin/stdout JSON 程序,不是服务;调用方每次拉起它一次。
+- core 是什么:自己写的、开源的 Go 程序 openbox-core(目录 core/)。无状态的 JSON 计算核心,不是服务;2026-12-29 起自研后端进程内链接 `engine/` 调用(对齐 526 单进程),`openbox-core` 二进制仍保留、同一份注册表。
   协议、方法表、目录结构以 core/README.md 为准。共 21 个方法加 hello(第 16-20 个 mihomoProxies / mihomoGroups / mihomoTargetRules / mihomoCompatibility / mihomoDnsUpstreams 见第三节；第 21 个 emitOutbounds 是后端订阅 vetting 用的节点 outbound/endpoint 转换)。
-- 谁调用它:自研后端(backend/,另一个独立项目,见 backend/HANDOFF.md)以子进程方式调用。core 本身不含 HTTP、存储、订阅解析、部署,这些都在后端。
+- 谁调用它:自研后端(backend/,另一个独立项目,见 backend/HANDOFF.md)在进程内调用 `core/engine`(`Invoke`),不再起子进程;`internal/update/smoke.go` 等升级自检仍会执行 `openbox-core` 二进制做 hello。core 本身不含 HTTP、存储、订阅解析、部署,这些都在后端。
 - 不加激活机制。授权相关的三个方法保留为"未限制"的固定返回,新后端不调用。
 - 正确性靠"金标准":同一份输入喂一个标准答案程序,得到的输入输出存成 testdata/*.json,Go 测试逐条对照;再用变异测试证明测试有效。
 - core 与 backend 分工清楚:改 core 的提交只动 core/,提交说明以 "core:" 开头;后端需要 core 新增或改动方法时,在 backend/STATUS.md 里记一条"需要 core 配合",由 core 这边另做。
@@ -109,7 +109,7 @@ openbox-core 交接笔记(第 7 版,只管 core;后端另见 backend/HANDOFF.md)
 
 产品边界(与对齐无关)
 - 不加激活机制;授权三个方法固定返回「未限制」。
-- 有意不与上游一致、同步时不要改回、也不要补回的(2026-11-23 维护者给出的完整清单;除 A~G 外,main 里没有别的自有键,也没有别的有意缺失的键):
+- 有意不与上游一致、同步时不要改回、也不要补回的(2026-11-23 维护者给出的完整清单;除 A~H 外,main 里没有别的自有键,也没有别的有意缺失的键):
   A. 键保留,main 有意不引用:
     - 激活码类、comingSoon 的键;
     - 教程类的键:后端设置页顶部的「使用教程」按钮(YouTube 图标,tutorialButton / tutorialHint / tutorialChecking / tutorialCheckFailed)。main 不放这个按钮,也不做教程视频列表相关的面板与后端;
@@ -136,6 +136,7 @@ openbox-core 交接笔记(第 7 版,只管 core;后端另见 backend/HANDOFF.md)
     正本只有那一处,这里不再抄一份(抄本已经漂过一次)。
   G. 整体不做添加自定义 DNS / 备用 DNS:见 `backend/docs/ALIGNMENT.md` 第 3 节 G。
     `customDnsAdd` 不补、按前缀从「缺失」中剔除;面板不做「添加 DNS」按钮,一声不吭地维持单条(nodeDns 仍是每订阅一台解析器)。
+  H. 整体不做多 WAN 出口管理(不新增接口/面板/字段/三语键,上游 `wanExits*` 字段导入时忽略剥离):见 `backend/docs/ALIGNMENT.md` 第 3 节 H。
 
 维护者记录
 - (2026-11-23)有意例外整理成 A / B / C 三类(见上),其中 C「业务优选整体不做」此前只在提交说明和第三节里提到,第五节没写;跟随上游同步面板、后端、core 时一律按这份清单取舍,不用再问。

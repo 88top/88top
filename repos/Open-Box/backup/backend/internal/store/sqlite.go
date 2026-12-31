@@ -31,6 +31,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/timeflysoon/Open-Box/backend/internal/taskmetrics"
 )
 
 // DBFileName 是库文件名,与上游一致(init 脚本里的 ZASHBOARD_DB_PATH 指向它)。
@@ -107,13 +109,15 @@ CREATE TABLE IF NOT EXISTS main_traffic_cross (
       PRIMARY KEY (day, hour, client, node, host)
     ) WITHOUT ROWID;`
 
-// withDB 开一个连接执行 fn,返回前一定关掉。
-func withDB(dir string, fn func(*sql.DB) error) error {
+// openDB 打开一个连接(限制 1 个)并确保表建好;调用方负责 Close。
+func openDB(dir string) (*sql.DB, error) {
 	p := filepath.Join(dir, DBFileName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("store: 创建目录失败: %w", err)
+		return nil, fmt.Errorf("store: 创建目录失败: %w", err)
 	}
-	// journal_mode 与官方一致(WAL);busy_timeout 让并发写等一会儿而不是立刻报锁。
+	// 打开参数与 526 的 dsnForPath 对齐：WAL、NORMAL、1000 页自动 checkpoint、
+	// 8 MiB 页缓存、临时表放内存、60 秒 busy_timeout。短连接每次操作都会应用
+	// 这组参数，避免只改某一条连接却让后续操作退回 SQLite 默认值。
 	//
 	// 测试里(OPENBOX_STORE_JOURNAL=memory)改用 MEMORY:WAL 会额外留下 -wal / -shm
 	// 两个文件,Windows 上目录清理会报「文件被占用」,而那不是测试要验证的东西。
@@ -122,18 +126,37 @@ func withDB(dir string, fn func(*sql.DB) error) error {
 	if journal == "" {
 		journal = "WAL"
 	}
-	dsn := "file:" + p + "?_pragma=journal_mode(" + journal + ")&_pragma=busy_timeout(5000)"
+	dsn := sqliteDSN(p, journal)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return fmt.Errorf("store: 打开 %s 失败: %w", p, err)
+		return nil, fmt.Errorf("store: 打开 %s 失败: %w", p, err)
 	}
 	// 单写者:SQLite 的写锁是库级的,限制成 1 个连接能避免自己把自己锁住。
 	db.SetMaxOpenConns(1)
-	defer db.Close()
-
 	if err := ensureSchema(p, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func sqliteDSN(path, journal string) string {
+	return "file:" + path +
+		"?_pragma=journal_mode(" + journal + ")" +
+		"&_pragma=busy_timeout(60000)" +
+		"&_pragma=synchronous(NORMAL)" +
+		"&_pragma=wal_autocheckpoint(1000)" +
+		"&_pragma=cache_size(-8000)" +
+		"&_pragma=temp_store(MEMORY)"
+}
+
+// withDB 开一个连接执行 fn,返回前一定关掉。
+func withDB(dir string, fn func(*sql.DB) error) error {
+	db, err := openDB(dir)
+	if err != nil {
 		return err
 	}
+	defer db.Close()
 	return fn(db)
 }
 
@@ -161,6 +184,13 @@ func ensureSchema(path string, db *sql.DB) error {
 	backoff := []time.Duration{50, 100, 200, 400, 800}
 	var err error
 	for attempt := 0; ; attempt++ {
+		if err = prepareAutoVacuum(db); err != nil {
+			if isBusy(err) && attempt < len(backoff) {
+				time.Sleep(backoff[attempt] * time.Millisecond)
+				continue
+			}
+			return fmt.Errorf("store: 初始化 SQLite auto_vacuum 失败: %w", err)
+		}
 		if _, err = db.Exec(schemaSQL); err == nil {
 			break
 		}
@@ -170,6 +200,39 @@ func ensureSchema(path string, db *sql.DB) error {
 		time.Sleep(backoff[attempt] * time.Millisecond)
 	}
 	schemaOK[path] = true
+	return nil
+}
+
+// prepareAutoVacuum 对齐 526 的 initSchemaAndPragmas：
+//   - 全新空库(page_count=0)先设 auto_vacuum=INCREMENTAL 再建表；
+//   - 只有 1~4 页的小库用一次 VACUUM 切到 INCREMENTAL（失败回退 NONE）；
+//   - 已有多页的旧库不在打开时强行 VACUUM，交给后台维护按空闲页与磁盘空间判断。
+func prepareAutoVacuum(db *sql.DB) error {
+	var pageCount, autoVacuum int64
+	if err := db.QueryRow(`PRAGMA page_count`).Scan(&pageCount); err != nil {
+		return err
+	}
+	if err := db.QueryRow(`PRAGMA auto_vacuum`).Scan(&autoVacuum); err != nil {
+		return err
+	}
+	if autoVacuum != 0 || pageCount > 4 {
+		return nil
+	}
+	if pageCount == 0 {
+		_, err := db.Exec(`PRAGMA auto_vacuum = INCREMENTAL;`)
+		return err
+	}
+	if _, err := db.Exec(`PRAGMA temp_store = FILE;`); err != nil {
+		return err
+	}
+	defer func() { _, _ = db.Exec(`PRAGMA temp_store = MEMORY;`) }()
+	if _, err := db.Exec(`PRAGMA auto_vacuum = INCREMENTAL;`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`VACUUM;`); err != nil {
+		_, _ = db.Exec(`PRAGMA auto_vacuum = NONE;`)
+		return nil
+	}
 	return nil
 }
 
@@ -276,6 +339,9 @@ func sqlRawList(dir, prefix string) (map[string]string, error) {
 
 // sqlSave 整体替换一行。
 func sqlSave(dir, name string, v any) error {
+	start := time.Now()
+	var err error
+	defer func() { taskmetrics.Observe("sqlite.write_tx", time.Since(start), err) }()
 	b, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("store: 序列化 %s 失败: %w", name, err)
@@ -289,6 +355,47 @@ func sqlSave(dir, name string, v any) error {
 	})
 	if err != nil {
 		return fmt.Errorf("store: 写 %s 失败: %w", name, err)
+	}
+	return nil
+}
+
+// sqlSaveMany 在单个事务里写多行;先全部序列化,再按 names 顺序执行,任一步失败整体回滚。
+func sqlSaveMany(dir string, values map[string]any, names []string) error {
+	start := time.Now()
+	var err error
+	defer func() { taskmetrics.Observe("sqlite.write_tx", time.Since(start), err) }()
+	type item struct {
+		name string
+		key  string
+		raw  string
+	}
+	items := make([]item, 0, len(names))
+	for _, name := range names {
+		b, err := json.Marshal(values[name])
+		if err != nil {
+			return fmt.Errorf("store: 序列化 %s 失败: %w", name, err)
+		}
+		items = append(items, item{name: name, key: storageKey(name), raw: string(b)})
+	}
+	err = withDB(dir, func(db *sql.DB) error {
+		ctx := context.Background()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, it := range items {
+			if _, e := tx.ExecContext(ctx,
+				`INSERT INTO app_storage(key, value, updated_at) VALUES(?, ?, CURRENT_TIMESTAMP)
+				 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`,
+				it.key, it.raw); e != nil {
+				return fmt.Errorf("store: 写 %s 失败: %w", it.name, e)
+			}
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return fmt.Errorf("store: 保存多键失败: %w", err)
 	}
 	return nil
 }
@@ -334,23 +441,9 @@ func sqlList(dir string) ([]string, error) {
 // sdb 给测试用:返回一个连到该目录的连接,由调用方负责 Close。
 // 生产代码一律走 withDB,不会长期持有句柄。
 func sdb(dir string) (*sql.DB, error) {
-	p := filepath.Join(dir, DBFileName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("store: 创建目录失败: %w", err)
-	}
-	dsn := "file:" + p + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	// 与生产路径走同一套建表逻辑:串行 + 遇忙重试。这里以前直接 db.Exec,
-	// 测试并发调用时会和 withDB 抢锁,也会和 schemaOK 的标记互相打架。
-	if err := ensureSchema(p, db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return db, nil
+	// 与生产路径共用打开、PRAGMA、建表和 auto_vacuum 初始化，避免测试库与
+	// 真机库的参数不一致。
+	return openDB(dir)
 }
 
 // PutRaw 直接写一条原始 value(测试用:模拟「数据被外部写坏」)。

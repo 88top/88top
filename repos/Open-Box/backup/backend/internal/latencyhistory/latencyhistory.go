@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/singbox"
@@ -28,6 +29,10 @@ const (
 	maxNameLen    = 200
 	maxDelayMs    = 10 * 60 * 1000
 	fileName      = "latency-history"
+	// v0.1.521:延迟历史改为异步防抖合并落盘。上游 v0.1.526 NewLatencyHistory 默认值:
+	// 尾部防抖 12 秒、自首次变脏最长 30 秒(scheduleMainFlushLocked)。
+	defaultFlushDelay   = 12 * time.Second
+	defaultFlushMaxWait = 30 * time.Second
 )
 
 // Sample 是一次测速结果。
@@ -62,7 +67,10 @@ type InputError struct{ Msg string }
 func (e *InputError) Error() string { return e.Msg }
 
 type file struct {
-	History   History `json:"history"`
+	History History `json:"history"`
+	// Archive 存当前内核里已经不存在的名字的历史(与上游按指纹归档等价,只是按名字归档):
+	// API 只返回 History,同名节点回来时再取回,避免换订阅 / 切内核丢历史。
+	Archive   History `json:"archive,omitempty"`
 	UpdatedAt int64   `json:"updatedAt"`
 }
 
@@ -79,6 +87,24 @@ type Service struct {
 	File string
 	// GroupTest 返回组的测速地址与期望状态,用于给内核同步来的组样本补 url/expected(511 形状)。
 	GroupTest func(name string) (url, expected string)
+	// NodeTest 返回节点的测速地址与期望状态,用于给内核同步来的节点样本补 url/expected(511 形状)。
+	NodeTest func(name string) (url, expected string)
+	// FlushDelay / FlushMaxWait 是异步落盘的尾部防抖与自首次变脏的最长等待;<=0 用 526 默认 12s / 30s。
+	// 只给测试缩短窗口用,生产留空即对齐上游。
+	FlushDelay   time.Duration
+	FlushMaxWait time.Duration
+
+	mu         sync.Mutex // 保护下面的内存缓存、脏标记与定时器
+	flushMu    sync.Mutex // 串行化 JSON 序列化与 SQLite 写入
+	loaded     bool
+	f          *file
+	dirty      bool
+	dirtySeq   uint64
+	firstDirty time.Time
+	timer      *time.Timer
+	timerGen   uint64
+	closed     bool
+	writeFile  func(name string, v any) error // 仅单测注入写失败/写次数;nil 走 Store.Save
 }
 
 func (s *Service) file() string {
@@ -97,14 +123,19 @@ func (s *Service) now() time.Time {
 
 // Get 返回整份历史和 updatedAt(从没记过是空表和 0)。
 func (s *Service) Get(context.Context) (History, int64, error) {
-	f, err := s.load()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.ensureLoadedLocked()
 	if err != nil {
 		return nil, 0, err
 	}
-	return f.History, f.UpdatedAt, nil
+	return cloneHistory(f.History), f.UpdatedAt, nil
 }
 
-func (s *Service) load() (*file, error) {
+func (s *Service) ensureLoadedLocked() (*file, error) {
+	if s.loaded && s.f != nil {
+		return s.f, nil
+	}
 	f := &file{}
 	if _, err := s.Store.Load(s.file(), f); err != nil {
 		return nil, fmt.Errorf("读取延迟历史失败: %w", err)
@@ -112,7 +143,40 @@ func (s *Service) load() (*file, error) {
 	if f.History == nil {
 		f.History = History{}
 	}
+	s.f = f
+	s.loaded = true
 	return f, nil
+}
+
+func cloneSamples(in []Sample) []Sample {
+	if in == nil {
+		return nil
+	}
+	out := make([]Sample, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneHistory(in History) History {
+	if in == nil {
+		return nil
+	}
+	out := make(History, len(in))
+	for name, list := range in {
+		out[name] = cloneSamples(list)
+	}
+	return out
+}
+
+func cloneFile(in *file) *file {
+	out := &file{UpdatedAt: in.UpdatedAt}
+	if in.History != nil {
+		out.History = cloneHistory(in.History)
+	}
+	if in.Archive != nil {
+		out.Archive = cloneHistory(in.Archive)
+	}
+	return out
 }
 
 // Add 记面板上报的样本(超时),返回整份最新的历史。任何一条不合法整批拒绝,什么都不记。
@@ -150,7 +214,7 @@ func (s *Service) Add(_ context.Context, in []Input) (History, error) {
 		for _, it := range items {
 			changed = s.merge(f, it.name, it.smp) || changed
 		}
-		out = f.History
+		out = cloneHistory(f.History)
 		return changed
 	})
 	return out, err
@@ -170,34 +234,178 @@ func (s *Service) Record(_ context.Context, items []Item) (History, error) {
 		for _, it := range items {
 			changed = s.merge(f, it.Name, it.Sample) || changed
 		}
-		out = f.History
+		out = cloneHistory(f.History)
 		return changed
 	})
 	if err != nil {
 		return nil, err
 	}
-	if out == nil { // 没有变化时 mutate 不回调结果:读现有的
+	if out == nil { // 没有变化时回调不填 out:读现有的
 		h, _, err := s.Get(context.Background())
 		return h, err
 	}
 	return out, nil
 }
 
+// sampleTest 返回一个内核代理的测速地址与期望状态(511:节点和自动测速组带,普通 selector 不带)。
+func (s *Service) sampleTest(p singbox.KernelProxy) (string, string) {
+	if isGroup(p.Type) {
+		if s.GroupTest == nil {
+			return "", ""
+		}
+		u, exp := s.GroupTest(p.Name)
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return "", ""
+		}
+		return u, strings.TrimSpace(exp)
+	}
+	if s.NodeTest == nil {
+		return "", ""
+	}
+	u, exp := s.NodeTest(p.Name)
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return "", ""
+	}
+	return u, strings.TrimSpace(exp)
+}
+
+// isBuiltinOutbound:内置直连 / 拒绝 / 全局入口不是节点,不进延迟历史(511 的 API 里没有这些 key)。
+func isBuiltinOutbound(p singbox.KernelProxy) bool {
+	name := strings.ToUpper(strings.TrimSpace(p.Name))
+	if name == "GLOBAL" || name == "DIRECT" || name == "REJECT" || name == "REJECT-DROP" || name == "PASS" || name == "COMPATIBLE" {
+		return true
+	}
+	if strings.HasPrefix(name, "__OPENBOX_BUILTIN_") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Type)) {
+	case "direct", "reject", "block", "rejectdrop", "reject-drop", "pass", "compatible", "dns":
+		return true
+	}
+	return false
+}
+
 // Sync 读一次内核,把它记着的测速结果合进来,返回整份历史。内核读不到不是错误(没有新东西可合),照样回现有的。
 // 内核里 delay 为 0 的不记(测失败时内核是删记录,不会留 0;超时由面板自己上报)。
+// 内核读得到时同时对齐 511 的键集合与字段:当前不存在的名字移进 Archive(不再从 API 返回),
+// 当前节点 / 自动测速组的旧样本补上 url / expected。
 func (s *Service) Sync(ctx context.Context) (History, error) {
 	var proxies []singbox.KernelProxy
+	kernelOK := false
 	if s.Kernel != nil {
 		if p, err := s.Kernel(ctx); err == nil {
 			proxies = p
+			kernelOK = true
 		}
 	}
 	var out History
 	err := s.mutate(func(f *file) bool {
 		changed := false
+		active := map[string]bool{}
+		types := map[string]string{}
+		if kernelOK {
+			for _, p := range proxies {
+				types[p.Name] = p.Type
+				name := strings.TrimSpace(p.Name)
+				if name == "" || len([]rune(name)) > maxNameLen || isBuiltinOutbound(p) {
+					continue
+				}
+				active[p.Name] = true
+			}
+			// 组当前选中的是内置直连 / 拒绝时测不出来的(511 里不会留下 node=直连 的组样本)
+			isBuiltinRef := func(name string) bool {
+				if name == "" {
+					return false
+				}
+				if typ, ok := types[name]; ok {
+					return isBuiltinOutbound(singbox.KernelProxy{Name: name, Type: typ})
+				}
+				return isBuiltinOutbound(singbox.KernelProxy{Name: name})
+			}
+			groupSelectsBuiltin := func(p singbox.KernelProxy) bool {
+				return isGroup(p.Type) && p.Now != "" && isBuiltinRef(p.Now)
+			}
+			// 当前不存在的名字归档,不进 API;同名节点回来时从归档取回。
+			for name, list := range f.History {
+				if active[name] {
+					continue
+				}
+				if len(list) > 0 {
+					if f.Archive == nil {
+						f.Archive = History{}
+					}
+					f.Archive[name] = list
+				}
+				delete(f.History, name)
+				changed = true
+			}
+			for name := range active {
+				if list, ok := f.Archive[name]; ok && len(list) > 0 && len(f.History[name]) == 0 {
+					f.History[name] = list
+					delete(f.Archive, name)
+					changed = true
+				}
+			}
+			// 旧样本补 511 字段:节点和自动测速组带 url/expected,普通 selector 不带;
+			// 组样本里 node 是内置直连 / 拒绝的旧记录清掉(上游不记这种组样本)。
+			for _, p := range proxies {
+				if !active[p.Name] {
+					continue
+				}
+				list := f.History[p.Name]
+				if len(list) == 0 {
+					continue
+				}
+				if isGroup(p.Type) {
+					if groupSelectsBuiltin(p) {
+						delete(f.History, p.Name)
+						changed = true
+						continue
+					}
+					kept := list[:0]
+					for _, item := range list {
+						if item.Node != "" && isBuiltinRef(item.Node) {
+							changed = true
+							continue
+						}
+						kept = append(kept, item)
+					}
+					list = kept
+					if len(list) == 0 {
+						delete(f.History, p.Name)
+						changed = true
+						continue
+					}
+				}
+				if u, exp := s.sampleTest(p); u != "" {
+					for i := range list {
+						if list[i].URL == "" {
+							list[i].URL = u
+							changed = true
+						}
+						if list[i].Expected == nil {
+							e := exp
+							list[i].Expected = &e
+							changed = true
+						}
+					}
+				}
+				f.History[p.Name] = list
+			}
+		}
 		for _, p := range proxies {
-			if strings.TrimSpace(p.Name) == "" || len([]rune(p.Name)) > maxNameLen {
+			if strings.TrimSpace(p.Name) == "" || len([]rune(p.Name)) > maxNameLen || isBuiltinOutbound(p) {
 				continue
+			}
+			{
+				typ, ok := types[p.Now]
+				if isGroup(p.Type) && p.Now != "" &&
+					((ok && isBuiltinOutbound(singbox.KernelProxy{Name: p.Now, Type: typ})) ||
+						(!ok && isBuiltinOutbound(singbox.KernelProxy{Name: p.Now}))) {
+					continue
+				}
 			}
 			for _, pt := range p.History {
 				t, err := parseTime(pt.Time)
@@ -207,17 +415,15 @@ func (s *Service) Sync(ctx context.Context) (History, error) {
 				smp := Sample{Time: t.UTC().Format(time.RFC3339Nano), Delay: pt.Delay}
 				if isGroup(p.Type) {
 					smp.Node = p.Now
-					if s.GroupTest != nil {
-						if u, exp := s.GroupTest(p.Name); u != "" {
-							smp.URL = u
-							smp.Expected = &exp
-						}
-					}
+				}
+				if u, exp := s.sampleTest(p); u != "" {
+					smp.URL = u
+					smp.Expected = &exp
 				}
 				changed = s.merge(f, p.Name, smp) || changed
 			}
 		}
-		out = f.History
+		out = cloneHistory(f.History)
 		return changed
 	})
 	return out, err
@@ -231,25 +437,230 @@ func isGroup(typ string) bool {
 	return false
 }
 
-var errNoChange = errors.New("no change")
-
-// mutate 在 store 的锁里读改写;fn 返回 false 表示没变化:不写盘(路由器闪存)、不动 updatedAt。
+// mutate 在内存缓存锁里读改写;fn 返回 false 表示没变化:不标脏、不写盘、不动 updatedAt。
 func (s *Service) mutate(fn func(f *file) bool) error {
-	f := &file{}
-	err := s.Store.Update(s.file(), f, func() error {
-		if f.History == nil {
-			f.History = History{}
+	_, _, err := s.mutateEx(fn)
+	return err
+}
+
+// mutateEx 同 mutate,另外返回变更前后的 updatedAt(没变化时两者都等于当前值)。
+// v0.1.516:updatedAt 严格单调递增——同一毫秒内多次变更、系统时钟回拨都不会重复或倒退,
+// 前端把 updatedAt 当版本水位用(批量测速的增量历史靠它判断能不能合入、要不要重拉整份)。
+// v0.1.521:内存立即更新并推进 updatedAt,磁盘写入按 12s 防抖/30s 最长时间异步合并。
+func (s *Service) mutateEx(fn func(f *file) bool) (prev, cur int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.ensureLoadedLocked()
+	if err != nil {
+		return 0, 0, err
+	}
+	prev = f.UpdatedAt
+	if !fn(f) {
+		return prev, prev, nil
+	}
+	cur = s.now().UnixMilli()
+	if cur <= prev {
+		cur = prev + 1
+	}
+	f.UpdatedAt = cur
+	s.markDirtyLocked(time.Now())
+	return prev, cur, nil
+}
+
+func (s *Service) flushDelay() time.Duration {
+	if s.FlushDelay > 0 {
+		return s.FlushDelay
+	}
+	return defaultFlushDelay
+}
+
+func (s *Service) flushMaxWait() time.Duration {
+	if s.FlushMaxWait > 0 {
+		return s.FlushMaxWait
+	}
+	return defaultFlushMaxWait
+}
+
+// markDirtyLocked 在持有 s.mu 时调用:标脏、推进 dirtySeq(给 flush 判断期间是否又有新变化)并重排定时器。
+func (s *Service) markDirtyLocked(now time.Time) {
+	s.dirty = true
+	s.dirtySeq++
+	if s.closed {
+		return
+	}
+	if s.firstDirty.IsZero() {
+		s.firstDirty = now
+	}
+	s.scheduleLocked(now)
+}
+
+func (s *Service) scheduleLocked(now time.Time) {
+	if s.closed || !s.dirty || s.Store == nil {
+		return
+	}
+	if s.firstDirty.IsZero() {
+		s.firstDirty = now
+	}
+	delay := s.flushDelay()
+	maxWait := s.flushMaxWait()
+	if maxWait > 0 {
+		remain := maxWait - now.Sub(s.firstDirty)
+		if remain <= 0 {
+			delay = 0
+		} else if remain < delay {
+			delay = remain
 		}
-		if !fn(f) {
-			return errNoChange
-		}
-		f.UpdatedAt = s.now().UnixMilli()
-		return nil
-	})
-	if errors.Is(err, errNoChange) {
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.timerGen++
+	gen := s.timerGen
+	s.timer = time.AfterFunc(delay, func() { s.runTimerFlush(gen) })
+}
+
+func (s *Service) runTimerFlush(gen uint64) {
+	s.mu.Lock()
+	if s.closed || gen != s.timerGen {
+		s.mu.Unlock()
+		return
+	}
+	s.timer = nil
+	if !s.dirty {
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	_ = s.flushPending()
+}
+
+// flushPending 把当前内存快照写到 SQLite。期间又有新变化时不清 dirty 并继续等下一轮;
+// 写失败保留脏标记并重试,不让 API 的已成功内存更新回滚。
+func (s *Service) flushPending() error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
+	s.mu.Lock()
+	if s.f == nil || !s.dirty {
+		s.mu.Unlock()
 		return nil
 	}
-	return err
+	snap := cloneFile(s.f)
+	seq := s.dirtySeq
+	s.firstDirty = time.Time{}
+	s.mu.Unlock()
+
+	var err error
+	if s.writeFile != nil {
+		err = s.writeFile(s.file(), snap)
+	} else {
+		err = s.Store.Save(s.file(), snap)
+	}
+	now := time.Now()
+
+	s.mu.Lock()
+	if err != nil {
+		if s.dirty {
+			if s.firstDirty.IsZero() {
+				s.firstDirty = now
+			}
+			s.scheduleLocked(now)
+		}
+		s.mu.Unlock()
+		return err
+	}
+	if s.dirtySeq == seq {
+		s.dirty = false
+		s.firstDirty = time.Time{}
+		if s.timer != nil {
+			s.timer.Stop()
+			s.timer = nil
+		}
+		s.timerGen++
+	} else if !s.closed {
+		if s.firstDirty.IsZero() {
+			s.firstDirty = now
+		}
+		s.scheduleLocked(now)
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// flushNow 立即落盘(测试与 Close 用);没有脏数据时是空操作。
+func (s *Service) flushNow() error { return s.flushPending() }
+
+// Close 停掉定时器并把还没到防抖时间的脏数据写盘。进程优雅退出时调用。
+func (s *Service) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.timerGen++
+	needFlush := s.dirty && s.f != nil && s.Store != nil
+	s.mu.Unlock()
+	if !needFlush {
+		return nil
+	}
+	return s.flushPending()
+}
+
+// Reset 丢弃内存缓存和未落盘的脏数据并停掉定时器,下次读取重新从数据库加载。
+// 恢复出厂清库后调用,避免旧缓存复活或随后把旧数据写回去。
+func (s *Service) Reset() {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	s.mu.Lock()
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.timerGen++
+	s.loaded = false
+	s.f = nil
+	s.dirty = false
+	s.dirtySeq++
+	s.firstDirty = time.Time{}
+	s.mu.Unlock()
+}
+
+// Recorded 是一次记录的结果(批量测速 historyScope=batch 用):
+// History 是整份最新历史;Changed 只含本次真正改到的名字(每个都是完整样本列表);
+// PreviousUpdatedAt / UpdatedAt 是记录前后的版本水位。
+type Recorded struct {
+	History           History
+	Changed           History
+	PreviousUpdatedAt int64
+	UpdatedAt         int64
+}
+
+// RecordWithInfo 记几条样本并返回整份历史、本次改到的名字与前后版本水位。
+// 内容不合法由调用方保证(同 Record);写盘失败时 err 非空。
+func (s *Service) RecordWithInfo(_ context.Context, items []Item) (Recorded, error) {
+	res := Recorded{Changed: History{}}
+	prev, cur, err := s.mutateEx(func(f *file) bool {
+		changed := false
+		for _, it := range items {
+			if s.merge(f, it.Name, it.Sample) {
+				changed = true
+				res.Changed[it.Name] = cloneSamples(f.History[it.Name])
+			}
+		}
+		res.History = cloneHistory(f.History)
+		return changed
+	})
+	res.PreviousUpdatedAt = prev
+	res.UpdatedAt = cur
+	if err != nil {
+		return res, err
+	}
+	return res, nil
 }
 
 // merge 是 merge 加上 Observe 钩子:真合入了一条节点自己的样本才通知。

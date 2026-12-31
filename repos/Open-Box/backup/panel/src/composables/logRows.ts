@@ -13,7 +13,7 @@ import {
 import { logSeverityLabel } from '@/helper/logSeverity'
 import { getDeviceName } from '@/helper/sourceip'
 import { logFilter, logLevelFilter, logs } from '@/store/logs'
-import { proxyGroupList } from '@/store/proxies'
+import { siteSetNames } from '@/store/openboxSiteSets'
 import type { LogWithSeq } from '@/types'
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -32,6 +32,8 @@ export interface LogRow {
   targetFakeIp?: string
   // 目标是域名时,给「改分流」用的域名
   routingTarget?: string
+  // 目标端口(给连通性测试用;526)
+  routingPort?: string | number
   // 按目标分组用的目标(域名 / IP,不带端口);目标是假 IP 时还原出来的域名
   groupTarget?: string
   fakeIpDomain?: string
@@ -47,7 +49,8 @@ const getRoutingPolicy = (chains: string[], groups: Set<string>) => {
 
 export const useLogRows = () => {
   const { t, locale } = useI18n()
-  const groupNames = computed(() => new Set(proxyGroupList.value))
+  // 511 用站点集集合判定链尾的分流策略(不是所有代理组)
+  const groupNames = computed(() => siteSetNames.value)
   const routerAddress = ref('')
   const routerName = ref('')
 
@@ -198,16 +201,14 @@ export const useLogRows = () => {
           log,
           level,
           module: parsed.module,
-          outboundChain:
-            routingPolicy && outboundChain?.[outboundChain.length - 1] === routingPolicy
-              ? outboundChain.slice(0, -1)
-              : outboundChain,
+          outboundChain,
           routingPolicy,
           sourceAddress,
           sourceLabel,
           targetAddress,
           targetFakeIp,
           routingTarget,
+          routingPort: target?.port,
           groupTarget,
           fakeIpDomain,
           message,

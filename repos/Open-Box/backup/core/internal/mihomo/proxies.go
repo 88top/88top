@@ -8,10 +8,9 @@ package mihomo
 
 import (
 	"fmt"
-	"math"
 	"regexp"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/timeflysoon/Open-Box/core/internal/emit"
 	"github.com/timeflysoon/Open-Box/core/internal/jsx"
@@ -28,7 +27,7 @@ func Proxies(nodes any) ([]any, error) {
 	for _, n := range list {
 		p, err := proxyOf(n)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", jsx.ToString(jsx.Get(n, "tag")), err)
+			return nil, fmt.Errorf("%s", formatNodeError(jsx.ToString(jsx.Get(n, "tag")), err))
 		}
 		out = append(out, p)
 	}
@@ -36,6 +35,9 @@ func Proxies(nodes any) ([]any, error) {
 }
 
 func proxyOf(node any) (map[string]any, error) {
+	if jsx.Get(node, "type") == "masque" {
+		return masqueProxy(node)
+	}
 	if jsx.Get(node, "type") == "wireguard" {
 		ep, err := emit.EmitEndpoint(node)
 		if err != nil {
@@ -134,7 +136,13 @@ func tlsOpts(p, o map[string]any, sniKey string) {
 	if !ok {
 		return
 	}
-	p["tls"] = true
+	// 511 的 mihomo.yaml:anytls / hysteria2 / tuic / trojan 的 TLS 是协议固有的,不写 tls: true
+	// (真机 .5 的节点与链式代理都没有);vless / vmess / http 这类可选 TLS 的才写。
+	switch p["type"] {
+	case "anytls", "hysteria2", "tuic", "trojan":
+	default:
+		p["tls"] = true
+	}
 	if v, ok := t["server_name"]; ok {
 		p[sniKey] = v
 	}
@@ -245,6 +253,10 @@ var hopDurRe = regexp.MustCompile(`^(\d+)(ms|s|m|h)$`)
 func hysteria2(p, o map[string]any) {
 	p["type"] = "hysteria2"
 	p["password"] = o["password"]
+	p["udp"] = true
+	if o["disable_chrome_parrot"] != true {
+		p["openbox-chrome-parrot"] = true
+	}
 	tlsOpts(p, o, "sni")
 	if ob, ok := o["obfs"].(map[string]any); ok {
 		if v, ok := ob["type"]; ok {
@@ -261,29 +273,13 @@ func hysteria2(p, o map[string]any) {
 		}
 		p["ports"] = strings.Join(parts, ",")
 		if iv, ok := o["hop_interval"].(string); ok {
-			if sec, ok := hopSeconds(iv); ok {
-				p["hop-interval"] = sec
+			// 511:补丁版 Mihomo 走 openbox-hop-interval（Go duration 字符串，如 30s / 1m0s），
+			// 不再写标准 hop-interval 整数秒。
+			if d, err := time.ParseDuration(iv); err == nil && d > 0 {
+				p["openbox-hop-interval"] = d.String()
 			}
 		}
 	}
-}
-
-// hopSeconds:sing-box 的时长("30s" / "2m" / "500ms")→ Mihomo 的整数秒(不足 1 秒按 1 秒)。
-func hopSeconds(s string) (float64, bool) {
-	m := hopDurRe.FindStringSubmatch(s)
-	if m == nil {
-		return 0, false
-	}
-	n, _ := strconv.ParseFloat(m[1], 64)
-	switch m[2] {
-	case "ms":
-		n /= 1000
-	case "m":
-		n *= 60
-	case "h":
-		n *= 3600
-	}
-	return math.Max(1, math.Round(n)), true
 }
 
 // ssPlugin:SIP003 插件。sing-box 的 plugin_opts 是 "k=v;k=v;flag" 文本,Mihomo 要结构化的 plugin-opts。
@@ -354,6 +350,9 @@ func wireguard(ep map[string]any, node any) map[string]any {
 	}
 	if v, ok := ep["private_key"]; ok {
 		p["private-key"] = v
+	}
+	if v, ok := ep["mtu"]; ok {
+		p["mtu"] = v
 	}
 	if peers, ok := ep["peers"].([]any); ok && len(peers) > 0 {
 		if peer, ok := peers[0].(map[string]any); ok {

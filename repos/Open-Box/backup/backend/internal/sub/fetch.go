@@ -28,20 +28,26 @@ const (
 	DefaultFetchTimeout = 15 * time.Second
 )
 
-// SubscriptionUserAgents 是自动拉订阅时依次尝试的 UA,顺序与上游
-// engine/subscription-fetch.mjs 一致:Clash 类在前、sing-box 次之、Open-Box 最后。
+// SubscriptionUserAgents 是自动拉订阅时依次尝试的 UA,顺序与上游 526
+// configapi.SubscriptionUserAgentsFor 一致:Clash 类在前、sing-box 次之、Shadowrocket、Open-Box 最后。
 var SubscriptionUserAgents = []string{
-	"clash-verge/v2.0.0",
-	"ClashMetaForAndroid/2.11.0",
-	"mihomo/1.19.0",
-	"clash-verge-rev/2.3.0",
-	"sing-box/1.14.0",
+	"clash.meta/1.19.20",
+	"clash-verge/v2.4.5",
+	"ClashMetaForAndroid/2.11.14",
+	"mihomo/1.19.20",
+	"clash-verge-rev/2.4.5",
+	"sing-box/1.14.4",
+	"Shadowrocket/2680",
 	"Open-Box/1.0",
 }
 
 // FetchError 表示「订阅服务器那一头」的问题(连不上、超时、HTTP 非 2xx、内容过大),
 // 与调用方自己传错地址区分开,接口层据此返回 502 而不是 400。
-type FetchError struct{ Msg string }
+// StatusCode 仅在 HTTP 非 2xx 时填写,供多 UA 诊断聚合状态码使用。
+type FetchError struct {
+	Msg        string
+	StatusCode int
+}
 
 func (e *FetchError) Error() string { return e.Msg }
 
@@ -78,6 +84,18 @@ func NewClient() *http.Client {
 			return nil
 		},
 	}
+}
+
+func clientUsesProxy(c *http.Client, req *http.Request) bool {
+	if c == nil || req == nil {
+		return false
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr == nil || tr.Proxy == nil {
+		return false
+	}
+	u, err := tr.Proxy(req)
+	return err == nil && u != nil
 }
 
 // Usage 是响应头 subscription-userinfo 里的用量;缺的字段为 nil(前端当 null)。
@@ -118,6 +136,9 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, userAgent string) (
 	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {
+		if clientUsesProxy(client, req) {
+			return nil, fetchErr("failed to fetch subscription: %v", err)
+		}
 		if ctx.Err() != nil {
 			return nil, fetchErr("拉取订阅已取消或超时(%s)", u.Hostname())
 		}
@@ -125,7 +146,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, userAgent string) (
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fetchErr("%s", describeHTTPStatus(resp.StatusCode))
+		return nil, &FetchError{Msg: describeHTTPStatus(resp.StatusCode), StatusCode: resp.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
 	if err != nil {
@@ -136,6 +157,9 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, userAgent string) (
 	}
 	return &Fetched{Body: body, Usage: ParseUserinfo(resp.Header.Get("Subscription-Userinfo"))}, nil
 }
+
+// DescribeHTTPStatus 导出给 curl 回退共用,文案与 Go HTTP 路径一致。
+func DescribeHTTPStatus(code int) string { return describeHTTPStatus(code) }
 
 // describeHTTPStatus 按上游 engine/subscription-fetch.mjs 的口径说明状态码。
 func describeHTTPStatus(code int) string {

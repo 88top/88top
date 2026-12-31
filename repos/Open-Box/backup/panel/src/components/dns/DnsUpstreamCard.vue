@@ -185,7 +185,7 @@
     <DialogWrapper
       v-model="editorOpen"
       :title="$t(editing ? 'dnsUpstreamEditTitle' : 'dnsUpstreamAddTitle')"
-      box-class="w-full max-w-lg"
+      box-class="w-full max-w-xl"
     >
       <div
         v-if="draft"
@@ -272,7 +272,7 @@
             <input
               v-model.trim="draft.server"
               type="text"
-              class="input input-sm min-w-0 flex-1 font-mono"
+              class="input input-sm min-w-32 flex-1 font-mono"
               :class="{ 'input-error': draft.server && !isServerValid(draft) }"
               :placeholder="draft.protocol === 'https' || draft.protocol === 'tls' ? 'dns.example.net' : draft.side === 'direct' ? '223.5.5.5' : '1.1.1.1'"
               :aria-label="$t(draft.protocol === 'https' ? 'dnsUpstreamDohHost' : draft.protocol === 'tls' ? 'dnsUpstreamDotHost' : 'dnsUpstreamSourceIp')"
@@ -280,15 +280,14 @@
               @change="onServerChange"
               @paste="onServerPaste"
             >
-            <input
-              v-model.number="draft.port"
-              type="number"
-              min="1"
-              max="65535"
-              class="input input-sm w-20 shrink-0"
-              :class="{ 'input-error': !isPort(draft.port) }"
-              :title="$t('dnsUpstreamPort')"
-            >
+            <NumberStepper
+              v-model="draft.port"
+              :label="$t('dnsUpstreamPort')"
+              :description="$t('dnsUpstreamPort')"
+              :min="1"
+              :max="65535"
+              integer
+            />
           </template>
           <button
             v-tip="$t('dnsUpstreamTest')"
@@ -353,29 +352,21 @@
             <input
               v-model.trim="draft.bootstrap.server"
               type="text"
-              class="input input-sm min-w-0 flex-1 font-mono"
+              class="input input-sm min-w-32 flex-1 font-mono"
               :class="{ 'input-error': draft.bootstrap.server && !isIp(draft.bootstrap.server) }"
               placeholder="223.5.5.5"
               :aria-label="$t('dnsUpstreamEncryptedBootstrap')"
               spellcheck="false"
             >
-            <input
-              v-model.number="draft.bootstrap.port"
-              type="number"
-              min="1"
-              max="65535"
-              class="input input-sm w-20 shrink-0"
-              :class="{ 'input-error': !isPort(draft.bootstrap.port) }"
-              :aria-label="$t('dnsUpstreamPort')"
-            >
+            <NumberStepper
+              v-model="draft.bootstrap.port"
+              :label="$t('dnsUpstreamPort')"
+              :min="1"
+              :max="65535"
+              integer
+            />
           </div>
         </div>
-        <p
-          v-if="editorError"
-          class="text-error text-xs"
-        >
-          {{ editorError }}
-        </p>
       </div>
 
       <!-- 取消 / 保存放底栏:内容区下面一条分割线(两端缩进到和内容边界对齐),和标题栏下面那条上下呼应 -->
@@ -417,10 +408,12 @@ import {
   type OpenboxProfile,
 } from '@/api/openbox'
 import DialogWrapper from '@/components/common/DialogWrapper.vue'
+import NumberStepper from '@/components/common/NumberStepper.vue'
 import { isDnsHost } from '@/helper/dnsProtocol'
 import {
   dohHost,
   dohUrl,
+  needsDnsBootstrap,
   parseDohInput,
   parseDohUrl,
   parseDotInput,
@@ -492,18 +485,8 @@ const onProtocolChange = (d: Upstream, e: Event) => {
   if (d.port === DEFAULT_PORTS[d.protocol]) d.port = DEFAULT_PORTS[next]
   d.protocol = next
 }
-// DoT 框里的主机:完整的 tls:// 地址取其中的主机,否则去掉 [] 的原文
-const dotHostOf = (server: string) => {
-  const text = server.trim()
-  return /^tls:\/\//i.test(text) ? (parseTlsUrl(text)?.server ?? '') : stripBrackets(text)
-}
-// 要不要解析 DNS(引导 DNS):DoH,和地址是域名(不是 IP)的 DoT
-const needsBootstrap = (u: Upstream) => {
-  if (u.protocol === 'https') return true
-  if (u.protocol !== 'tls') return false
-  const host = dotHostOf(u.server)
-  return !!host && host !== WAN && isDnsHost(host) && !isIp(host)
-}
+// 要不要解析 DNS(引导 DNS):DoH / DoT 的地址是域名(不是 IP)时才要,和 526 的 needsDnsBootstrap 同一口径
+const needsBootstrap = (u: Upstream) => needsDnsBootstrap(u.protocol, u.server, u.port, u.dohPath)
 const defaultBootstrap = (b?: Partial<Bootstrap> | null): Bootstrap => ({
   server: b?.server ?? WAN,
   protocol: b?.protocol === 'tcp' ? 'tcp' : 'udp',
@@ -848,7 +831,6 @@ const failText = (r: OpenboxDnsUpstreamTestResult) =>
 const runTest = async (u: Upstream, key: string) => {
   if (!isUpstreamValid(u)) return
   testingKey.value = key
-  editorError.value = ''
   try {
     const r = await testDnsUpstream(testPayload(u))
     if (!r.ok) {
@@ -867,7 +849,6 @@ const runTest = async (u: Upstream, key: string) => {
       timeout: 6000,
     })
   } catch (error) {
-    if (key === 'draft') editorError.value = error instanceof Error ? error.message : String(error)
     notifyFail(error)
   } finally {
     testingKey.value = ''
@@ -900,14 +881,12 @@ const removeRow = async (r: Row) => {
 const editorOpen = ref(false)
 const editing = ref<Row | null>(null)
 const draft = ref<Upstream | null>(null)
-const editorError = ref('')
 const draftValid = computed(() => {
   const d = draft.value
   return !!d && isUpstreamValid(d)
 })
 const openEditor = (row: Row | null) => {
   editing.value = row
-  editorError.value = ''
   draft.value = row
     ? { side: row.side, wan: row.wan, server: row.server, protocol: row.protocol, port: row.port, bootstrap: { ...row.bootstrap }, dohPath: row.dohPath }
     : { side: 'proxy', wan: false, server: '', protocol: 'tcp', port: DEFAULT_PORT, bootstrap: defaultBootstrap() }
@@ -921,8 +900,7 @@ const invalidReason = (u: Upstream) => {
   if (u.wan) return 'dnsUpstreamInvalid'
   const n = normalizeUpstream(u)
   if (n.protocol === 'https') {
-    if (!dohHost(n)) return 'dnsUpstreamInvalidDohHost'
-    if (!isPort(n.port)) return 'dnsUpstreamInvalidPort'
+    if (!dohHost(n) || !isPort(n.port)) return 'dnsUpstreamInvalidDohHost'
   } else if (n.protocol === 'tls') {
     const dot = /^tls:\/\//i.test(n.server.trim()) ? parseTlsUrl(n.server, n.port) : null
     if (!(dot || (n.server !== WAN && isDnsHost(stripBrackets(n.server))))) return 'dnsUpstreamInvalidDotHost'
@@ -975,7 +953,6 @@ const saveEditor = async () => {
     return
   }
   busy.value = true
-  editorError.value = ''
   try {
     // 改完即保存:先让内核真的查一次,查不通不保存(提示文案与上游一致)
     const r = await testDnsUpstream(testPayload(d))
@@ -1000,7 +977,7 @@ const saveEditor = async () => {
     })
     editorOpen.value = false
   } catch (error) {
-    editorError.value = error instanceof Error ? error.message : String(error)
+    notifyFail(error)
   } finally {
     busy.value = false
   }

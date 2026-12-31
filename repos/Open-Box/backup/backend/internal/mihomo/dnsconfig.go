@@ -282,6 +282,8 @@ type DNSBuildInput struct {
 	ClassOf     func(name string) string
 	Kinds       map[string]string // 规则集名 → domain / ipcidr(只认 domain 的进 DNS)
 	Upstreams   DNSUpstreamSet    // core 的 mihomoDnsUpstreams
+	SystemDNS   []any             // 系统上游 DNS(domainUpstreams 的默认 bootstrap 用,与 core 的 wanServer 同源)
+	FilterPath  string            // 域名过滤产物文件(filter-<key>.json,绝对路径);空 = 没有已应用的过滤
 	TerminalDNS []any             // 终端分流那一侧的 DNS 行(3e-5 装配时给,空 = 没有)
 
 	EndTerminal    int // rules 的段下标(见 RulesModel)
@@ -306,7 +308,7 @@ type DNSBuildResult struct {
 	Providers map[string]Provider
 	Config    *OrderedMap
 	// Warnings 是装配时跳过了什么(例如「不进 FakeIP 的域名」里引用了没注册的规则集)。
-	// 跳过不能静默:会带进 BuildResult.Warnings,再写进 inputs 快照的 warning。
+	// 跳过不能静默:带进 BuildResult.Warnings,由 Deployer 合并进部署响应 warning(不写进 mihomo.inputs 指纹)。
 	Warnings []string
 }
 
@@ -380,8 +382,9 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	directURLs := ServerURLs(directList, URLOptions{})
 	proxyURLs := ServerURLs(proxyList, URLOptions{Route: true, IPv4Only: in.IPv6Mode == "ipv4"})
 
-	// 有 openbox-* 参数(补丁内核才认的那种)时要打开 openbox-upstream-dns
-	openboxParam := hasOpenboxParam(directURLs)
+	// 有 openbox-* 参数(补丁内核才认的那种)或配置了指定域名 DNS 时要打开 openbox-upstream-dns
+	duInfo := collectDomainUpstreams(profile, in.SystemDNS)
+	openboxParam := hasOpenboxParam(directURLs) || len(duInfo.Entries) > 0
 	if split || len(in.TerminalDNS) > 0 {
 		openboxParam = openboxParam || hasOpenboxParam(proxyURLs)
 	}
@@ -416,6 +419,10 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 			rewriteMatches = append(rewriteMatches, match)
 		}
 	}
+	// 指定域名 DNS:511 排在重写之后、本地主机名 / 站点集策略之前;值是单元素数组
+	for _, e := range duInfo.Entries {
+		policy.Set(e.PolicyKey, []string{e.URL})
+	}
 
 	// 内网主机名(单标签 / .lan 之类)走本地 DNS:container 平台没有本地 DNS,不用这条
 	if platform != "container" && DNSModeOf(profile) == "hijack" {
@@ -448,6 +455,14 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	if split {
 		for i, line := range in.Rules {
 			if i < in.EndTerminal || (i >= in.DirectTerminal && i < in.FirstPolicy) {
+				// 511 实测:openbox-terminal-dns-exempt 收的正是前置自定义分流 + 直连主机(ghfast /
+				// 订阅节点域名)这些域名规则的原文,顺序同规则表;终端分流段与站点集段不算。
+				// 这些规则不进下面的 nameserver-policy(直连主机另有补充逻辑)。
+				if i >= in.DirectTerminal && i < in.FirstPolicy {
+					if typ, value, ok := domainRuleOf(line, in.Kinds); ok {
+						exempt = append(exempt, typ+","+value)
+					}
+				}
 				continue
 			}
 			parts := strings.SplitN(line, ruleTargetDelimiter, 3)
@@ -506,6 +521,11 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		userMode, userLines, userWarnings := userFakeIPFilter(dns, in.Kinds, providers)
 		filterMode = userMode
 		fakeIPFilter = append(fakeIPFilter, rewriteFilter...)
+		// 指定域名 DNS:511 紧跟重写之后、本地主机名与订阅加速域名之前
+		for _, e := range duInfo.Entries {
+			fakeIPFilter = append(fakeIPFilter, e.Kind+","+e.Domain+",real-ip")
+		}
+		fakeIPFilter = append(fakeIPFilter, localNameFilter...)
 		// 上游 v0.1.509 写死的三条订阅加速域名:直连 + 不进假 IP(真机 .5 mihomo.yaml
 		// 的 fake-ip-filter 第 3~5 条,顺序也照它)。462 没有这三条,属于 509 新增。
 		for _, h := range ghfastDirectHosts {
@@ -516,7 +536,6 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 		for _, h := range normalizeProxyHosts(in.ProxyHosts) {
 			fakeIPFilter = append(fakeIPFilter, "DOMAIN,"+h+",real-ip")
 		}
-		fakeIPFilter = append(fakeIPFilter, localNameFilter...)
 		fakeIPFilter = append(fakeIPFilter, userLines...)
 		warnings = append(warnings, userWarnings...)
 		// 只有用户真的选了集合模式才走集合分支;功能没启用(空模式)必须按 rule,
@@ -565,20 +584,23 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 
 	// 订阅加速域名与节点域名也要走直连 DNS(511 的 nameserver-policy 里同样是 rule-set:ob-dns-*,
 	// provider 为 inline 一条)。它们已经写进 fake-ip-filter 的 real-ip 段,这里补 DNS 方向。
-	directNS := serversFor("direct")
-	for _, h := range append(append([]string{}, ghfastDirectHosts...), normalizeProxyHosts(in.ProxyHosts)...) {
-		tag := "ob-dns-" + ruleTagHash("DOMAIN", h)
-		if !hasProvider(providers, tag) {
-			providers[tag] = Provider{Type: "inline", Behavior: "domain", Payload: []string{h}}
-		}
-		key := "rule-set:" + tag
-		if policy.Has(key) {
-			continue
-		}
-		if len(directNS) == 1 {
-			policy.Set(key, directNS[0])
-		} else {
-			policy.Set(key, directNS)
+	// 526:DNS 分流关掉(split=false)时整段 nameserver-policy 都不加(真机 .5 只有两条重写)。
+	if split {
+		directNS := serversFor("direct")
+		for _, h := range append(append([]string{}, ghfastDirectHosts...), normalizeProxyHosts(in.ProxyHosts)...) {
+			tag := "ob-dns-" + ruleTagHash("DOMAIN", h)
+			if !hasProvider(providers, tag) {
+				providers[tag] = Provider{Type: "inline", Behavior: "domain", Payload: []string{h}}
+			}
+			key := "rule-set:" + tag
+			if policy.Has(key) {
+				continue
+			}
+			if len(directNS) == 1 {
+				policy.Set(key, directNS[0])
+			} else {
+				policy.Set(key, directNS)
+			}
 		}
 	}
 
@@ -615,20 +637,30 @@ func BuildDNSConfig(fs FS, rulesDir string, in DNSBuildInput) (*DNSBuildResult, 
 	cfg.Set("proxy-server-nameserver", directURLs)
 	cfg.Set("direct-nameserver", directURLs)
 	cfg.Set("nameserver", serversFor(fallback))
-	// v0.1.496:把「指定域名 DNS」(dns.domainUpstreams)并进策略。此前 mihomo 一侧完全不读它,
-	// 导致面板配了这一项、档案里也有,但 mihomo 配置里没有对应策略——配了等于没配。
-	// 已有键(站点集策略)优先保留,只补空缺。
-	cfg.Set("nameserver-policy", mergedPolicy(policy, profile))
+	// 指定域名 DNS 已在重写之后、本地主机名 / 站点集策略之前并入 policy;这里按原顺序输出。
+	cfg.Set("nameserver-policy", policy)
+	if len(duInfo.Entries) > 0 {
+		list := make([]string, 0, len(duInfo.Entries))
+		for _, e := range duInfo.Entries {
+			list = append(list, e.Kind+","+e.Domain)
+		}
+		cfg.Set("openbox-domain-upstreams", list)
+	}
 	cfg.SetIf(openboxParam || in.IPv6Mode == "bypass" || platform == "container", "openbox-upstream-dns", true)
 	// 容器部署一直监听 53;systemd 部署由档案 dns.listen53 === true 打开(上游 v0.1.485,DNS 页「监听 53 端口」)
 	cfg.SetIf(platform == "container" || (platform == "systemd" && dns["listen53"] == true), "openbox-lan-dns-listen", "0.0.0.0:53")
 	cfg.SetIf(in.IPv6Mode == "bypass", "openbox-real-ipv6", true)
 	// 上游 v0.1.511 的 mihomo.yaml 没有 openbox-admit-dns-listen / -local 两个键;
-	// openbox-dns-policy.local 也是 false(真机 .5 逐键核对,2026-12-12)。
+	// openbox-dns-policy.local:没有终端 DNS 行时是 false,有 openbox-terminal-dns 时是 true
+	//(真机 .5 实测 2026-12-21:base false,加终端分流后 true)。
 	policyBlock := NewOrdered()
 	policyBlock.Set("rewrite", nonNilStrings(rewriteMatches))
-	policyBlock.Set("local", false)
+	policyBlock.Set("local", len(in.TerminalDNS) > 0)
 	policyBlock.Set("suppress-https", split)
+	if in.FilterPath != "" {
+		// 511:域名过滤产物文件路径;打过补丁的 mihomo 读它执行名单拦截
+		policyBlock.Set("filter", in.FilterPath)
+	}
 	cfg.Set("openbox-dns-policy", policyBlock)
 
 	if len(in.TerminalDNS) > 0 {
@@ -687,4 +719,42 @@ func hasOpenboxParam(urls []string) bool {
 		}
 	}
 	return false
+}
+
+// domainRuleOf 取一条规则里的域名类条件(与 nameserver-policy 解析同一口径),不是域名类规则返回 ok=false。
+func domainRuleOf(line string, kinds map[string]string) (typ, value string, ok bool) {
+	parts := strings.SplitN(line, ruleTargetDelimiter, 3)
+	if len(parts) < 2 || parts[0] == "MATCH" {
+		return "", "", false
+	}
+	typ, value = parts[0], parts[1]
+	switch typ {
+	case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD":
+		return typ, value, true
+	case "RULE-SET":
+		if kinds[value] == "domain" {
+			return typ, value, true
+		}
+	}
+	return "", "", false
+}
+
+// mihomoDNSUpstreamBypassIPs 收集 mihomo 入口旁路要放行的直连 DNS 上游 IP:
+// 直连主上游、直连备用(含 v0.1.521 自动并入的其余系统 DNS)以及它们各自的 bootstrap。
+// 只给真实 IP 文本,域名 / DoH URL 交给 BuildEntryNft 的 upstreamIPList 过滤。
+func mihomoDNSUpstreamBypassIPs(set DNSUpstreamSet) []string {
+	out := []string{}
+	add := func(u DNSUpstreamServer) {
+		if u.Server != "" {
+			out = append(out, u.Server)
+		}
+		if u.Bootstrap != nil && u.Bootstrap.Server != "" {
+			out = append(out, u.Bootstrap.Server)
+		}
+	}
+	add(set.Direct)
+	for _, u := range set.DirectExtras {
+		add(u)
+	}
+	return out
 }

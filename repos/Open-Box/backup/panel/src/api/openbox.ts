@@ -1,3 +1,4 @@
+import { setDnsRewriteRules } from '@/helper/domainRewrite'
 // Thin fetch wrappers around the Open-Box backend (panel/server/api/{profile,subscriptions,deploy}.mjs).
 // Every call goes through fetchServerApi so a 401/403 auth hiccup mid-request is handled the
 // same way the rest of the app already handles it (redirect to login/setup).
@@ -37,6 +38,10 @@ export interface OpenboxRoutingPolicy {
   ports?: string[]
   // 每条规则的备注:键是「类型:值」(geosite-cn 这类规则集记成 ruleset:geosite-cn),值是备注文字
   notes?: Record<string, string>
+  // 目标分流解锁条件(对齐上游 v0.1.514):只有账本里解锁通过的平台匹配条件的节点才会进入派生组;
+  // 无匹配节点时该分流严格拒绝(__uf:block),不会回落到直连。
+  unlockFilter?: string[]
+  unlockFilterMode?: 'and' | 'or'
 }
 
 // 前置自定义分流:固定置顶、删不掉的一条,排在所有站点集之前。
@@ -222,6 +227,13 @@ export interface OpenboxUpdatePlans {
   openbox?: { auto?: boolean; hour?: number; days?: number; channel?: 'auto' | 'direct' | 'mirror' }
 }
 
+// 定时自动重启计划（v0.1.519）
+export interface OpenboxAutoRestartPlan {
+  enabled: boolean
+  hour: number
+  days: number
+}
+
 // 「共享网络」里的一台服务器:本机开的一个入站(server/engine/servers.mjs)
 // mixed:SOCKS5 + HTTP 共用一个端口,只给局域网用(server/engine/servers.mjs)
 export type OpenboxServerProtocol = 'shadowsocks' | 'vless' | 'tuic' | 'hysteria2' | 'mixed'
@@ -236,12 +248,19 @@ export interface OpenboxServer {
   // 指定出口:从这个共享入口进来的连接都走它(节点 / 节点组 / 直连等);不填就按现有分流规则
   outbound?: string
   password?: string
+  // 档案接口不再返回明文密码:hasPassword/passwordMask 表示已保存但脱敏;写回时带占位表示保持原值
+  hasPassword?: boolean
+  passwordMask?: string
+  clearPassword?: boolean
   method?: string
   uuid?: string
   // 仅 VLESS:是否套自签 TLS
   tls?: boolean
   // 仅 Hysteria2:salamander 混淆密码
   obfs?: string
+  hasObfs?: boolean
+  obfsMask?: string
+  clearObfs?: boolean
   // 仅 mixed:可选的认证用户名(和 password 成对)
   username?: string
 }
@@ -303,6 +322,7 @@ export interface OpenboxNodePorts {
 
 export interface OpenboxProfile {
   updates?: OpenboxUpdatePlans
+  autoRestart?: OpenboxAutoRestartPlan
   // 节点端口
   nodePorts?: OpenboxNodePorts
   servers?: OpenboxServer[]
@@ -339,6 +359,8 @@ export interface OpenboxProfile {
   bandwidth?: OpenboxBandwidthSettings
   // 节点评分权重(百分点,三项合计 100,可以为 0);没设置时是 40 / 30 / 30
   nodeScoreWeights?: OpenboxNodeScoreWeights
+  // 目标分流解锁定时复测(对齐上游 v0.1.514):intervalDays 1/3/7,startHour 0..23
+  unlockSchedule?: { intervalDays: number; startHour: number }
   // 客户端直连 DNS 使用当前网络(默认开):关掉后导给 App 的分组 DNS 换成这里配置的直连上游
   clientSystemDns?: boolean
   rulesetDir?: string
@@ -449,6 +471,8 @@ export interface OpenboxSubscription {
   directWebsite?: boolean
   directSubscription?: boolean
   directNodes?: boolean
+  // 关闭官网直连或订阅链接直连时必填的代理出口(节点 / 节点组名)
+  proxyOutbound?: string
   // 「节点」模式(粘贴保存)的订阅没有 url,内容存在这里
   content?: string
   format: string
@@ -456,9 +480,9 @@ export interface OpenboxSubscription {
   renameOptions?: OpenboxRenameOptions
   // 这份订阅的节点域名专用解析(DoH);没配就是没有这个字段
   nodeDns?: OpenboxSubscriptionNodeDns | null
-  // nodeDns 是预览时按订阅原文的 dns 段自动填的(上游 nodeDnsAuto):false / 没有 = 用户手填,
-  // 下次预览不再用检测值覆盖它
-  nodeDnsAuto?: boolean
+  // nodeDns 是用户手填的(上游 511 响应字段 nodeDnsManual);true = 手填,false / 没有 = 预览时
+  // 按订阅原文 dns 段自动填的,下次预览可被检测值覆盖
+  nodeDnsManual?: boolean
   createdAt: number
   updatedAt: number
   usage?: OpenboxSubscriptionUsage | null
@@ -530,6 +554,11 @@ export interface OpenboxSubscriptionPreview {
   // 订阅原文 dns 段里读到的、可用来解析节点域名的地址(上游 detectedNodeDns);
   // 面板据此预填「订阅 DNS 解析」。原文没有 dns 段(链接订阅)时没有这个字段
   detectedNodeDns?: OpenboxSubscriptionNodeDns | null
+  // 512:预览快照凭证,保存 / 再次预览同来源同设置时带回,后端不再重复拉取一次性订阅
+  previewToken?: string
+  // 登录来源降级刷新等提示;有 warning/degraded 时预览 token 不参与复用
+  warning?: string
+  degraded?: boolean
 }
 
 // 登录成功的结果:除了预览本身,还有后续预览 / 保存用的 loginId
@@ -548,7 +577,14 @@ export interface OpenboxSubscriptionSaveResult {
   // 节点变了后的在线应用结果:ok 是这次在线更新是否成功,changed 是换掉的条目数;待重启看 pendingRestart.pending。
   // 节点没变时不带;skipped 是「连核心里都还没有这份配置」:not-running / not-deployed,这时只说「已保存」;
   // message 是热更新本身失败的原因(上游 v0.1.509 的 applied)。
-  applied?: { ok?: boolean; changed?: number; skipped?: string; message?: string; pendingRestart?: { pending: boolean; reasons?: string[] } }
+  applied?: {
+    ok?: boolean
+    changed?: number
+    skipped?: string
+    reason?: string
+    message?: string
+    pendingRestart?: { pending: boolean; reasons?: string[]; details?: string[] }
+  }
   // 降级说明:登录来源的定期更新先自动登录、登录失败时退回用原链接刷新,这时带着失败原因。
   // 有它就按「降级」提示(文案 subscriptionRefreshDegraded),不再说「刷新成功」
   warning?: string
@@ -619,7 +655,18 @@ const requestJson = async <T>(input: string, init?: RequestInit): Promise<T> => 
   if (!response.ok) {
     throw Object.assign(new Error(extractErrorMessage(data) || `request failed: ${response.status}`), {
       status: response.status,
+      code: data && typeof data === 'object' && 'code' in data ? (data as { code?: string }).code : undefined,
     })
+  }
+
+  // 511:档案 / 分组 / 订阅 / DNS 过滤 / 备份 / 规则集写入成功后广播设置已保存事件(节点评分卡等监听刷新)
+  if (
+    init?.method &&
+    init.method !== 'GET' &&
+    typeof window !== 'undefined' &&
+    /^\/api\/openbox\/(profile|groups|subscriptions|dns-filter|backup|rulesets)(\/|\?|$)/.test(input)
+  ) {
+    window.dispatchEvent(new Event('openbox:settings-saved'))
   }
 
   return data as T
@@ -710,9 +757,21 @@ const requestNdjson = async <T>(input: string, init: RequestInit, opts?: StreamO
   return result
 }
 
-export const fetchProfile = async (): Promise<OpenboxProfile> => {
-  const data = await requestJson<{ profile: OpenboxProfile }>('/api/openbox/profile')
-  return data.profile
+// 同一时刻多个组件(概览 / 节点评分卡 / 代理元数据)都要档案时共用一次在途请求;
+// 与 511 的档案缓存同效,请求结束后不保留缓存,后续保存或翻页仍取最新档案。
+let profileInflight: Promise<OpenboxProfile> | null = null
+export const fetchProfile = (): Promise<OpenboxProfile> => {
+  if (profileInflight) return profileInflight
+  const pending: Promise<OpenboxProfile> = requestJson<{ profile: OpenboxProfile }>('/api/openbox/profile')
+    .then((data) => {
+      setDnsRewriteRules(data.profile.dns?.rewrite)
+      return data.profile
+    })
+    .finally(() => {
+      if (profileInflight === pending) profileInflight = null
+    })
+  profileInflight = pending
+  return pending
 }
 
 // 「DNS 重写」的两条默认项(恢复默认用)
@@ -728,12 +787,29 @@ export const fetchProfileDefaults = async (region: string): Promise<OpenboxProfi
   return data.defaults
 }
 
-export const saveProfile = async (patch: Record<string, unknown>): Promise<OpenboxProfile> => {
-  const data = await requestJson<{ profile: OpenboxProfile }>('/api/openbox/profile', {
+export interface OpenboxProfileApplied {
+  ok?: boolean
+  changed?: number
+  skipped?: string
+  message?: string
+  reason?: string
+  pendingRestart?: { pending: boolean; reasons?: string[]; details?: string[] }
+}
+export interface OpenboxProfileSaveResult {
+  profile: OpenboxProfile
+  applied?: OpenboxProfileApplied
+}
+// 保存档案并带回 applied(511 的指定域名 DNS 等卡片按 applied.pendingRestart 决定提示)
+export const saveProfileWithResult = async (patch: Record<string, unknown>): Promise<OpenboxProfileSaveResult> => {
+  const result = await requestJson<OpenboxProfileSaveResult>('/api/openbox/profile', {
     method: 'PUT',
     body: JSON.stringify(patch),
   })
-  return data.profile
+  setDnsRewriteRules(result.profile?.dns?.rewrite)
+  return result
+}
+export const saveProfile = async (patch: Record<string, unknown>): Promise<OpenboxProfile> => {
+  return (await saveProfileWithResult(patch)).profile
 }
 
 export const fetchSubscriptions = async (): Promise<OpenboxSubscription[]> => {
@@ -792,12 +868,15 @@ export const previewSubscription = async (payload: {
   urlEntries?: OpenboxSubscriptionUrlEntry[]
   directSubscription?: boolean
   directWebsite?: boolean
+  proxyOutbound?: string
   content?: string
   userAgent?: string
   loginId?: string
   // 只在 renameOptions.usePrefix 打开时有意义:服务端拿它当节点名前缀。
   name?: string
   renameOptions?: OpenboxRenameOptions
+  // 512:同来源同设置的预览快照凭证,带上可避免再次拉取订阅
+  previewToken?: string
 }, opts?: StreamOptions): Promise<OpenboxSubscriptionPreview> => {
   return requestNdjson<OpenboxSubscriptionPreview>(
     '/api/openbox/subscriptions/preview',
@@ -819,6 +898,8 @@ export const loginSubscription = async (payload: {
   directSubscription?: boolean
   // 官网直连(上游 v0.1.509 的登录入参);同样只是带给服务端,登录本身不受影响
   directWebsite?: boolean
+  // 关闭官网直连或订阅链接直连时面板登录 / 拉订阅使用的代理出口
+  proxyOutbound?: string
   name?: string
   renameOptions?: OpenboxRenameOptions
 }, opts?: StreamOptions): Promise<OpenboxSubscriptionLoginResult> => {
@@ -836,6 +917,7 @@ export const createSubscription = async (payload: {
   directWebsite?: boolean
   directSubscription?: boolean
   directNodes?: boolean
+  proxyOutbound?: string
   content?: string
   userAgent?: string
   loginId?: string
@@ -845,6 +927,8 @@ export const createSubscription = async (payload: {
   nodeDns?: OpenboxSubscriptionNodeDns | null
   // true = 这个 nodeDns 是预览时自动填的(上游 nodeDnsAuto);不传 = 用户手填
   nodeDnsAuto?: boolean
+  // 512:预览快照凭证;后端命中时不再拉取订阅
+  previewToken?: string
 }, opts?: StreamOptions): Promise<OpenboxSubscriptionSaveResult> => {
   return requestNdjson<OpenboxSubscriptionSaveResult>(
     '/api/openbox/subscriptions',
@@ -858,7 +942,7 @@ export const createSubscription = async (payload: {
 // so a plain rename works even while the provider is unreachable (see subscriptions.mjs PATCH).
 export const updateSubscription = async (
   id: string,
-  payload: { name?: string; url?: string; urls?: string[]; urlEntries?: OpenboxSubscriptionUrlEntry[]; directWebsite?: boolean; directSubscription?: boolean; directNodes?: boolean; content?: string; userAgent?: string; loginId?: string; renameOptions?: OpenboxRenameOptions; autoUpdate?: OpenboxSubscriptionAutoUpdate; nodeDns?: OpenboxSubscriptionNodeDns | null; nodeDnsAuto?: boolean; enabled?: boolean },
+  payload: { name?: string; url?: string; urls?: string[]; urlEntries?: OpenboxSubscriptionUrlEntry[]; directWebsite?: boolean; directSubscription?: boolean; directNodes?: boolean; proxyOutbound?: string; content?: string; userAgent?: string; loginId?: string; renameOptions?: OpenboxRenameOptions; autoUpdate?: OpenboxSubscriptionAutoUpdate; nodeDns?: OpenboxSubscriptionNodeDns | null; nodeDnsAuto?: boolean; enabled?: boolean; previewToken?: string },
   opts?: StreamOptions,
 ): Promise<OpenboxSubscriptionSaveResult> => {
   return requestNdjson(
@@ -883,6 +967,9 @@ export const testNodeLatency = async (payload: {
   url?: string
   urls?: string[]
   urlEntries?: OpenboxSubscriptionUrlEntry[]
+  directSubscription?: boolean
+  directWebsite?: boolean
+  proxyOutbound?: string
   content?: string
   userAgent?: string
   loginId?: string
@@ -890,6 +977,8 @@ export const testNodeLatency = async (payload: {
   renameOptions?: OpenboxRenameOptions
   nodeDns?: OpenboxSubscriptionNodeDns | null
   tags: string[]
+  occurrences?: number[]
+  testUrl?: string
   timeoutMs?: number
 }): Promise<OpenboxLatencyResult[]> => {
   const data = await requestJson<{ results: OpenboxLatencyResult[] }>('/api/openbox/nodes/latency', {
@@ -912,6 +1001,8 @@ export const shareSubscriptionNode = (payload: {
   urls?: string[]
   urlEntries?: OpenboxSubscriptionUrlEntry[]
   directSubscription?: boolean
+  directWebsite?: boolean
+  proxyOutbound?: string
   content?: string
   userAgent?: string
   loginId?: string
@@ -942,6 +1033,14 @@ export interface OpenboxFailoverLane {
   // 手动选择:多节点页签不按测速自动择优,在代理页点选节点(不稳时不会来回跳);不写 = 自动优选
   manual?: boolean
   members: string[]
+  // 动态页签(对齐上游 526):按关键词从当前节点里现挑;不写 mode = 静态
+  mode?: OpenboxGroupMode
+  keywords?: string[]
+  keywordMode?: OpenboxKeywordMode
+  excludeKeywords?: string[]
+  excludeKeywordMode?: OpenboxKeywordMode
+  subscriptionIds?: string[]
+  subscriptionId?: string
 }
 export interface OpenboxFailoverSettings {
   // 单次节点端到端探测的等待上限
@@ -1119,6 +1218,11 @@ export interface OpenboxBandwidthStatus {
   nodes: number
   // 按测速周期估算的每日下载量上限(字节)
   dailyBytes: number
+  // v0.1.526:按「每日最坏情况」估算的每日下载量上限(按天周期单节点当日最多尝试 3 次)
+  maxDailyBytesWithRetries: number
+  // 今日(本地日历日)累计已下载字节 / 测速尝试次数
+  todayDownloadedBytes: number
+  todayAttemptCount: number
   running: boolean
   lastError: string
   updatedAt: number
@@ -1684,10 +1788,10 @@ export interface OpenboxPenetrationResult {
   }
 }
 
-export const queryPenetration = async (target: string): Promise<OpenboxPenetrationResult> => {
+export const queryPenetration = async (target: string, port?: number | null): Promise<OpenboxPenetrationResult> => {
   return requestJson<OpenboxPenetrationResult>('/api/openbox/penetration', {
     method: 'POST',
-    body: JSON.stringify({ target }),
+    body: JSON.stringify({ target, ...(port ? { port } : {}) }),
   })
 }
 
@@ -1736,10 +1840,12 @@ export interface OpenboxUpdateProgress {
   total: number | null
   message: string
   running: boolean
-  // 上游 v0.1.493 起:当前下载源(直连 / 某个镜像)、下载速率、切源记录。
+  // 上游 v0.1.526:当前下载源 / 下载进度 / 下载速率 / 切源记录。
   // 都是可选:后端没给就不显示那一行(旧版本后端也能正常跑)。
   source?: string
+  sourceLabel?: string
   transfer?: string
+  speedBps?: number | null
   attempts?: string
 }
 export interface OpenboxUpdateStatus {
@@ -1930,16 +2036,17 @@ export const testTerminal = (target: string, port?: number, method: OpenboxProbe
 
 // ---- 延迟历史(server/api/latency-history.mjs):每个节点最近 10 次测速结果,服务端记、所有浏览器共享
 // node:组的样本带当时选中的节点;节点自己的样本没有
-export type OpenboxLatencySample = { time: string; delay: number; node?: string; reason?: string }
+export type OpenboxLatencySample = { time: string; delay: number; node?: string; reason?: string; url?: string; expected?: string; src?: string }
 export type OpenboxLatencyHistory = Record<string, OpenboxLatencySample[]>
 export const fetchLatencyHistory = () => requestJson<{ history: OpenboxLatencyHistory; updatedAt: number }>('/api/openbox/latency-history')
 // 只回最近一次写入的时刻:代理页每 15 秒轮询它,变了才拉整份
 export const fetchLatencyHistoryVersion = () => requestJson<{ updatedAt: number }>('/api/openbox/latency-history/version')
 // 面板手动测出来的超时:内核那边只是删记录,得自己报上去
-export const postLatencySamples = (samples: Array<{ name: string; time: string; delay: number }>) =>
-  requestJson<{ ok: boolean; history: OpenboxLatencyHistory }>('/api/openbox/latency-history/samples', { method: 'POST', body: JSON.stringify({ samples }) })
+export const postLatencySamples = (samples: Array<{ name: string; time: string; delay: number; reason?: string; url?: string; expected?: string }>) =>
+  requestJson<{ ok: boolean; history: OpenboxLatencyHistory; updatedAt?: number }>('/api/openbox/latency-history/samples', { method: 'POST', body: JSON.stringify({ samples }) })
 // 让服务端立刻读一次内核把新结果记下来(手动测完后调,不用等它下一个 tick)
-export const syncLatencyHistory = () => requestJson<{ history: OpenboxLatencyHistory }>('/api/openbox/latency-history/sync', { method: 'POST', body: '{}' })
+// 516:回包带记录后的 updatedAt(前端当版本水位用)
+export const syncLatencyHistory = () => requestJson<{ history: OpenboxLatencyHistory; updatedAt?: number }>('/api/openbox/latency-history/sync', { method: 'POST', body: '{}' })
 
 // ---- 每日流量(server/api/traffic.mjs)。up = 发往外网的字节(出口),down = 收到的(入口)
 export interface OpenboxTrafficRow {
@@ -2238,6 +2345,16 @@ export interface OpenboxPortCheck {
 export const checkServerPort = (port: number, id: string) =>
   requestJson<OpenboxPortCheck>(`/api/openbox/servers/port-check?port=${port}&id=${encodeURIComponent(id)}`)
 
+// 共享网络 · 查看某台服务器的明文密码/混淆密码与分享链接(仅 Web 会话,同源 CSRF;API Key 禁止)
+export interface OpenboxServerSecret {
+  id: string
+  obfs: string
+  password: string
+  shareLink: string
+}
+export const revealServer = (id: string) =>
+  requestJson<OpenboxServerSecret>(`/api/openbox/servers/${encodeURIComponent(id)}/reveal`, { method: 'POST' })
+
 // 终端分流选来源用:DHCP 租约里的设备 + 今天流量里出现过的来源 IP
 export const fetchKnownClients = () => requestJson<{ clients: Array<{ ip: string; name: string; mac?: string }> }>('/api/openbox/clients')
 
@@ -2322,12 +2439,31 @@ export type OpenboxStoredLatencyResult = OpenboxLatencyResult
 export interface OpenboxStoredLatencyResponse {
   // 顺序和请求里的 jobs 一一对应
   results: OpenboxStoredLatencyResult[]
+  // 516:historyScope=batch 时只含本批变了的名字(完整样本列表);none 时没有 history
   history?: OpenboxLatencyHistory
+  // 516:本次记录后的服务端历史版本 / 记录前的版本 / 本次回带的范围(batch|none;缺省为整份)
+  updatedAt?: number
+  previousUpdatedAt?: number
+  historyScope?: 'batch' | 'none' | 'full' | string
 }
-export const testStoredLatency = (jobs: OpenboxStoredLatencyJob[], timeoutMs?: number) =>
+// 516:节点批量测速的 historyScope(不传 = 整份;batch = 只回本批变化;none = 不回历史)
+export type OpenboxLatencyHistoryScope = 'batch' | 'none' | 'full'
+// 测速排队情况:手动测速开始前问一下内核前面有没有测速在排队(对齐 511 的 GET /nodes/latency/queue)
+export interface OpenboxLatencyQueue {
+  busy: boolean
+  running?: number
+  waiting?: number
+}
+export const fetchLatencyQueue = () => requestJson<OpenboxLatencyQueue>('/api/openbox/nodes/latency/queue')
+
+export const testStoredLatency = (
+  jobs: OpenboxStoredLatencyJob[],
+  timeoutMs?: number,
+  historyScope?: OpenboxLatencyHistoryScope,
+) =>
   requestJson<OpenboxStoredLatencyResponse>('/api/openbox/nodes/latency', {
     method: 'POST',
-    body: JSON.stringify({ jobs, ...(timeoutMs ? { timeoutMs } : {}) }),
+    body: JSON.stringify({ jobs, ...(timeoutMs ? { timeoutMs } : {}), ...(historyScope ? { historyScope } : {}) }),
   })
 
 // 带进度的版本:服务端回 NDJSON,每测完一批报一行 { done: [jobs 下标] },最后一行才是完整结果。
@@ -2336,11 +2472,12 @@ export const testStoredLatencyStream = async (
   jobs: OpenboxStoredLatencyJob[],
   onDone: (indices: number[]) => void,
   timeoutMs?: number,
+  historyScope?: OpenboxLatencyHistoryScope,
 ): Promise<OpenboxStoredLatencyResponse> => {
   const response = await fetchServerApi('/api/openbox/nodes/latency', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
-    body: JSON.stringify({ jobs, progress: true, ...(timeoutMs ? { timeoutMs } : {}) }),
+    body: JSON.stringify({ jobs, ...(timeoutMs ? { timeoutMs } : {}), ...(historyScope ? { historyScope } : {}), progress: true }),
   })
   if (!response.ok || !response.body) {
     const data = await response.json().catch(() => null)
@@ -2455,15 +2592,16 @@ export const fetchNodeExit = (tag: string, refresh = false) =>
 // ===== 解锁检测(节点标签浮层的「解锁」页签,对齐上游 v0.1.511) =====
 // 服务端经这个节点逐一探 12 个服务的首页,按 HTTP 状态判:yes / originals / restricted / banned / no / failed;
 // detail 细分成 full / rate_limit / vpn / timeout。刷新跳过 30 分钟缓存(15 秒内的重复刷新仍按缓存答)。
-export type OpenboxNodeUnlockStatus = 'yes' | 'originals' | 'restricted' | 'banned' | 'no' | 'failed'
+export type OpenboxNodeUnlockStatus = 'yes' | 'originals' | 'restricted' | 'banned' | 'no' | 'failed' | 'untested'
 export interface OpenboxNodeUnlockItem {
   id: string
   // 上游 v0.1.511 每条都带 name(固定英文品牌名)与 region(服务自己报的地区);
-  // 面板显示用的是自己的 NAMES 表,这两个字段只为形状一致
+  // 526 起还带检测时间 at(未检测占位没有)
   name?: string
   status: OpenboxNodeUnlockStatus
   detail?: 'full' | 'rate_limit' | 'vpn' | 'timeout'
   region?: string
+  at?: number
 }
 export interface OpenboxNodeUnlock {
   ok: boolean
@@ -2478,6 +2616,52 @@ export const fetchNodeUnlock = (tag: string, refresh = false, signal?: AbortSign
     method: 'POST',
     body: JSON.stringify({ refresh }),
     signal: signal ?? AbortSignal.timeout(55_000),
+  })
+
+// ===== 目标分流解锁调度(对齐上游 v0.1.514) =====
+export interface OpenboxUnlockSchedulePolicyStatus {
+  policyId?: string
+  status?: 'active' | 'inactive_builtin' | 'inactive_manual' | 'blocked_no_match' | 'blocked_untested'
+  logicalTarget?: string
+  effectiveOutbound?: string
+  filter?: string[]
+  filterMode?: 'and' | 'or'
+  matchedCount?: number
+  totalCount?: number
+  untestedCount?: number
+  matchedNodes?: string[]
+  untestedNodes?: string[]
+  excludedManualLanes?: boolean
+  updatedAt?: number
+}
+export interface OpenboxUnlockScheduleStatus {
+  active: boolean
+  running: boolean
+  progress: { done: number; total: number }
+  schedule: { intervalDays: number; startHour: number }
+  lastRunAt: number
+  nextRunAt: number
+  dedupedNodes: number
+  dedupedChecks: number
+  correlatedHoldPlatforms: string[]
+  lastError: string
+  hotApplyPending?: boolean
+  hotApplyState?: string
+  policies: Record<string, OpenboxUnlockSchedulePolicyStatus>
+}
+export interface OpenboxUnlockScheduleRunResponse {
+  ok: boolean
+  reason?: string
+  started?: boolean
+  status: OpenboxUnlockScheduleStatus
+}
+export const fetchUnlockScheduleStatus = (signal?: AbortSignal) =>
+  requestJson<OpenboxUnlockScheduleStatus>('/api/openbox/unlock-schedule/status', { signal })
+export const runUnlockSchedule = (force = true, signal?: AbortSignal) =>
+  requestJson<OpenboxUnlockScheduleRunResponse>('/api/openbox/unlock-schedule/run', {
+    method: 'POST',
+    body: JSON.stringify({ force }),
+    signal,
   })
 
 // ===== 节点质量(概览页「节点质量」卡,对齐上游 v0.1.391) =====
@@ -2498,6 +2682,8 @@ export type OpenboxQualityStats = {
   // 上游 v0.1.490:最近一次带宽测速失败(与「从未测过」分开)。
   // 两者带宽项都按 0 分计入,但前者显示「带宽失败」、后者显示「未测带宽」。
   downloadFailed?: boolean
+  // 511:评分带暂估标记(参与评分的指标缺测或样本不足 10 个)
+  provisional?: boolean
 }
 export type OpenboxQualityNode = OpenboxQualityStats & {
   tag: string
@@ -2508,6 +2694,8 @@ export type OpenboxQualityNode = OpenboxQualityStats & {
   // 这次没测出新分数时沿用上一次的分,scoreAt 是那一次的时间
   scoreStale?: boolean
   scoreAt?: number | string | null
+  downloadAt?: number | string | null
+  inactive?: boolean
   charts?: { latency?: OpenboxQualitySample[]; bandwidth?: OpenboxQualitySample[] }
 }
 export type OpenboxQualitySubscription = OpenboxQualityStats & {
@@ -2527,7 +2715,7 @@ export type OpenboxQualitySubscription = OpenboxQualityStats & {
   grade: OpenboxQualityGrade
   provisional?: boolean
   // 最近 60 个订阅整体评分点(对齐上游 v0.1.510)
-  scoreHistory?: { at: number; score: number; provisional?: boolean }[]
+  scoreHistory?: { at: number; score: number; provisional?: boolean; failed?: boolean }[]
   bandwidthCount: number
   nodes?: OpenboxQualityNode[]
 }
@@ -2566,13 +2754,39 @@ export interface OpenboxNodeScores {
 export const fetchNodeQualityScores = (signal?: AbortSignal) =>
   requestJson<OpenboxNodeScores>('/api/openbox/node-quality/scores', { signal })
 
+// 511:单个节点的评分历史(节点标签浮层的「评分」页签,最多 10 条,新的在后)
+export interface OpenboxNodeScorePoint {
+  at: number
+  score: number | null
+  failed?: boolean
+  provisional?: boolean
+}
+export interface OpenboxNodeScoreHistory {
+  at: number
+  history: OpenboxNodeScorePoint[]
+  tag: string
+}
+export const fetchNodeQualityScoreHistory = (tag: string, limit = 10, signal?: AbortSignal) =>
+  requestJson<OpenboxNodeScoreHistory>(
+    `/api/openbox/node-quality/scores/history?${new URLSearchParams({ tag, limit: String(limit) })}`,
+    { signal },
+  )
+
 // 概览页「硬件负载」和侧边栏用的系统资源快照:CPU(总 + 每核)、内存(总 / 可用 / 已用 / Open-Box 常驻)、活跃终端数
 export interface SystemResources {
   // 采样时间(毫秒时间戳)。采集循环卡住超过 10 秒时上游给 null(连同 cpu 与 memory 一起清空)
   at?: number | null
   // usage 为 null = 刚启动、还没有可比的上一次采样(上游 v0.1.462 的第一次 tick 也是 null)
   cpu: { usage: number | null; cores: { id: string; usage: number | null }[] }
-  memory?: { total: number; available: number; used: number; openbox?: number } | null
+  memory?: {
+    total: number
+    available: number
+    used: number
+    openbox?: number
+    openboxPanel?: number
+    openboxKernel?: number
+    openboxBridge?: number
+  } | null
   // 拿不到终端来源时是 null(上游同样有这个键、值为 null)
   activeTerminals?: number | null
 }
@@ -2587,6 +2801,8 @@ export type OpenboxTargetRoutingType = 'domain' | 'domain_suffix' | 'ip' | 'ip_c
 export interface OpenboxTargetRoutingPolicy {
   id: string
   name: string
+  // 526:策略对应可探测出站(缺省用 name)
+  probeOutbound?: string
 }
 
 export interface OpenboxTargetRoutingMatch {
@@ -2609,6 +2825,8 @@ export interface OpenboxTargetRoutingLookup {
   incomplete: boolean
   // 511 响应里的顶层 policyId 字段（当前为 null）
   policyId?: string | null
+  // 526:连通性测试探测目标(域名或单个 IP;IP 段取不出单个地址时为空串)
+  probeTarget?: string
 }
 
 // 增删之后的应用结果:没应用上(内核没跑 / 待重启)时界面提示「已保存,内核尚未应用」
@@ -2641,3 +2859,41 @@ export const removeTargetRouting = (match: OpenboxTargetRoutingMatch) =>
     method: 'DELETE',
     body: JSON.stringify(match),
   })
+
+// 526:目标连通性测试(POST /api/open/probe/url)。模式 full 才返回状态码/证书/非 TLS 等细节;
+// 方法:https 用 TLS(只握手),http 用 HEAD;expected "*" 接受任意 HTTP 状态。
+export interface OpenboxProbeURLItemResult {
+  outbound: string
+  resolvedLeaf?: string
+  isDirect?: boolean
+  ok?: boolean
+  status?: number
+  delayMs?: number
+  error?: string
+  blocked?: boolean
+  certificateError?: boolean
+  nonTLSResponse?: boolean
+}
+
+export interface OpenboxProbeURLResult {
+  url: string
+  mode: string
+  results: OpenboxProbeURLItemResult[]
+}
+
+export const probeTargetURL = async (url: string, outbound: string, signal?: AbortSignal) => {
+  const { results } = await requestJson<OpenboxProbeURLResult>('/api/open/probe/url', {
+    method: 'POST',
+    body: JSON.stringify({
+      url,
+      outbounds: [outbound],
+      mode: 'full',
+      requireLive: true,
+      method: url.startsWith('https:') ? 'TLS' : 'HEAD',
+      expected: '*',
+      timeoutMs: 6000,
+    }),
+    signal,
+  })
+  return results.find((item) => item.outbound === outbound)
+}

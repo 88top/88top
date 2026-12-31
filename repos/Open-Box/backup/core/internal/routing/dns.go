@@ -113,6 +113,13 @@ type DNSOptions struct {
 	SkipRuleSetRows []bool
 	// GhfastDirect:订阅加速域名用直连侧解析(同路由那条)。生产装配置 true,测试默认 false。
 	GhfastDirect bool
+	// ClientDNSServers:终端自己配的自定义 DNS 服务器(dns-terminal-custom-<id>.upstream;由 config.PlanClientDNS 生成)。
+	// 511 实测排在代理侧解析器之后、FakeIP 服务器之前。
+	ClientDNSServers []map[string]any
+	// DnsmasqLocalTunRules:v0.1.521 起正式装配(dnsmasq 模式)给 tun-in 进来的本地主机名
+	// 追加 dns-local 两条规则,避免 53 改 hijack-dns 后被 FakeIP/直连上游吞掉。直接调 BuildDNS 的
+	// 旧向量默认 false,由 config.BuildDetailed 置 true,生产行为与真机 .5 一致。
+	DnsmasqLocalTunRules bool
 }
 
 // Resolvers 是「谁用哪台解析器」:站点集名 → 解析器 tag、前置自定义分流每一行 → tag(拒绝行 / 纯 IP 行为 null)、
@@ -390,8 +397,18 @@ func BuildDNS(profile any, o DNSOptions) (DNSResult, error) {
 	// dnsmasq 模式下转进来的终端不再经过 dnsmasq:本地主机名照劫持模式的办法交回 dnsmasq,只管这些终端。
 	terminalLocalRules := []any{}
 	if dnsMode == "dnsmasq" {
+		// v0.1.521:53 端口改由 hijack-dns 接管后,从 tun-in 进来的本地主机名查询不再经过
+		// dnsmasq 出站回送;本地后缀 / 单标签名字统一交给 dns-local(系统 resolver → dnsmasq),
+		// 与劫持模式和 mihomo 的本地域名处理保持一致,避免被 FakeIP / 直连上游吞掉。
 		matches := []map[string]any{}
+		if o.DnsmasqLocalTunRules {
+			matches = append(matches, map[string]any{"inbound": []string{"tun-in"}})
+		}
 		for _, cr := range o.ClientRoutes {
+			// 511 split=false:只有配了自定义 DNS 的终端才生成这类本地主机名规则(「只让这些进内核」名单不生成)。
+			if !split && cr.DNSTag == "" {
+				continue
+			}
 			if !clientroutes.TerminalDNSRedirected(cr, tdo) {
 				continue
 			}
@@ -399,7 +416,7 @@ func BuildDNS(profile any, o DNSOptions) (DNSResult, error) {
 				matches = append(matches, m)
 			}
 		}
-		if admitInbound != "" {
+		if admitInbound != "" && split {
 			matches = append(matches, map[string]any{"inbound": []string{admitInbound}})
 		}
 		for _, m := range matches {
@@ -415,19 +432,29 @@ func BuildDNS(profile any, o DNSOptions) (DNSResult, error) {
 			servers = append(servers, e)
 		}
 		servers = append(servers, rewriteServers...)
-		servers = append(servers, localServers...)
+		// 511 split=false:域名指定上游的 server 紧跟重写、排在终端自定义 DNS 与 dns-local 之前
 		duRules := domainUpstreamRules(profile, dnsConf, o.SystemDNS, func(up upstream, tag string) {
 			for _, e := range dnsServerEntries(up, tag, "", profile, o.SystemDNS) {
 				servers = append(servers, e)
 			}
 		})
+		for _, cs := range o.ClientDNSServers {
+			servers = append(servers, cs)
+		}
+		if len(localRules) > 0 || len(terminalLocalRules) > 0 {
+			servers = append(servers, localServers...)
+			if len(localServers) == 0 {
+				servers = append(servers, map[string]any{"type": "local", "tag": "dns-local"})
+			}
+		}
 		only := map[string]any{"servers": servers, "final": "dns-direct", "strategy": strategy, "reverse_mapping": true}
-		if len(rewriteRules) > 0 || len(localRules) > 0 || len(duRules) > 0 || len(filterRules) > 0 || len(terminalCustomRules) > 0 {
+		if len(rewriteRules) > 0 || len(localRules) > 0 || len(terminalLocalRules) > 0 || len(duRules) > 0 || len(filterRules) > 0 || len(terminalCustomRules) > 0 {
 			rules := []any{}
 			rules = append(rules, rewriteRules...)
 			rules = append(rules, localRules...)
-			rules = append(rules, duRules...)
+			rules = append(rules, terminalLocalRules...)
 			rules = append(rules, filterRules...)
+			rules = append(rules, duRules...)
 			if len(terminalCustomRules) > 0 {
 				ruleOwners = append(ruleOwners, RuleOwner{From: len(rules), To: len(rules) + len(terminalCustomRules), Kind: "client", Index: 0, Name: ""})
 				rules = append(rules, terminalCustomRules...)
@@ -462,28 +489,27 @@ func BuildDNS(profile any, o DNSOptions) (DNSResult, error) {
 		appendEntries(up, extraTag("dns-direct", i), "")
 	}
 	servers = append(servers, rewriteServers...)
+	// 511 split=true:域名指定上游的 server 紧跟重写、排在代理侧解析器之前。
+	duRules := domainUpstreamRules(profile, dnsConf, o.SystemDNS, func(up upstream, tag string) {
+		appendEntries(up, tag, "")
+	})
 	appendEntries(proxyUp, ProxyResolverTag, proxyDetour(proxyUp))
 	for i, up := range proxyExtras {
 		appendEntries(up, extraTag(ProxyResolverTag, i), proxyDetour(up))
 	}
+	// 终端自定义 DNS(511 实测:紧跟代理侧解析器,在 FakeIP / dns-local 之前)
+	for _, cs := range o.ClientDNSServers {
+		servers = append(servers, cs)
+	}
 
-	// 规则顺序和连接侧(routing)对齐:DNS 重写 → 本地主机名 → 前置自定义分流 → 订阅 / 节点站点直连 → 终端分流 → 站点集 → 兜底。
-	// 域名指定上游:排在重写与本地主机名之后、其余分流之前(推断,见 domainupstream.go)。
-	duRules := domainUpstreamRules(profile, dnsConf, o.SystemDNS, func(up upstream, tag string) {
-		appendEntries(up, tag, "")
-	})
-
+	// 511 规则顺序:重写 → 本地主机名 / 终端本地 → HTTPS 空应答 → 域名过滤 → 域名指定上游 → 直连主机 / 加速域名 → 终端自定义 → 站点集 → 兜底。
 	rules := []any{}
 	rules = append(rules, rewriteRules...)
 	rules = append(rules, localRules...)
-	rules = append(rules, duRules...)
 	rules = append(rules, terminalLocalRules...)
 	rules = append(rules, httpsRRRule())
 	rules = append(rules, filterRules...)
-	if len(terminalCustomRules) > 0 {
-		ruleOwners = append(ruleOwners, RuleOwner{From: len(rules), To: len(rules) + len(terminalCustomRules), Kind: "client", Index: 0, Name: ""})
-		rules = append(rules, terminalCustomRules...)
-	}
+	rules = append(rules, duRules...)
 
 	own := func(kind string, index int, name string, body func()) {
 		from := len(rules)
@@ -670,12 +696,19 @@ func BuildDNS(profile any, o DNSOptions) (DNSResult, error) {
 			pushRaceOrPlain(plain(map[string]any{"domain": append([]string{}, ghfastDirectDomains...)}), "dns-direct", directExtras)
 		})
 	}
+	// 终端自定义 DNS(511 实测排在直连主机 / 订阅加速域名之后、站点集与终端分流之前)
+	if len(terminalCustomRules) > 0 {
+		ruleOwners = append(ruleOwners, RuleOwner{From: len(rules), To: len(rules) + len(terminalCustomRules), Kind: "client", Index: 0, Name: ""})
+		rules = append(rules, terminalCustomRules...)
+	}
 
 	// 终端分流:指定来源的终端,解析跟着它的出口是直连还是代理(直连给真实地址,代理给占位地址 / 交给代理侧解析器)。
 	// 「不进内核」的终端上面已经答过了,这里不再写。
 	clientFrom := len(rules)
 	for _, cr := range o.ClientRoutes {
-		if cr.Bypass || !answersPerTerminal(cr) {
+		// 配了自定义 DNS 的终端上面已经有专用规则(terminalCustomRules),511 实测不再生成
+		// 代理侧 / FakeIP / 直连解析规则。
+		if cr.Bypass || cr.DNSTag != "" || !answersPerTerminal(cr) {
 			continue
 		}
 		match := clientroutes.SourceMatch(cr)
@@ -704,6 +737,22 @@ func BuildDNS(profile any, o DNSOptions) (DNSResult, error) {
 	}
 	if len(rules) > clientFrom {
 		ruleOwners = append(ruleOwners, RuleOwner{From: clientFrom, To: len(rules), Kind: "client", Index: 0, Name: ""})
+	}
+
+	// 目标覆写(511 增量):域名型的覆写按站点集的 DNS 规则同一套走(挂该站点集的开关),排在站点集 DNS 规则之前
+	for _, ov := range conf.TargetOverrides {
+		policy, idx, ok := activePolicyByID(conf.ActivePolicies, ov.PolicyID)
+		if !ok {
+			continue
+		}
+		if _, isIP := ov.IPAddr(); isIP {
+			continue
+		}
+		flag, _ := flipFlags.Get(policy.Name)
+		pseudo := Policy{Domain: []string{ov.Target}}
+		own("policy", idx, policy.Name, func() {
+			pushFlipPair(policyDnsRule(pseudo, "", o.RuleLists), ProxyResolverTag, flag)
+		})
 	}
 
 	for index, policy := range conf.ActivePolicies {

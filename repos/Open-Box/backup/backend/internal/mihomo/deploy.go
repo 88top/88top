@@ -3,7 +3,6 @@ package mihomo
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -13,13 +12,13 @@ import (
 
 // 把装配结果落盘,并做语法校验(双内核 3e-5 的收尾部分)。
 //
-// 上游 di 只回内存里的对象,落盘在切换内核那段(`D=async({config,entry,failover,monitoring,configText,...})`)里做:
+// 上游 511 的落盘在部署/切换步骤里做:
 //   - `<etc>/mihomo.yaml` 写整份配置(0600);
 //   - `<etc>/mihomo-entry-bypass.nft` 写入口 nft(内容后面补一个换行),没有就删掉;
-//   - `<etc>/mihomo.inputs` 写一份快照 JSON(generatedAt / kernel / failover / monitoring /
-//     可选 warning / nodeDirectResolution / dnsFilter);
+//   - `<etc>/mihomo.inputs` 写 64 位小写十六进制输入指纹(无换行;算法见 inputs.go Fingerprint);
 //   - `<etc>/router-kernel` 写 `mihomo` 一个词;
 //   - OpenWrt 的 dnsmasq 模式再写 `<etc>/mihomo-dnsmasq`(内容 `dnsmasq`),否则删掉。
+//   warning / nodeDirectResolution / monitoring 等部署元数据属于 `<etc>/config.meta.json`,不写进 mihomo.inputs。
 //
 // 这些文件名与内容都按上游口径;真正的「切换 + 失败回滚 + 拉起服务」在第 5 步做,这里只负责把文件写对。
 
@@ -32,20 +31,76 @@ type ArtifactPaths struct {
 	DNSMasq      string
 }
 
-// ArtifactMeta 是 inputs 快照里除配置以外的字段。
+// ArtifactMeta 是落盘伴生文件要用到的口径(目前只有 OpenWrt 的 dnsmasq 模式标记)。
 type ArtifactMeta struct {
-	Kernel               string
-	Failover             json.RawMessage
-	Monitoring           json.RawMessage
-	Warning              string
-	NodeDirectResolution any
-	DNSFilterEnabled     bool
-	DNSFilterKey         string
-	DNSMasq              bool // OpenWrt 且档案 dns.mode 是 dnsmasq
-	GeneratedAt          time.Time
+	DNSMasq bool // OpenWrt 且档案 dns.mode 是 dnsmasq
+}
+
+// WriteInputs 把输入指纹写进 mihomo.inputs(0600,64 位小写 hex,无换行)。
+// 空指纹(测试里的最小假件)跳过写入,不覆盖已有文件。
+func WriteInputs(fs FS, path, fingerprint string) error {
+	if path == "" || fingerprint == "" {
+		return nil
+	}
+	return fs.WriteFile(path, []byte(fingerprint), 0o600)
+}
+
+// fsSnapshot 是单个文件在 FS 上的快照(恢复用)。
+type fsSnapshot struct {
+	path    string
+	data    []byte
+	existed bool
+}
+
+func captureFS(fs FS, paths ...string) []fsSnapshot {
+	out := make([]fsSnapshot, 0, len(paths))
+	seen := map[string]bool{}
+	for _, p := range paths {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if !fs.Exists(p) {
+			out = append(out, fsSnapshot{path: p})
+			continue
+		}
+		b, err := fs.ReadFile(p)
+		if err != nil {
+			out = append(out, fsSnapshot{path: p, existed: true, data: nil})
+			continue
+		}
+		out = append(out, fsSnapshot{path: p, existed: true, data: b})
+	}
+	return out
+}
+
+func restoreFS(fs FS, snaps []fsSnapshot) error {
+	var problems []string
+	for i := len(snaps) - 1; i >= 0; i-- {
+		s := snaps[i]
+		if s.path == "" {
+			continue
+		}
+		if !s.existed {
+			if fs.Exists(s.path) {
+				if err := fs.Remove(s.path); err != nil {
+					problems = append(problems, err.Error())
+				}
+			}
+			continue
+		}
+		if err := fs.WriteFile(s.path, s.data, 0o600); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // WriteArtifacts 把装配结果写成 mihomo.yaml 与几个伴生文件。空内容按上游的做法删除旧文件。
+// 任一文件写失败时把已写的文件全部恢复回原样(全有或全无),不留半套伴生文件。
 func WriteArtifacts(fs FS, paths ArtifactPaths, res *BuildResult, meta ArtifactMeta) error {
 	if res == nil || res.Config == nil {
 		return errors.New("mihomo: 没有装配结果可写")
@@ -54,51 +109,49 @@ func WriteArtifacts(fs FS, paths ArtifactPaths, res *BuildResult, meta ArtifactM
 	if err != nil {
 		return err
 	}
+	writeInputs := paths.Inputs != "" && res.Fingerprint != ""
+	allSnaps := captureFS(fs, paths.Config, paths.EntryBypass, paths.RouterKernel, paths.DNSMasq, paths.Inputs)
+	snapByPath := map[string]fsSnapshot{}
+	for _, s := range allSnaps {
+		snapByPath[s.path] = s
+	}
+	var written []string
+	abort := func(err error) error {
+		var snaps []fsSnapshot
+		for i := len(written) - 1; i >= 0; i-- {
+			if s, ok := snapByPath[written[i]]; ok {
+				snaps = append(snaps, s)
+			}
+		}
+		if rerr := restoreFS(fs, snaps); rerr != nil {
+			return fmt.Errorf("%w；恢复旧文件失败: %v", err, rerr)
+		}
+		return err
+	}
 	if err := fs.WriteFile(paths.Config, text, 0o600); err != nil {
-		return err
+		return abort(err)
 	}
+	written = append(written, paths.Config)
 	if err := writeOrRemove(fs, paths.EntryBypass, res.Entry, "\n"); err != nil {
-		return err
+		return abort(err)
 	}
+	written = append(written, paths.EntryBypass)
 	if err := writeOrRemove(fs, paths.RouterKernel, "mihomo", "\n"); err != nil {
-		return err
+		return abort(err)
 	}
+	written = append(written, paths.RouterKernel)
 	if paths.DNSMasq != "" {
 		if err := writeOrRemove(fs, paths.DNSMasq, map[bool]string{true: "dnsmasq", false: ""}[meta.DNSMasq], "\n"); err != nil {
-			return err
+			return abort(err)
+		}
+		written = append(written, paths.DNSMasq)
+	}
+	if writeInputs {
+		if err := WriteInputs(fs, paths.Inputs, res.Fingerprint); err != nil {
+			return abort(err)
 		}
 	}
-	if paths.Inputs == "" {
-		return nil
-	}
-	snap := NewOrdered()
-	at := meta.GeneratedAt
-	if at.IsZero() {
-		at = time.Now()
-	}
-	kernel := meta.Kernel
-	if kernel == "" {
-		kernel = "mihomo"
-	}
-	snap.Set("generatedAt", at.UTC().Format("2006-01-02T15:04:05.000Z"))
-	snap.Set("kernel", kernel)
-	snap.Set("failover", rawOrEmptyArray(meta.Failover))
-	snap.Set("monitoring", rawOrEmptyArray(meta.Monitoring))
-	if warning := joinWarnings(meta.Warning, res.Warnings); warning != "" {
-		snap.Set("warning", warning)
-	}
-	if meta.NodeDirectResolution != nil {
-		snap.Set("nodeDirectResolution", meta.NodeDirectResolution)
-	}
-	filter := NewOrdered()
-	filter.Set("enabled", meta.DNSFilterEnabled)
-	filter.Set("key", meta.DNSFilterKey)
-	snap.Set("dnsFilter", filter)
-	data, err := json.Marshal(snap)
-	if err != nil {
-		return err
-	}
-	return fs.WriteFile(paths.Inputs, data, 0o600)
+	return nil
 }
 
 func writeOrRemove(fs FS, path, text, suffix string) error {
@@ -112,13 +165,6 @@ func writeOrRemove(fs FS, path, text, suffix string) error {
 		return nil
 	}
 	return fs.WriteFile(path, []byte(text+suffix), 0o600)
-}
-
-func rawOrEmptyArray(raw json.RawMessage) any {
-	if len(raw) == 0 || string(raw) == "null" {
-		return []any{}
-	}
-	return raw
 }
 
 // CheckArgs 是 `mihomo -t` 的参数(-d 是工作目录,-f 是要检查的配置文件)。

@@ -6,6 +6,7 @@ import {
   isProxyCategoryEnabled,
   sortProxyCategoryGroups,
 } from '@/helper/proxyCategory'
+import { unlockPolicyMatchState } from '@/store/openboxPolicyState'
 import {
   getProxyProviderName,
   handlerProxySelect,
@@ -23,27 +24,22 @@ import { useI18n } from 'vue-i18n'
 import LatencyTag from './LatencyTag.vue'
 import ProxyCategorySection from './ProxyCategorySection.vue'
 import ProxyNodeCard from './ProxyNodeCard.vue'
-import ProxyNodeGrid from './ProxyNodeGrid.vue'
+import ProxyNodeList from './ProxyNodeList.vue'
 import ProxyPreview from './ProxyPreview.vue'
 
-const emit = defineEmits<{
-  select: [nodeName: string]
-}>()
+const emit = defineEmits<{ select: [nodeName: string] }>()
 
 const props = defineProps<{
   name: string
-  now: string
+  now?: string
   renderProxies: string[]
   renderAll?: boolean
+  unlockPolicyName?: string
+  balanceGroupName?: string
 }>()
 
 type ProviderSection =
-  | {
-      kind: 'provider'
-      key: string
-      title: string
-      proxies: string[]
-    }
+  | { kind: 'provider'; key: string; title: string; proxies: string[] }
   | {
       kind: 'category'
       key: string
@@ -58,49 +54,31 @@ const { t } = useI18n()
 const groupedProxies = computed(() => {
   const grouped: Record<string, string[]> = {}
   const providerKeys: string[] = []
-
   for (const proxy of props.renderProxies) {
     const providerName = getProxyProviderName(proxy)
-
     if (grouped[providerName]) {
       grouped[providerName].push(proxy)
       continue
     }
-
-    if (providerName === '') {
-      providerKeys.unshift('')
-    } else {
-      providerKeys.push(providerName)
-    }
-
+    if (providerName === '') providerKeys.unshift('')
+    else providerKeys.push(providerName)
     grouped[providerName] = [proxy]
   }
-
-  return providerKeys.map((providerName) => ({
-    providerName,
-    proxies: grouped[providerName],
-  }))
+  return providerKeys.map((providerName) => ({ providerName, proxies: grouped[providerName] }))
 })
 
 const flattenedSections = computed<ProviderSection[]>(() => {
   const sections: ProviderSection[] = []
-
   for (const { providerName, proxies } of groupedProxies.value) {
     if (!providerName) {
-      sections.push({
-        kind: 'provider',
-        key: 'provider:root',
-        title: '',
-        proxies,
-      })
+      sections.push({ kind: 'provider', key: 'provider:root', title: '', proxies })
       continue
     }
-
     const wildcard = providerProxyCategoryWildcardMap.value[providerName] ?? ''
     const providerAllProxies =
-      proxyProviederList.value.find((provider) => provider.name === providerName)?.proxies.map(
-        (node) => node.name,
-      ) ?? proxies
+      proxyProviederList.value
+        .find((provider) => provider.name === providerName)
+        ?.proxies.map((node) => node.name) ?? proxies
     const categoryEnabled =
       providerProxyCategoryFeatureEnabled.value &&
       isProxyCategoryEnabled(
@@ -108,7 +86,6 @@ const flattenedSections = computed<ProviderSection[]>(() => {
         wildcard,
         providerProxyCategoryEnabledMap.value[providerName] ?? false,
       )
-
     if (!categoryEnabled) {
       sections.push({
         kind: 'provider',
@@ -118,13 +95,11 @@ const flattenedSections = computed<ProviderSection[]>(() => {
       })
       continue
     }
-
     const categories = sortProxyCategoryGroups(
       buildProxyCategoryGroups(proxies, wildcard, t('other'), providerAllProxies),
       providerProxyCategoryOrderMap.value[getProxyCategoryOrderKey(providerName, wildcard)] ?? [],
     )
-
-    categories.forEach((category) => {
+    for (const category of categories) {
       sections.push({
         kind: 'category',
         key: `${providerName}::${category.name}`,
@@ -133,72 +108,46 @@ const flattenedSections = computed<ProviderSection[]>(() => {
         title: `${providerName} - ${category.name}`,
         proxies: category.proxies,
       })
-    })
+    }
   }
-
   return sections
 })
 
 const renderedSections = computed(() => {
-  if (props.renderAll) {
-    return flattenedSections.value
-  }
-
-  let displayCount = 0
-  const sections: ProviderSection[] = []
-
+  if (props.renderAll) return flattenedSections.value
+  let count = 0
+  const out: ProviderSection[] = []
   for (const section of flattenedSections.value) {
-    if (displayCount + section.proxies.length > props.renderProxies.length) {
-      sections.push({
+    if (count + section.proxies.length > props.renderProxies.length) {
+      out.push({
         ...section,
-        proxies: section.proxies.slice(0, props.renderProxies.length - displayCount),
+        proxies: section.proxies.slice(0, props.renderProxies.length - count),
       })
       break
     }
-
-    sections.push(section)
-    displayCount += section.proxies.length
+    out.push(section)
+    count += section.proxies.length
   }
-
-  return sections
+  return out
 })
 
 const sectionCollapseMap = ref<Record<string, boolean>>({})
-
-const getSectionCollapseKey = (section: ProviderSection) => {
-  if (section.kind === 'category') {
-    return getProxyCategoryCollapseKey(`${props.name}::${section.providerName}`, section.categoryName)
-  }
-
-  return `${props.name}::${section.key}`
-}
-
-const isSectionCollapsed = (section: ProviderSection) => {
-  if (section.title === '') {
-    return false
-  }
-
-  return sectionCollapseMap.value[getSectionCollapseKey(section)] ?? false
-}
-
+const getSectionCollapseKey = (section: ProviderSection) =>
+  section.kind === 'category'
+    ? getProxyCategoryCollapseKey(`${props.name}::${section.providerName}`, section.categoryName)
+    : `${props.name}::${section.key}`
+const isSectionCollapsed = (section: ProviderSection) =>
+  section.title === '' ? false : (sectionCollapseMap.value[getSectionCollapseKey(section)] ?? false)
 const toggleSectionCollapsed = (section: ProviderSection) => {
-  if (section.title === '') {
-    return
-  }
-
+  if (section.title === '') return
   const key = getSectionCollapseKey(section)
   sectionCollapseMap.value[key] = !isSectionCollapsed(section)
 }
-
 const sectionLatencyTestingMap = ref<Record<string, boolean>>({})
-
-const isSectionLatencyTesting = (section: ProviderSection) => {
-  return sectionLatencyTestingMap.value[section.key] ?? false
-}
-
+const isSectionLatencyTesting = (section: ProviderSection) =>
+  sectionLatencyTestingMap.value[section.key] ?? false
 const handleSectionLatencyTest = async (section: ProviderSection) => {
   if (section.title === '' || isSectionLatencyTesting(section)) return
-
   sectionLatencyTestingMap.value[section.key] = true
   try {
     await proxyNodesLatencyTest(props.name, section.proxies, {
@@ -209,7 +158,6 @@ const handleSectionLatencyTest = async (section: ProviderSection) => {
     sectionLatencyTestingMap.value[section.key] = false
   }
 }
-
 const selectProxy = (nodeName: string) => {
   emit('select', nodeName)
   handlerProxySelect(props.name, nodeName)
@@ -233,7 +181,7 @@ const selectProxy = (nodeName: string) => {
         <template #action>
           <div @click.stop>
             <LatencyTag
-              :class="'bg-base-200/50 hover:bg-base-200 z-10 cursor-pointer'"
+              class="bg-base-200/50 hover:bg-base-200 z-10 cursor-pointer"
               :loading="isSectionLatencyTesting(section)"
               @click.stop="handleSectionLatencyTest(section)"
             />
@@ -244,47 +192,61 @@ const selectProxy = (nodeName: string) => {
             :nodes="section.proxies"
             :now="now"
             :group-name="name"
+            :balance-group-name="balanceGroupName"
             :force-dots="true"
-            @nodeclick="selectProxy"
           />
         </template>
-        <ProxyNodeGrid>
-          <ProxyNodeCard
-            v-for="node in section.proxies"
-            :key="node"
-            :name="node"
-            :group-name="name"
-            :active="node === now"
-            @click.stop="selectProxy(node)"
-          />
-        </ProxyNodeGrid>
+        <ProxyNodeList
+          :nodes="section.proxies"
+          :member-count="renderProxies.length"
+          :selected="now"
+        >
+          <template #default="{ node, autoScroll }">
+            <ProxyNodeCard
+              :auto-scroll="autoScroll"
+              :name="node"
+              :group-name="name"
+              :balance-group-name="balanceGroupName"
+              :active="node === now"
+              :unlock-state="
+                unlockPolicyName ? unlockPolicyMatchState(unlockPolicyName, node) : null
+              "
+              @click.stop="selectProxy(node)"
+            />
+          </template>
+        </ProxyNodeList>
       </ProxyCategorySection>
+
       <section
         v-else-if="section.title === ''"
-        class="flex flex-col gap-3"
-        :class="index === renderedSections.length - 1 ? 'pb-0' : 'pb-3'"
+        class="flex flex-col"
+        :class="index === renderedSections.length - 1 ? 'pb-0' : 'pb-[var(--app-card-space)]'"
       >
         <div
           v-if="index > 0"
-          class="border-base-300/55 mb-1 border-t"
+          class="border-base-300/55 mb-[var(--app-card-space)] border-t"
         />
-        <p
-          v-if="section.title !== ''"
-          class="text-base-content min-w-0 flex-1 text-left text-base font-medium"
+        <ProxyNodeList
+          :nodes="section.proxies"
+          :member-count="renderProxies.length"
+          :selected="now"
         >
-          {{ section.title }}
-        </p>
-        <ProxyNodeGrid>
-          <ProxyNodeCard
-            v-for="node in section.proxies"
-            :key="node"
-            :name="node"
-            :group-name="name"
-            :active="node === now"
-            @click.stop="selectProxy(node)"
-          />
-        </ProxyNodeGrid>
+          <template #default="{ node, autoScroll }">
+            <ProxyNodeCard
+              :auto-scroll="autoScroll"
+              :name="node"
+              :group-name="name"
+              :balance-group-name="balanceGroupName"
+              :active="node === now"
+              :unlock-state="
+                unlockPolicyName ? unlockPolicyMatchState(unlockPolicyName, node) : null
+              "
+              @click.stop="selectProxy(node)"
+            />
+          </template>
+        </ProxyNodeList>
       </section>
+
       <ProxyCategorySection
         v-else
         :title="section.title"
@@ -296,7 +258,7 @@ const selectProxy = (nodeName: string) => {
         <template #action>
           <div @click.stop>
             <LatencyTag
-              :class="'bg-base-200/50 hover:bg-base-200 z-10 cursor-pointer'"
+              class="bg-base-200/50 hover:bg-base-200 z-10 cursor-pointer"
               :loading="isSectionLatencyTesting(section)"
               @click.stop="handleSectionLatencyTest(section)"
             />
@@ -307,20 +269,29 @@ const selectProxy = (nodeName: string) => {
             :nodes="section.proxies"
             :now="now"
             :group-name="name"
+            :balance-group-name="balanceGroupName"
             :force-dots="true"
-            @nodeclick="selectProxy"
           />
         </template>
-        <ProxyNodeGrid>
-          <ProxyNodeCard
-            v-for="node in section.proxies"
-            :key="node"
-            :name="node"
-            :group-name="name"
-            :active="node === now"
-            @click.stop="selectProxy(node)"
-          />
-        </ProxyNodeGrid>
+        <ProxyNodeList
+          :nodes="section.proxies"
+          :member-count="renderProxies.length"
+          :selected="now"
+        >
+          <template #default="{ node, autoScroll }">
+            <ProxyNodeCard
+              :auto-scroll="autoScroll"
+              :name="node"
+              :group-name="name"
+              :balance-group-name="balanceGroupName"
+              :active="node === now"
+              :unlock-state="
+                unlockPolicyName ? unlockPolicyMatchState(unlockPolicyName, node) : null
+              "
+              @click.stop="selectProxy(node)"
+            />
+          </template>
+        </ProxyNodeList>
       </ProxyCategorySection>
     </template>
   </div>

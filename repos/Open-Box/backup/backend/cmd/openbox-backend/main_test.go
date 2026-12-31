@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/system"
 )
@@ -94,9 +95,15 @@ func TestAppWiring(t *testing.T) {
 		t.Fatalf("dns/flush-cache GET: %d", code)
 	}
 
-	// 每日流量已装配:没有数据时月视图是空列表、占用是 0 天;后台采集器随 background 启动,没有内核时只是采样失败,不影响接口
-	if code, body := get(c, ts.URL+"/api/openbox/traffic/month"); code != 200 || !strings.Contains(body, `"days":[]`) || !strings.Contains(body, `"avgDays":0`) {
-		t.Fatalf("traffic/month: %d %s", code, body)
+	// 每日流量已装配:526 没有数据时也列出当月全部自然日,日均分母是截至今天的当月天数;后台采集器随 background 启动,没有内核时只是采样失败,不影响接口
+	mcode, mbody := get(c, ts.URL+"/api/openbox/traffic/month")
+	var monthResp struct {
+		Days    []struct{ Day string } `json:"days"`
+		AvgDays int                    `json:"avgDays"`
+	}
+	now := time.Now()
+	if err := json.Unmarshal([]byte(mbody), &monthResp); mcode != 200 || err != nil || len(monthResp.Days) != time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, now.Location()).Day() || monthResp.AvgDays != now.Day() {
+		t.Fatalf("traffic/month: %d %s", mcode, mbody)
 	}
 	if code, body := get(c, ts.URL+"/api/openbox/traffic/usage"); code != 200 || !strings.Contains(body, `"days":0`) {
 		t.Fatalf("traffic/usage: %d %s", code, body)
@@ -125,20 +132,21 @@ func TestAppWiring(t *testing.T) {
 		t.Fatalf("client-app/info POST: %v %v", err, resp)
 	}
 
-	// 备份导出 / 导入已装配。测试机上没有 openbox-core,节点组没法读 / 规范化:导出回 500、导入在「先整份校验」
-	// 这一步回 503,都带 openbox-core 的说明(而不是 404 / 501),导入什么都没写。
-	if code, body := get(c, ts.URL+"/api/openbox/backup?subscriptions=1"); code != 500 || !strings.Contains(body, "openbox-core") {
-		t.Fatalf("backup 导出: %d %s", code, body)
+	// 备份导出 / 导入已装配。核心随面板进程内链接(core/engine),不依赖测试机上有 openbox-core 二进制:
+	// 导出回 200 且是备份 JSON;把它原样导回应成功(而不是 404 / 501)。
+	code, exported := get(c, ts.URL+"/api/openbox/backup?subscriptions=1")
+	if code != 200 || !strings.Contains(exported, `"format":"open-box-backup"`) {
+		t.Fatalf("backup 导出: %d %.200s", code, exported)
 	}
 	resp, err = c.Post(ts.URL+"/api/openbox/backup/import?subscriptions=replace", "application/json",
-		strings.NewReader(`{"format":"open-box-backup","version":1,"profile":{},"groups":[]}`))
+		strings.NewReader(exported))
 	if err != nil {
 		t.Fatal(err)
 	}
 	imported, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 503 || !strings.Contains(string(imported), "openbox-core") {
-		t.Fatalf("backup 导入应装配好并因没有核心回 503: %d %s", resp.StatusCode, imported)
+	if resp.StatusCode != 200 {
+		t.Fatalf("backup 导入应成功: %d %.400s", resp.StatusCode, imported)
 	}
 
 	// 重启:密码保留,旧 Cookie 仍有效
@@ -213,14 +221,15 @@ func TestFreshInstallSeedsPanelDefaults(t *testing.T) {
 			keys = append(keys, k)
 		}
 	}
-	if len(keys) != 80 {
-		t.Fatalf("/api/storage 返回 %d 条默认设置(不含 access-*),应为 80 条", len(keys))
+	if len(keys) != 81 {
+		t.Fatalf("/api/storage 返回 %d 条默认设置(不含 access-*),应为 81 条", len(keys))
 	}
 	for k, want := range map[string]string{
-		"config/corner-radius":           "16",
-		"config/dashboard-transparent":   "75",
-		"config/blur-intensity":          "7",
-		"config/custom-background-image": "local-image-1788361724032",
+		"config/corner-radius":             "16",
+		"config/dashboard-transparent":     "75",
+		"config/blur-intensity":            "7",
+		"config/custom-background-enabled": "true",
+		"config/custom-background-image":   "local-image-1788361724032",
 	} {
 		if got := snap.Entries[k]; got != want {
 			t.Errorf("%s = %q,应为 %q", k, got, want)

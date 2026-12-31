@@ -24,10 +24,34 @@ export const effectiveSiteSetOrder = computed(() => {
   const picked = siteSetDisplayOrder.value.filter((name) => known.includes(name))
   return [...picked, ...known.filter((name) => !picked.includes(name))]
 })
+// 上次服务端确认过的显示顺序:保存失败时回滚到这里。加载档案时与界面顺序一起更新。
+let committedSiteSetDisplayOrder: string[] = []
+// 保存串行化:上一次请求结束后再发下一次;序号只让最新一次真正落盘,避免快速拖动时
+// 旧请求晚到覆盖新顺序,也避免失败请求把界面留在未保存的顺序上。
+let displayOrderSaveChain: Promise<void> = Promise.resolve()
+let displayOrderSaveSeq = 0
 export const saveSiteSetDisplayOrder = async (order: string[]) => {
+  const next = [...order]
+  const seq = ++displayOrderSaveSeq
   // 先改本地再落档案:拖完立刻按新顺序排,不等网络
-  siteSetDisplayOrder.value = [...order]
-  await saveProfile({ routing: { displayOrder: order } })
+  siteSetDisplayOrder.value = next
+  const op = displayOrderSaveChain.catch(() => {}).then(async () => {
+    if (seq !== displayOrderSaveSeq) return
+    try {
+      const profile = await saveProfile({ routing: { displayOrder: next } })
+      committedSiteSetDisplayOrder = Array.isArray(profile?.routing?.displayOrder)
+        ? profile.routing.displayOrder.filter((name): name is string => typeof name === 'string')
+        : next
+      if (seq === displayOrderSaveSeq) siteSetDisplayOrder.value = [...committedSiteSetDisplayOrder]
+    } catch (error) {
+      if (seq === displayOrderSaveSeq) {
+        siteSetDisplayOrder.value = [...committedSiteSetDisplayOrder]
+        throw error
+      }
+    }
+  })
+  displayOrderSaveChain = op.then(() => {}, () => {})
+  return op
 }
 // 站点集各自挑的图标(名字 → 图标代码):代理页策略卡片标题左边那个大图标就从这来。
 // 兜底「其他」固定彩色地球,和「分流与策略」里钉在最下面那条一致。
@@ -54,6 +78,10 @@ export const managedOutbounds = ref<OpenboxUserGroup[]>([])
 export const nodeProviders = ref<Map<string, string>>(new Map())
 // 链式代理节点 → 它的前置上游节点(路由链上用来标出「前置」那一层)
 export const nodeUpstreams = ref<Map<string, string>>(new Map())
+// 可选节点清单(订阅节点 + 链式代理节点),订阅代理出口等选择器用。
+export const availableNodes = ref<Array<{ name: string; subscription: string; subscriptionId?: string; chain?: boolean; upstream?: string; region?: string }>>([])
+// 节点组 / 可选节点清单是否已经成功拉取过;没拉到时不做「出口已删除」判断。
+export const nodeGroupsLoaded = ref(false)
 
 export const loadOpenboxNodeGroups = async () => {
   try {
@@ -65,6 +93,15 @@ export const loadOpenboxNodeGroups = async () => {
     nodeUpstreams.value = new Map(
       (payload.availableNodes || []).filter((n) => n.upstream).map((n) => [n.name, n.upstream as string]),
     )
+    availableNodes.value = (payload.availableNodes || []).map((n) => ({
+      name: n.name,
+      subscription: n.subscription || '',
+      ...(n.subscriptionId ? { subscriptionId: n.subscriptionId } : {}),
+      ...(n.chain ? { chain: true } : {}),
+      ...(n.upstream ? { upstream: n.upstream } : {}),
+      ...(n.region ? { region: n.region } : {}),
+    }))
+    nodeGroupsLoaded.value = true
   } catch {
     // 拉不到就保持原样:代理页照内核给的顺序显示,只是没有图标
   }
@@ -84,9 +121,11 @@ export const loadOpenboxSiteSets = async () => {
     const fallbackName = profile.routing.fallbackName?.trim() || FALLBACK_NAME
     siteSetNames.value = new Set([...names, fallbackName])
     siteSetOrder.value = [...names, fallbackName]
-    siteSetDisplayOrder.value = Array.isArray(profile.routing.displayOrder)
+    const displayOrder = Array.isArray(profile.routing.displayOrder)
       ? profile.routing.displayOrder.filter((name) => typeof name === 'string')
       : []
+    committedSiteSetDisplayOrder = [...displayOrder]
+    siteSetDisplayOrder.value = [...displayOrder]
     const icons = new Map<string, string>(policies.filter((p) => p.icon).map((p) => [p.name, p.icon as string]))
     icons.set(fallbackName, profile.routing.fallbackIcon?.trim() || 'globe:earth-meridians')
     siteSetIcons.value = icons

@@ -42,16 +42,24 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
 {
     int ret = 0;
     BOOL bFlush = pFrame->flags & LAV_FRAME_FLAG_FLUSH;
-    if (m_Decoder.IsInterlaced(FALSE) && m_settings.DeintMode != DeintMode_Disable &&
-        m_settings.SWDeintMode != SWDeintMode_None &&
-        ((bFlush && m_pFilterGraph) || pFrame->format == LAVPixFmt_YUV420 || pFrame->format == LAVPixFmt_YUV422 ||
-         pFrame->format == LAVPixFmt_NV12 || pFrame->format == LAVPixFmt_YUV422bX))
+    // An existing graph can always be flushed, even if new frames would no longer be filtered
+    if ((bFlush && m_pFilterGraph) ||
+        (m_Decoder.IsInterlaced(FALSE) && m_settings.DeintMode != DeintMode_Disable &&
+         m_settings.SWDeintMode != SWDeintMode_None &&
+         (pFrame->format == LAVPixFmt_YUV420 || pFrame->format == LAVPixFmt_YUV422 ||
+          pFrame->format == LAVPixFmt_NV12 || pFrame->format == LAVPixFmt_YUV422bX)))
     {
         AVPixelFormat ff_pixfmt = bFlush ? AV_PIX_FMT_NONE : getFFPixelFormatFromLAV(pFrame->format, pFrame->bpp);
 
-        if (!bFlush && (!m_pFilterGraph || pFrame->format != m_filterPixFmt || pFrame->width != m_filterWidth ||
-                        pFrame->height != m_filterHeight))
+        if (!bFlush && (!m_pFilterGraph || pFrame->format != m_filterPixFmt || pFrame->bpp != m_filterBpp ||
+                        pFrame->width != m_filterWidth || pFrame->height != m_filterHeight ||
+                        m_settings.SWDeintMode != m_filterDeintMode ||
+                        m_settings.SWDeintOutput != m_filterDeintOutput))
         {
+            // Deliver delayed frames with the old configuration before reconfiguring the graph.
+            if (m_pFilterGraph)
+                Filter(GetFlushFrame());
+
             DbgLog((LOG_TRACE, 10, L":Filter()(init) Initializing software deinterlacing filter..."));
             if (m_pFilterGraph)
             {
@@ -61,8 +69,11 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             }
 
             m_filterPixFmt = pFrame->format;
+            m_filterBpp = pFrame->bpp;
             m_filterWidth = pFrame->width;
             m_filterHeight = pFrame->height;
+            m_filterDeintMode = (LAVSWDeintModes)m_settings.SWDeintMode;
+            m_filterDeintOutput = (LAVDeintOutput)m_settings.SWDeintOutput;
 
             char args[512];
 
@@ -115,18 +126,18 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             inputs->pad_idx = 0;
             inputs->next = nullptr;
 
-            if (m_settings.SWDeintMode == SWDeintMode_YADIF)
+            if (m_filterDeintMode == SWDeintMode_YADIF)
                 _snprintf_s(args, sizeof(args), "yadif=mode=%s:parity=auto:deint=interlaced",
-                            (m_settings.SWDeintOutput == DeintOutput_FramePerField) ? "send_field" : "send_frame");
-            else if (m_settings.SWDeintMode == SWDeintMode_W3FDIF_Simple)
+                            (m_filterDeintOutput == DeintOutput_FramePerField) ? "send_field" : "send_frame");
+            else if (m_filterDeintMode == SWDeintMode_W3FDIF_Simple)
                 _snprintf_s(args, sizeof(args), "w3fdif=filter=simple:deint=interlaced:mode=%s:parity=auto",
-                            (m_settings.SWDeintOutput == DeintOutput_FramePerField) ? "field" : "frame");
-            else if (m_settings.SWDeintMode == SWDeintMode_W3FDIF_Complex)
+                            (m_filterDeintOutput == DeintOutput_FramePerField) ? "field" : "frame");
+            else if (m_filterDeintMode == SWDeintMode_W3FDIF_Complex)
                 _snprintf_s(args, sizeof(args), "w3fdif=filter=complex:deint=interlaced:mode=%s:parity=auto",
-                            (m_settings.SWDeintOutput == DeintOutput_FramePerField) ? "field" : "frame");
-            else if (m_settings.SWDeintMode == SWDeintMode_BWDIF)
+                            (m_filterDeintOutput == DeintOutput_FramePerField) ? "field" : "frame");
+            else if (m_filterDeintMode == SWDeintMode_BWDIF)
                 _snprintf_s(args, sizeof(args), "bwdif=mode=%s:parity=auto:deint=interlaced",
-                            (m_settings.SWDeintOutput == DeintOutput_FramePerField) ? "send_field" : "send_frame");
+                            (m_filterDeintOutput == DeintOutput_FramePerField) ? "send_field" : "send_frame");
             else
                 ASSERT(0);
 
@@ -202,22 +213,42 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
             m_FilterPrevFrame = *pFrame;
             memset(m_FilterPrevFrame.data, 0, sizeof(m_FilterPrevFrame.data));
             m_FilterPrevFrame.destruct = nullptr;
+            m_FilterPrevFrame.priv_data = nullptr;
+            // The side data remains owned by the original frame
+            m_FilterPrevFrame.side_data = nullptr;
+            m_FilterPrevFrame.side_data_count = 0;
         }
         else
         {
             if (!m_FilterPrevFrame.height) // if height is not set, the frame is most likely not valid
+            {
+                ReleaseFrame(&pFrame);
                 return S_OK;
+            }
             *pFrame = m_FilterPrevFrame;
         }
 
         if ((ret = av_buffersrc_write_frame(m_pFilterBufferSrc, in_frame)) < 0)
         {
+            DbgLog((LOG_TRACE, 10, L"::Filter(): Sending the frame to the filter failed with code %d", ret));
             av_frame_free(&in_frame);
+
+            // Flush frames have no image to deliver
+            if (bFlush)
+            {
+                ReleaseFrame(&pFrame);
+                return E_FAIL;
+            }
+
+            // A reference-counted pFrame is owned by in_frame, and was released with it
+            if (refcountedFrame)
+                return E_FAIL;
+
             goto deliver;
         }
 
-        BOOL bFramePerField =
-            (m_settings.SWDeintMode != SWDeintMode_None && m_settings.SWDeintOutput == DeintOutput_FramePerField);
+        // Use the output mode of the graph, the settings may have changed since it was created
+        BOOL bFramePerField = (m_filterDeintOutput == DeintOutput_FramePerField);
 
         AVFrame *out_frame = av_frame_alloc();
         HRESULT hrDeliver = S_OK;
@@ -269,7 +300,8 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
 
             hrDeliver = DeliverToRenderer(outFrame);
         }
-        if (!refcountedFrame)
+        // Flush frames are not retained by an input AVFrame.
+        if (bFlush || !refcountedFrame)
             ReleaseFrame(&pFrame);
         av_frame_free(&in_frame);
         av_frame_free(&out_frame);
@@ -289,6 +321,10 @@ HRESULT CLAVVideo::Filter(LAVFrame *pFrame)
     }
     else
     {
+        // This frame is not filtered, deliver any delayed frames before it and close the graph
+        if (m_pFilterGraph)
+            Filter(GetFlushFrame());
+
         m_filterPixFmt = LAVPixFmt_None;
     deliver:
         return DeliverToRenderer(pFrame);

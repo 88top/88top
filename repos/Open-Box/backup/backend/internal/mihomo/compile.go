@@ -244,6 +244,11 @@ type RulesInput struct {
 	DirectDomains  any
 	DirectCIDRs    any
 	TerminalRoutes any
+	// LocalSubnets 是本机局域网网段;core 据此计算策略/目标覆写私网段要从 GEOIP,lan 直连规则里排除的部分,
+	// 并保护本机 LAN/TUN/回环/链路本地/组播。
+	LocalSubnets []string
+	// SubscriptionProxyRoutes 是订阅代理出口(512):关闭直连的订阅官网/订阅链接域名走指定出口。
+	SubscriptionProxyRoutes []SubscriptionProxyRoute
 }
 
 // RulesModel 是 mihomoTargetRules 的返回:规则文本和各段的起点下标(分段见 core/internal/routing/mihomo_rules.go)。
@@ -348,9 +353,11 @@ func (c *Compiler) TargetRules(ctx context.Context, in RulesInput, baseKey strin
 		"directDomains": in.DirectDomains, "directCIDRs": in.DirectCIDRs, "terminalRoutes": in.TerminalRoutes,
 		"sections": true,
 	}
+	body["localSubnets"] = in.LocalSubnets
+	body["subscriptionProxyRoutes"] = in.SubscriptionProxyRoutes
 	var key string
 	if baseKey != "" {
-		key = digest([]byte(baseKey), canonical([]any{in.Providers, in.RuleLists, in.DirectCIDRs, in.TerminalRoutes}))
+		key = digest([]byte(baseKey), canonical([]any{in.Providers, in.RuleLists, in.DirectCIDRs, in.TerminalRoutes, in.LocalSubnets, in.SubscriptionProxyRoutes}))
 	} else {
 		key = digest(canonical(body))
 	}

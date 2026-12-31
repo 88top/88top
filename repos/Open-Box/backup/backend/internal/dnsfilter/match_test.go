@@ -52,9 +52,9 @@ func TestMatcherSemantics(t *testing.T) {
 		{"ok.ads.com", false, ""},   // 名单里的普通放行
 		{"mine.ads.com", false, ""}, // 用户放行(精确)
 		{"www.mine.ads.com", true, "ListA"},
-		{"a.trusted.org", false, ""}, // 用户放行(泛域名)
-		{"trusted.org", false, ""},
-		{"imp.org", true, "ListA"}, // $important 的拦截不被普通放行(B 里的 @@)排除
+		{"a.trusted.org", false, ""},   // 用户放行(泛域名)
+		{"trusted.org", true, "ListB"}, // *.trusted.org 只放行子域,根域仍被 ListB 普通拦截
+		{"imp.org", true, "ListA"},     // $important 的拦截不被普通放行(B 里的 @@)排除
 		{"disabled.example", false, ""},
 		{"unlisted.io", true, "ListB"},
 		{"", false, ""},
@@ -86,10 +86,19 @@ func TestServiceClassify(t *testing.T) {
 	if b, _ := sv.Classify("ads.example.com"); b {
 		t.Fatal("还没应用过,不该标被拦截")
 	}
-	set(true, "||example.com^\n")
+	set(true, "||example.com^\n||only4.test^$dnstype=AAAA\n")
 	sv.mc.invalidate() // 真实流程里 apply 成功后会做这一步
 	if b, l := sv.Classify("ads.example.com"); !b || l != "AdList" {
 		t.Fatalf("应用后应命中: %v %q", b, l)
+	}
+	if b, _ := sv.Classify("only4.test"); b {
+		t.Error("不知道查询类型时带 dnstype 条件的规则不应参与")
+	}
+	if b, _ := sv.ClassifyQuery("only4.test", "A"); b {
+		t.Error("A 查询不应命中 $dnstype=AAAA 规则")
+	}
+	if b, l := sv.ClassifyQuery("only4.test", "AAAA"); !b || l != "AdList" {
+		t.Errorf("AAAA 查询应命中: %v %q", b, l)
 	}
 	// 30 秒内不重建:改了缓存文件也不变;过了 TTL 才重新读
 	set(true, "||other.org^\n")
@@ -153,4 +162,45 @@ func newMatchService(t *testing.T, dir string) (*Service, func(enabled bool, bod
 	// 一开始什么都没应用
 	prof.p = map[string]any{"dns": map[string]any{"filter": map[string]any{"enabled": true}}}
 	return sv, set
+}
+
+func TestMatcherConditionalRules(t *testing.T) {
+	s := Settings{Enabled: true, Lists: []List{{ID: "a", Name: "Cond", Enabled: true}}}
+	body := "||types.example^$dnstype=A\n||notype.example^$dnstype=~AAAA\n" +
+		"||deny.example^$denyallow=ok.deny.example|safe.deny.example\n" +
+		"||wild*.example^\n||imp.example^$important\n"
+	m := NewMatcher(s, map[string]*Parsed{"a": parseOf(t, body)})
+	if b, _ := m.Check("types.example"); b {
+		t.Error("查询类型未知时 dnstype=A 的规则不参与判断")
+	}
+	if b, _ := m.CheckQuery("types.example", "A"); !b {
+		t.Error("A 查询应命中 dnstype=A")
+	}
+	if b, _ := m.CheckQuery("types.example", "AAAA"); b {
+		t.Error("AAAA 查询不应命中 dnstype=A")
+	}
+	if b, _ := m.CheckQuery("types.example", "a"); !b {
+		t.Error("查询类型应不区分大小写")
+	}
+	if b, _ := m.Check("deny.example"); !b {
+		t.Error("deny.example 应被拦")
+	}
+	for _, d := range []string{"ok.deny.example", "x.ok.deny.example", "safe.deny.example"} {
+		if b, _ := m.Check(d); b {
+			t.Errorf("%s 命中 denyallow 不应被拦", d)
+		}
+	}
+	if b, _ := m.Check("wildx.example"); !b {
+		t.Error("通配符规则应命中 wildx.example")
+	}
+	if b, l := m.Check("imp.example"); !b || l != "Cond" {
+		t.Errorf("important 规则应命中: %v %q", b, l)
+	}
+	// CheckQuery 与 dnstype=~AAAA:AAAA 不命中,A/空命中(?空时 CheckQuery 传空表示未知,不参与)
+	if b, _ := m.CheckQuery("notype.example", "AAAA"); b {
+		t.Error("~AAAA 取反应排除 AAAA")
+	}
+	if b, _ := m.CheckQuery("notype.example", "A"); !b {
+		t.Error("~AAAA 应命中 A")
+	}
 }

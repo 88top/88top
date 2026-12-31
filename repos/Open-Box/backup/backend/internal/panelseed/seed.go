@@ -130,7 +130,8 @@ func Seed(st *store.Store) (int, error) {
 }
 
 // RepairKey 是「补一次默认背景」的标记(与上游 openbox/repair/* 同一套命名)。
-const RepairKey = "openbox/repair/panel-defaults-20261209"
+// 20261228 这一轮补上默认背景开关:旧安装如果仍是无图+空地址,只补这一次。
+const RepairKey = "openbox/repair/panel-defaults-20261228"
 
 // 前端 store/settings.ts 的出厂值:只在用户没动过(还是这两个数)时才改。
 const (
@@ -163,10 +164,14 @@ func Repair(st *store.Store) (bool, error) {
 		return st.PutSettingRaw(RepairKey, time.Now().UTC().Format(time.RFC3339))
 	}
 	// 已经有图或有地址:不是这次要修的形态
-	if _, hasImage, _ := st.SettingRaw(BackgroundKey); hasImage {
+	if _, hasImage, err := st.SettingRaw(BackgroundKey); err != nil {
+		return false, fmt.Errorf("panelseed: 读取背景图失败: %w", err)
+	} else if hasImage {
 		return false, mark()
 	}
-	if url, ok, _ := st.SettingRaw("config/custom-background-image"); ok && strings.TrimSpace(url) != "" {
+	if url, ok, err := st.SettingRaw("config/custom-background-image"); err != nil {
+		return false, fmt.Errorf("panelseed: 读取背景地址失败: %w", err)
+	} else if ok && strings.TrimSpace(url) != "" {
 		return false, mark()
 	}
 	if img == "" {
@@ -180,14 +185,23 @@ func Repair(st *store.Store) (bool, error) {
 			return false, fmt.Errorf("panelseed: 写默认背景地址失败: %w", err)
 		}
 	}
-	if v, ok, _ := st.SettingRaw("config/dashboard-transparent"); ok && v == frontendTransparent {
+	if v := strings.TrimSpace(e["config/custom-background-enabled"]); v != "" {
+		if err := st.PutSettingRaw("config/custom-background-enabled", v); err != nil {
+			return false, fmt.Errorf("panelseed: 写默认背景开关失败: %w", err)
+		}
+	}
+	if v, ok, err := st.SettingRaw("config/dashboard-transparent"); err != nil {
+		return false, fmt.Errorf("panelseed: 读取透明度设置失败: %w", err)
+	} else if ok && v == frontendTransparent {
 		if want, ok := e["config/dashboard-transparent"]; ok {
 			if err := st.PutSettingRaw("config/dashboard-transparent", want); err != nil {
 				return false, err
 			}
 		}
 	}
-	if v, ok, _ := st.SettingRaw("config/blur-intensity"); ok && v == frontendBlur {
+	if v, ok, err := st.SettingRaw("config/blur-intensity"); err != nil {
+		return false, fmt.Errorf("panelseed: 读取模糊设置失败: %w", err)
+	} else if ok && v == frontendBlur {
 		if want, ok := e["config/blur-intensity"]; ok {
 			if err := st.PutSettingRaw("config/blur-intensity", want); err != nil {
 				return false, err

@@ -73,7 +73,7 @@ type Deployer struct {
 	Build Builder
 	FS    FS
 	Paths ArtifactPaths
-	Meta  ArtifactMeta // Kernel 留空时补 "mihomo"
+	Meta  ArtifactMeta // 伴生文件口径(目前只有 DNSMasq)
 	// DNSMode 读档案此刻的 dns.mode;给了就按它决定 Meta.DNSMasq(每次部署都读,改了模式不用重启后端)。
 	DNSMode func(ctx context.Context) string
 	Mihomo  string // mihomo 可执行文件(-t 校验与健康检查都用它)
@@ -96,8 +96,18 @@ type Deployer struct {
 	Firewall   func(ctx context.Context, tunDevice string) error
 	Precheck   func(ctx context.Context) error
 	Rollback   func(ctx context.Context) (summary string, ok bool)
-	// SaveSelections 非 nil:部署成功后存下这次装配出的选中项。
+	// SnapshotDNS 在改 DNS 接管之前捕获当前接管现场,返回恢复闭包;启动失败恢复原内核时
+	// 用它把 dnsmasq 的接管形态也恢复回部署前(而不是留在新配置接管的状态)。
+	SnapshotDNS func(ctx context.Context) (func(context.Context) error, error)
+	// ExtraFiles 是部署过程中会被一并改写的伴随文件(config.meta.json、firewall-startup.conf 等),
+	// 恢复原内核时和入口/router-kernel/dnsmasq 标记一起恢复。
+	ExtraFiles []string
+	// SaveSelections 非 nil:部署成功后存下这次装配出的选中项(旧接口,CommitSelections 为空时用)。
 	SaveSelections func(map[string]any) error
+	// SnapshotSelections / CommitSelections 是选择快照的事务提交(推荐):
+	// 生成之前读基线快照,部署成功后把这次实际生效的选择原子提交入库;失败/回滚不提交。
+	SnapshotSelections func() (snapshot map[string]any, pending map[string]any, err error)
+	CommitSelections   func(ctx context.Context, base, applied map[string]any) error
 	// Track 记录「这份配置是用哪些输入生成的」(与 sing-box 那条同义)。
 	// 之前 mihomo 这条完全没有它,于是在 mihomo 内核下部署成功后 pendingRestart 永远清不掉
 	// ——真机 2026-11-26:改 testUrl 后 pending:true,部署成功仍 pending:true(reasons:[nodes])。
@@ -202,6 +212,16 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	// 2. 取指纹 → 生成 → 先在临时路径落盘 → mihomo -t 校验。到这里都没碰正式配置。
 	// 指纹必须在生成之前取:生成过程中会顺带刷新规则集等输入,事后再取就和这份配置对不上了。
 	fp := d.snapshot(ctx)
+	baseSel := map[string]any{}
+	if d.CommitSelections != nil && d.SnapshotSelections != nil {
+		base, _, serr := d.SnapshotSelections()
+		if serr != nil {
+			return mihomoFail(MihomoStageError, "读取选中项失败,未应用:"+serr.Error(), nil)
+		}
+		if base != nil {
+			baseSel = base
+		}
+	}
 	res, err := d.Build.BuildMihomo(ctx)
 	if err != nil {
 		return mihomoFail(MihomoStageValidate, "生成配置失败:"+err.Error(), nil)
@@ -265,14 +285,22 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 			return mihomoFail(MihomoStageError, "备份旧配置失败,未应用:"+err.Error(), nil)
 		}
 	}
-	meta := d.artifactMeta(actx, res)
-	meta.Warning = warning
-	if err := WriteArtifacts(d.fs(), d.Paths, res, meta); err != nil {
-		// 写失败时尽量把旧配置放回去(WriteArtifacts 是逐个文件写的,可能写了一半)
-		if hadPrev {
-			_ = store.WriteFileAtomic(d.Paths.Config, prev, 0o600)
-		}
+	meta := d.artifactMeta(actx)
+	// 原样保存这次会动到的伴生文件与伴随文件:启动失败要恢复「原内核 + 原入口 + 原 DNS/防火墙」时用。
+	undo := &deployUndo{
+		artifacts: captureFS(d.fs(), d.Paths.EntryBypass, d.Paths.RouterKernel, d.Paths.DNSMasq),
+		extra:     store.CaptureFiles(d.ExtraFiles...),
+	}
+	if hadPrev {
+		undo.artifacts = append(undo.artifacts, captureFS(d.fs(), d.Paths.Config)...)
+	}
+	if err := d.writeArtifacts(res, meta); err != nil {
 		return mihomoFail(MihomoStageError, "写入新配置失败,未应用:"+err.Error(), nil)
+	}
+	if d.SnapshotDNS != nil {
+		if restore, serr := d.SnapshotDNS(actx); serr == nil {
+			undo.dnsRestore = restore
+		}
 	}
 
 	// 3b. DNS 接管(上游第 5 步:写盘之后、重启之前)。失败就回直连。
@@ -337,10 +365,10 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		if tunErr != "" && !tunRetried && tunRetryableRe.MatchString(tunErr) {
 			tunRetried = true
 			if _, serr := d.Service.Do(actx, d.ServiceName, "stop"); serr != nil {
-				return d.restoreKernel(actx, prev, hadPrev, reason)
+				return d.restoreKernel(actx, prev, hadPrev, reason, undo)
 			}
 			if !sleepCtx(actx, 1500*time.Millisecond) {
-				return d.restoreKernel(actx, prev, hadPrev, reason)
+				return d.restoreKernel(actx, prev, hadPrev, reason, undo)
 			}
 			action = "restart"
 			continue
@@ -351,13 +379,12 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 			if derr == nil {
 				res = nb
 				warning = w
-				meta = d.artifactMeta(actx, res)
-				meta.Warning = warning
-				if werr := WriteArtifacts(d.fs(), d.Paths, res, meta); werr != nil {
-					return d.restoreKernel(actx, prev, hadPrev, reason)
+				meta = d.artifactMeta(actx)
+				if werr := d.writeArtifacts(res, meta); werr != nil {
+					return d.restoreKernel(actx, prev, hadPrev, reason, undo)
 				}
 				if _, serr := d.Service.Do(actx, d.ServiceName, "stop"); serr != nil {
-					return d.restoreKernel(actx, prev, hadPrev, reason)
+					return d.restoreKernel(actx, prev, hadPrev, reason, undo)
 				}
 				action = "restart"
 				continue
@@ -366,12 +393,12 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 		fatal := d.lastFatal(actx, mark, false)
 		if wait, again := retry.next(fatal); again {
 			if !sleepCtx(actx, wait) {
-				return d.restoreKernel(actx, prev, hadPrev, reason)
+				return d.restoreKernel(actx, prev, hadPrev, reason, undo)
 			}
 			action = "restart"
 			continue
 		}
-		return d.restoreKernel(actx, prev, hadPrev, reason)
+		return d.restoreKernel(actx, prev, hadPrev, reason, undo)
 	}
 
 	note := ""
@@ -380,7 +407,24 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	if _, eerr := d.Service.Do(actx, d.ServiceName, "enable"); eerr != nil {
 		note = "已运行,但设置开机自启失败:" + eerr.Error()
 	}
-	if d.SaveSelections != nil {
+	if err := WriteInputs(d.fs(), d.Paths.Inputs, res.Fingerprint); err != nil {
+		m := "写入输入指纹失败:" + err.Error()
+		if note == "" {
+			note = m
+		} else {
+			note += ";" + m
+		}
+	}
+	if d.CommitSelections != nil {
+		if err := d.CommitSelections(actx, baseSel, res.SelectionsAny()); err != nil {
+			msg := "选中项没保存成功:" + err.Error()
+			if note == "" {
+				note = msg
+			} else {
+				note += ";" + msg
+			}
+		}
+	} else if d.SaveSelections != nil {
 		if err := d.SaveSelections(res.SelectionsAny()); err != nil {
 			msg := "选中项没保存成功:" + err.Error()
 			if note == "" {
@@ -417,7 +461,7 @@ func (d *Deployer) Deploy(ctx context.Context) DeployResult {
 	// 511 的 mihomo 路径没有「确认在跑之后继续盯」的后台盯防(实测 1/2/8/20/50 秒崩都不回收),
 	// 所以这里不交出 Watch;晚崩交给面板的内核看门狗(internal/kernelwatchdog)按 511 的口径处理。
 	return DeployResult{OK: true, Stage: MihomoStageRunning,
-		Message: note, Warning: warning, BadTags: []string{}, Kernel: "mihomo"}
+		Message: note, Warning: joinWarnings(warning, res.Warnings), BadTags: []string{}, Kernel: "mihomo"}
 }
 
 // 511 的两条失败原因(逐字):进程没起来 / 控制接口没答话。
@@ -483,14 +527,28 @@ func (d *Deployer) waitController(ctx context.Context, addr, secret string) erro
 	}
 }
 
-// restoreKernel 起不来时恢复原内核设置:写回上一份配置并重启,再确认它真的起来了。
+// deployUndo 是部署前原内核现场的快照:启动失败恢复原内核时把伴生文件、伴随文件和 DNS 接管一起还原。
+type deployUndo struct {
+	artifacts  []fsSnapshot
+	extra      []store.FileSnapshot
+	dnsRestore func(context.Context) error
+}
+
+// restoreKernel 起不来时恢复原内核设置:写回上一份配置、入口、router-kernel、dnsmasq 标记与伴随文件,
+// 重启并确认原内核起来后,再把 DNS 接管恢复成部署前的样子。
 // 提示按 511 的口径拼:<原因>,<恢复结果>;恢复本身没成功要如实说,免得界面报「已恢复」而内核其实没跑。
-func (d *Deployer) restoreKernel(ctx context.Context, prev []byte, hadPrev bool, reason string) DeployResult {
+func (d *Deployer) restoreKernel(ctx context.Context, prev []byte, hadPrev bool, reason string, undo *deployUndo) DeployResult {
 	outcome := "已恢复原内核设置"
-	if hadPrev {
+	if undo != nil {
+		if err := restoreFS(d.fs(), undo.artifacts); err != nil {
+			return DeployResult{Stage: MihomoStageStart, Message: reason + "，恢复原内核失败：" + err.Error(), BadTags: []string{}}
+		}
+		if err := store.RestoreFiles(undo.extra); err != nil {
+			return DeployResult{Stage: MihomoStageStart, Message: reason + "，恢复原内核失败：" + err.Error(), BadTags: []string{}}
+		}
+	} else if hadPrev {
 		if err := store.WriteFileAtomic(d.Paths.Config, prev, 0o600); err != nil {
-			outcome = "恢复原内核失败：" + err.Error()
-			return DeployResult{Stage: MihomoStageStart, Message: reason + "，" + outcome, BadTags: []string{}}
+			return DeployResult{Stage: MihomoStageStart, Message: reason + "，恢复原内核失败：" + err.Error(), BadTags: []string{}}
 		}
 	}
 	if res, err := d.Service.Do(ctx, d.ServiceName, "restart"); err != nil || !res.OK {
@@ -499,25 +557,18 @@ func (d *Deployer) restoreKernel(ctx context.Context, prev []byte, hadPrev bool,
 	}
 	if why := d.startFailureReason(ctx); why != "" {
 		outcome = "恢复原内核失败：" + why
+	} else if undo != nil && undo.dnsRestore != nil {
+		if derr := undo.dnsRestore(ctx); derr != nil {
+			outcome = "恢复原内核失败：恢复 DNS 接管失败: " + derr.Error()
+		}
 	}
 	return DeployResult{Stage: MihomoStageStart, Message: reason + "，" + outcome, BadTags: []string{}}
 }
 
-// artifactMeta 是落盘用的 inputs 快照字段:内核名、生成时间、这条流程要知道的 dnsmasq 口径。
+// artifactMeta 是落盘伴生文件的口径:目前只需要知道是不是 OpenWrt 的 dnsmasq 模式。
 // 正常部署与 auto_redirect 降级后的重新落盘共用一份算法,免得两处各写一遍还对不上。
-func (d *Deployer) artifactMeta(ctx context.Context, res *BuildResult) ArtifactMeta {
+func (d *Deployer) artifactMeta(ctx context.Context) ArtifactMeta {
 	meta := d.Meta
-	if meta.Kernel == "" {
-		meta.Kernel = "mihomo"
-	}
-	if meta.GeneratedAt.IsZero() {
-		meta.GeneratedAt = time.Now()
-	}
-	if res != nil {
-		meta.Failover = res.Failover
-		meta.Monitoring = res.Monitoring
-		meta.NodeDirectResolution = res.NodeDirectResolution
-	}
 	if d.DNSMode != nil {
 		meta.DNSMasq = d.DNSMode(ctx) == "dnsmasq"
 	}
@@ -525,6 +576,14 @@ func (d *Deployer) artifactMeta(ctx context.Context, res *BuildResult) ArtifactM
 		meta.DNSMasq = d.Platform == "openwrt"
 	}
 	return meta
+}
+
+// writeArtifacts 先写配置/入口/内核标记,不写 mihomo.inputs:511 是内核启动成功后才写输入指纹,
+// 失败/取消/回滚时旧指纹文件必须原样留着,否则会误判「配置已应用」。
+func (d *Deployer) writeArtifacts(res *BuildResult, meta ArtifactMeta) error {
+	paths := d.Paths
+	paths.Inputs = ""
+	return WriteArtifacts(d.fs(), paths, res, meta)
 }
 
 // waitHealthy 等到「服务在跑 + 控制接口答话 + 稳定一小会儿仍然如此」。

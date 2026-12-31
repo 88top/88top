@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/dnsfilter"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodeport"
 )
 
@@ -55,6 +57,15 @@ const (
 	defaultBootstrap = "1.1.1.1"
 )
 
+// NoNftEntryReason 是纯 TUN(没有 nft 重定向)时入口模式固定的原因文案(上游 In)。
+const NoNftEntryReason = "没有 nft 重定向(纯 tun),入口名单不能在线换,只用黑名单"
+
+// DirectBypassOffReason 是「直连不进内核」关掉时的原因文案(上游 engine/core 同一条)。
+const DirectBypassOffReason = "后端设置里关掉了「直连不进内核」:所有流量都进内核,入口不放行"
+
+// MihomoEntryNftReason 是 mihomo 白名单入口改用入口 nft 排除集合时的固定原因文案(上游 526)。
+const MihomoEntryNftReason = "Mihomo 使用入口 nft 排除集合按来源放行直连地址"
+
 // defaultTunDNS 是 TUN 的 DNS 地址(上游 Qa)。
 var defaultTunDNS = TunDNS{V4: "198.18.0.2", V6: "fdfe:dcba:9876::2"}
 
@@ -79,6 +90,7 @@ type BuildInput struct {
 	ChainNodes     []any            // 链式节点(上游 et(profile))
 	ClientBindings any              // 上游 r.clientBindings(现在 core 不产出 ipv6Only 行,留位)
 	LanIfaces      []string         // 局域网口(入口 nft 用;调用方读好传进来)
+	LocalSubnets   []string         // 本机局域网网段(526:策略 ipCidr 挖 GEOIP,lan 时保护它们)
 
 	// 已部署配置里的 rule-providers(tag → 条目):能复用就不再转换规则集。
 	DeployedProviders     map[string]Provider
@@ -87,6 +99,9 @@ type BuildInput struct {
 	DeployedBypass *DeployedBypass
 	// BaseCacheKey 是上游的 baseCacheKey(非空时组与规则的缓存键以它打底)。
 	BaseCacheKey string
+	// UnlockTokens 是解锁账本里每个节点 tag 已解锁的平台列表(tag → [platform id])。
+	// 带 unlockFilter 的目标分流据此生成 __uf: 派生组;nil 时按 0 个匹配处理(严格 __uf:block)。
+	UnlockTokens map[string][]string
 }
 
 // BuildDeps 是装配要的外部能力。
@@ -128,6 +143,12 @@ type BuildResult struct {
 	Selections map[string]string
 	// Warnings 是装配时「跳过了什么」的说明(不让内核起不来,但也不能让用户以为全部生效)。
 	Warnings []string
+	// Fingerprint 是这次装配输入对应的 mihomo.inputs 64 位输入指纹(对齐 511 kernel.MihomoInputsFingerprint)。
+	Fingerprint string
+	// UnlockDerived / PolicyUnlockBindings / UnlockEffectiveHash 写进 config.meta.json 的解锁元数据。
+	UnlockDerived        map[string]any
+	PolicyUnlockBindings map[string]any
+	UnlockEffectiveHash  string
 	// Nodes / Subscriptions 是这次装配用到的节点与订阅:校验失败时 DescribeConfigError 用它们把
 	// 内核的编号报错说成「节点「X」，订阅「Y」，原名「Z」」(与 singbox.Built 的同名字段同义)。
 	Nodes         []map[string]any `json:"-"`
@@ -194,10 +215,22 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 
 	// 节点的「节点 DNS」:域名节点补一条 openbox-node-dns。
 	proxies := withNodeDNS(model.Proxies, in.Nodes, in.Subscriptions)
-	proxyHosts := proxyServerHosts(proxies)
+	directHostsEnabled := true
+	if v, ok := profile["directForNodes"].(bool); ok && !v {
+		directHostsEnabled = false
+	}
+	directHosts := Hosts{Domains: []string{}, CIDRs: []string{}}
+	if directHostsEnabled {
+		directHosts = HostsOf(in.Nodes, in.Subscriptions)
+	}
+	proxyHosts := dnsProxyHosts(proxies, directHosts.Domains, directHostsEnabled)
 
 	directTag := targetOf(model, "direct", "DIRECT")
 	blockTag := targetOf(model, "block", "REJECT")
+
+	// 目标分流解锁筛选(v0.1.514):在生成规则之前改写 model.Targets 并追加 __uf: 派生组,
+	// 策略名对应的规则/终端/目标覆写全部改指派生组;无匹配节点时派生组指向 __uf:block。
+	_, unlockDerived, policyUnlockBindings, unlockEffectiveHash := applyUnlockRoutingMihomoWithMeta(model, proxies, in.Groups, profile, in.UnlockTokens, in.Selections, blockTag)
 
 	dnsMode := nestedString(profile, "dns", "mode")
 	if dnsMode == "" {
@@ -222,6 +255,19 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 
 	// 终端分流:先按内置出站名规整,再把出口换成分组名;strict = 不是「不进内核」且出口不是直连 / 拒绝。
 	routes := NormalizeClientRoutes(profile["clientRoutes"], builtin.Direct)
+	// 511 mihomo 实测(.5):终端规则直选启用的链式代理、自己没配 dns 时继承链路的 dns
+	// (openbox-terminal-dns 里 action=custom、nameserver=链路 dns 的 url;sing-box 那边不继承)。
+	if chainDNS := enabledChainDNS(profile["chainProxies"]); len(chainDNS) > 0 {
+		for i := range routes {
+			if routes[i].Bypass || routes[i].DNS != nil {
+				continue
+			}
+			if d, ok := chainDNS[routes[i].Outbound]; ok {
+				cp := *d
+				routes[i].DNS = &cp
+			}
+		}
+	}
 	terminalRoutes := make([]ClientRoute, 0, len(routes))
 	for _, r := range routes {
 		n := r
@@ -272,10 +318,7 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 	}
 
 	// 节点与订阅要直连解析的主机(上游 hn / U)。
-	hosts := Hosts{Domains: []string{}, CIDRs: []string{}}
-	if v, ok := profile["directForNodes"].(bool); !ok || v {
-		hosts = HostsOf(in.Nodes, in.Subscriptions)
-	}
+	hosts := directHosts
 	directCIDRs := filterDirectCIDRs(hosts.CIDRs)
 	var nodeDirect any
 	if d.ResolveDirectHosts && d.LookupHost != nil && len(hosts.Domains) > 0 {
@@ -283,17 +326,26 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 		sortStrings(sorted)
 		servers := upstreamServersForLookup(ctx, d.Compiler, profile, in.SystemDNS)
 		key := StableJSON([]any{sorted, servers})
-		cidrs, err := d.LookupHost(ctx, sorted, servers)
-		if err != nil {
-			return nil, err
+		// 526:「直连不进内核」关着时不再解析节点域名的直连 IP(规则里也不带这些 CIDR),
+		// 但 nodeDirectResolution 仍留 {key, cidrs:null} 供指纹/诊断对照。
+		if !directBypassOn(profile) {
+			nodeDirect = map[string]any{"key": key, "cidrs": nil}
+		} else {
+			cidrs, err := d.LookupHost(ctx, sorted, servers)
+			if err != nil {
+				return nil, err
+			}
+			cidrs = FilterProfileFakeDirectCIDRs(profile, filterDirectCIDRs(cidrs))
+			directCIDRs = mergeCIDRs(directCIDRs, cidrs)
+			nodeDirect = map[string]any{"key": key, "cidrs": cidrs}
 		}
-		directCIDRs = mergeCIDRs(directCIDRs, filterDirectCIDRs(cidrs))
-		nodeDirect = map[string]any{"key": key, "cidrs": filterDirectCIDRs(cidrs)}
 	}
 
+	subProxyRoutes := CollectSubscriptionProxyRoutes(in.Subscriptions)
 	rules, err := d.Compiler.TargetRules(ctx, RulesInput{
 		Routing: profile["routing"], Providers: kinds, RuleLists: in.RuleLists, Targets: model.Targets,
 		DirectDomains: hosts.Domains, DirectCIDRs: directCIDRs, TerminalRoutes: terminalRoutes,
+		LocalSubnets: in.LocalSubnets, SubscriptionProxyRoutes: subProxyRoutes,
 	}, in.BaseCacheKey)
 	if err != nil {
 		return nil, err
@@ -331,6 +383,7 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 		Bypass: d.Bypass, Deployed: in.DeployedProviders,
 		MRS: converterMRS(d),
 	}
+	entryDeps.Bypass.FakeIPPools = bypassPoolsForProfile(profile)
 	reuseBypass := in.DeployedBypass != nil
 	if reuseBypass || !havePlan {
 		entryDirect = EntryDirect{FallbackKeepIPv4: []string{}}
@@ -341,20 +394,31 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 		}
 	}
 
+	// 入口计划:firstLayer.entryMode 与白名单兜底共用同一份 core entryPlan 结果。
+	var entryPlan *EntryPlan
+	if autoRedirect && directBypassOn(profile) {
+		if variant, eerr := d.Compiler.EntryPlanOf(ctx, profile["routing"], PlanOptions{
+			Members: members, Builtin: builtin, Selections: in.Selections,
+			ClientRoutes: NormalizeClientRoutes(profile["clientRoutes"], builtin.Direct),
+			FakeIP:       FakeIPForProxy(profile), DNSMode: dnsMode,
+		}); eerr == nil {
+			entryPlan = &variant
+		}
+	}
+	// DNS 上游要在入口 nft 之前取:v0.1.521 的纯 TUN 入口也要给路由器自己发往直连 DNS
+	// 上游的 53 查询打放行位(否则 dnsmasq 上游查询被入口拦回自身形成自环)。
+	upstreams, err := FetchDNSUpstreams(ctx, d.Compiler.call, profile, in.SystemDNS)
+	if err != nil {
+		return nil, err
+	}
 	entry := ""
 	// 511 的 mihomo 入口改成「用入口 nft 排除集合按来源放行直连地址」后,即使没有终端分流
 	// 也要算这份兜底(真机 .5 在 clientRoutes 为空时仍写 fallback_keep4 + entry_bypass_in);
 	// 462 只在有终端走代理时才算。这里只补 mihomo 路径(单独立计划,不改 sing-box 的 RoutePlan)。
-	if !reuseBypass && havePlan && len(entryDirect.FallbackKeepIPv4) == 0 && autoRedirect {
-		variant, err := d.Compiler.EntryPlanOf(ctx, profile["routing"], PlanOptions{
-			Members: members, Builtin: builtin, Selections: in.Selections,
-			ClientRoutes: NormalizeClientRoutes(profile["clientRoutes"], builtin.Direct),
-			FakeIP:       FakeIPForProxy(profile), DNSMode: dnsMode,
-		})
-		if err == nil && variant.Mode == entryModeWhitelist {
-			entryDirect.FallbackKeepIPv4 = FallbackKeepIPv4(ctx, entryDeps.bypassDeps().Shape,
-				variant.NeedSets, variant.NeedCidrs, entryDirectReserved())
-		}
+	if !reuseBypass && havePlan && len(entryDirect.FallbackKeepIPv4) == 0 && autoRedirect &&
+		entryPlan != nil && entryPlan.Mode == entryModeWhitelist {
+		entryDirect.FallbackKeepIPv4 = FallbackKeepIPv4(ctx, entryDeps.bypassDeps().Shape,
+			entryPlan.NeedSets, entryPlan.NeedCidrs, entryDirectReserved())
 	}
 	if reuseBypass {
 		entry = in.DeployedBypass.Entry
@@ -386,19 +450,25 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 			FakeIPCidrs:  FakeIPCidrs{V4: []string{mihomoPoolV4, mihomoRejectV4}, V6: []string{mihomoPoolV6, mihomoRejectV6}},
 			AdmitDNSPort: pickInt(admitDNS, mihomoAdmitDNSPort), ProxyTerminals: proxyTerminals,
 			TunDNSAddresses: defaultTunDNS, ProtectTunDNS: true,
-			// 511 的 dnsmasq 兜底:局域网终端的对外 53 改回本机 53。hijack 模式不写(实测 511 同样)。
-			LANRedirectDNS: dnsMode == "dnsmasq",
+			// 511 的 dnsmasq 兜底:auto_redirect 下把局域网终端发往非私网的 53 改回本机 53。
+			// 实测 511:纯 TUN(auto_redirect 关闭)或 hijack 模式都不写这条 terminal_dns 链。
+			LANRedirectDNS: autoRedirect && dnsMode == "dnsmasq",
+			DNSUpstreamIPs: mihomoDNSUpstreamBypassIPs(upstreams),
 		})
 	}
 
 	// DNS 段。
-	upstreams, err := FetchDNSUpstreams(ctx, d.Compiler.call, profile, in.SystemDNS)
-	if err != nil {
-		return nil, err
-	}
 	terminalDNS := buildTerminalDNS(terminalRoutes, classOf, builtin, dnsMode, opts, upstreams, profile, ipv6Mode)
+	filterPath := ""
+	if filter := dnsfilter.FromProfile(profile); filter.Enabled && in.DataDir != "" {
+		candidate := filepath.Join(in.DataDir, "mihomo", "filter-"+dnsfilter.SettingsKey511(filter)+".json")
+		if d.FS.Exists(candidate) {
+			filterPath = candidate
+		}
+	}
 	dnsResult, err := BuildDNSConfig(d.FS, rulesDir, DNSBuildInput{
-		Profile: profile, Rules: rules.Rules, ClassOf: classOf, Kinds: kinds, Upstreams: upstreams,
+		Profile: profile, Rules: rules.Rules, ClassOf: classOf, Kinds: kinds, Upstreams: upstreams, SystemDNS: in.SystemDNS,
+		FilterPath:  filterPath,
 		TerminalDNS: terminalDNS, EndTerminal: rules.EndTerminal, DirectTerminal: rules.DirectTerminal,
 		FirstPolicy: rules.FirstPolicy, IPv6Mode: ipv6Mode, Platform: platform,
 		DeployedProviders: in.DeployedProviders, ProxyHosts: proxyHosts,
@@ -434,6 +504,17 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 	for i, rule := range all {
 		inTerminal := i >= len(inName)+rules.FirstTerminal && i < len(inName)+rules.EndTerminal
 		match, target := splitRule(rule)
+		// 511 实测的终端分流规则写法(按来源认终端的规则只作用于 LAN 经 tun 进来的连接,
+		// 不接共享网络入站):AND,((IN-NAME,DEFAULT-TUN),(<来源条件>)),<出口>;
+		// 出口是代理类时后面再跟一条同来源的 REJECT(511 真机 .5 就是这么写的)。
+		if isTerminalSourceRule(match) {
+			wrapped := "AND,((IN-NAME,DEFAULT-TUN),(" + match + "))," + target
+			finalRules = append(finalRules, wrapped)
+			if classOf(decodeRuleTarget(target)) == "proxy" {
+				finalRules = append(finalRules, "AND,((IN-NAME,DEFAULT-TUN),("+match+")),"+blockTag)
+			}
+			continue
+		}
 		if classOf(decodeRuleTarget(target)) == "proxy" {
 			if ipv6Mode == "ipv4" {
 				if match == "MATCH" {
@@ -593,21 +674,39 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 	if err != nil {
 		return nil, err
 	}
-	const noNftReason = "没有 nft 重定向(纯 tun),入口名单不能在线换,只用黑名单"
 	nativeBypass := map[string]any{"enabled": false, "sets": []any{}, "reason": ""}
 	if havePlan {
 		bypass := BuildEntryBypass(ctx, &routePlan.Plan, entryDeps.bypassDeps())
 		nativeBypass = map[string]any{"enabled": bypass.Enabled, "sets": toAnyList(bypass.Sets), "reason": bypass.Reason}
 	} else if !directBypassOn(profile) {
-		nativeBypass["reason"] = "设置里关闭了直连不进内核"
+		nativeBypass["reason"] = DirectBypassOffReason
 	}
 	entryMode := map[string]any{"mode": "blacklist", "needSets": []any{}, "needCidrs": 0, "directAnswer": false}
+	whitelistFallback := false
 	if autoRedirect {
-		entryMode["reason"] = "Mihomo 使用入口 nft 排除集合按来源放行直连地址"
+		switch {
+		case !directBypassOn(profile):
+			entryMode["reason"] = DirectBypassOffReason
+		case entryPlan != nil && entryPlan.Mode == entryModeWhitelist:
+			// mihomo 的白名单入口走入口 nft 排除集合(fallback_keep4),元数据用 526 的固定说明。
+			entryMode["reason"] = MihomoEntryNftReason
+			whitelistFallback = true
+		case entryPlan != nil:
+			entryMode["reason"] = entryPlan.Reason
+		default:
+			entryMode["reason"] = MihomoEntryNftReason
+		}
 	} else {
-		entryMode["reason"] = noNftReason
+		entryMode["reason"] = NoNftEntryReason
 		if nativeBypass["reason"] == "" {
-			nativeBypass["reason"] = noNftReason
+			nativeBypass["reason"] = NoNftEntryReason
+		}
+	}
+	if enabled, _ := nativeBypass["enabled"].(bool); enabled {
+		if autoRedirect {
+			nativeBypass["via"] = "nft"
+		} else {
+			nativeBypass["via"] = "route"
 		}
 	}
 	dnsSourceRules := len(routes) > 0
@@ -628,9 +727,16 @@ func BuildConfig(ctx context.Context, in BuildInput, d BuildDeps) (*BuildResult,
 		"rejectQuic":     isTrue(profile["rejectQuic"]),
 		"dnsSourceRules": dnsSourceRules,
 	}
+	if autoRedirect {
+		firstLayer["directIpBypassCount"] = len(routePlan.DirectIP.CIDRs)
+		if whitelistFallback {
+			firstLayer["sourceScopedFallback"] = true
+		}
+	}
 
 	return &BuildResult{
 		Config: cfg, Entry: entry, Failover: nonEmptyJSON(model.Failover),
+		UnlockDerived: unlockDerived, PolicyUnlockBindings: policyUnlockBindings, UnlockEffectiveHash: unlockEffectiveHash,
 		Monitoring: nil, NodeDirectResolution: nodeDirect, Providers: providers,
 		Selections: cloneSelections(model.First),
 		Warnings:   warnings,
@@ -776,6 +882,16 @@ func membersOf(publicTags []string, b BuiltinNames) []string {
 	return out
 }
 
+// dnsProxyHosts 是 fake-ip-filter / nameserver-policy 的代理域名列表：先按 proxies 里的出现顺序取代理
+// 服务器域名，再按 511 的顺序追加节点 / 订阅直连域名（directForNodes 关闭时不追加）。
+func dnsProxyHosts(proxies []any, directDomains []string, directEnabled bool) []string {
+	hosts := proxyServerHosts(proxies)
+	if directEnabled {
+		hosts = normalizeProxyHosts(append(append([]string{}, hosts...), directDomains...))
+	}
+	return normalizeProxyHosts(hosts)
+}
+
 // proxyServerHosts 取 proxies 里的 server 字段(按出现顺序)。IP 字面量与重复项交给
 // normalizeProxyHosts 过滤。上游 v0.1.509 的 fake-ip-filter 里代理域名正是按 proxies
 // 顺序排列的(真机 .5:kttwo → tw → tw2 → kg → …)。
@@ -784,6 +900,10 @@ func proxyServerHosts(proxies []any) []string {
 	for _, p := range proxies {
 		m, _ := p.(map[string]any)
 		if m == nil {
+			continue
+		}
+		// 511 实测:链式代理(dialer-proxy)的服务器域名不进 fake-ip-filter / nameserver-policy
+		if strOf(m["dialer-proxy"]) != "" {
 			continue
 		}
 		hosts = append(hosts, strOf(m["server"]))
@@ -860,6 +980,11 @@ func shareName(s map[string]any) string {
 		return shareNamePrefix + n
 	}
 	return shareNamePrefix + "x"
+}
+
+// isTerminalSourceRule 判断一条规则是不是终端分流产生的来源条件规则。
+func isTerminalSourceRule(match string) bool {
+	return strings.HasPrefix(match, "SRC-IP-CIDR,") || strings.HasPrefix(match, "OPENBOX-SRC-MAC,")
 }
 
 func splitRule(rule string) (match, target string) {
@@ -1056,6 +1181,37 @@ func UpstreamServersForLookup(ctx context.Context, c *Compiler, profile map[stri
 
 // FilterDirectCIDRs 导出直连 CIDR 过滤(去掉空串与 Cloudflare 段),给 sing-box 路径复用。
 func FilterDirectCIDRs(in []string) []string { return filterDirectCIDRs(in) }
+
+// FilterProfileFakeDirectCIDRs 扣掉内核/档案的 FakeIP 占位段，口径同上游
+// profileFakeExcludeCIDRs + isUsableNodeDirectAddr：198.18.0.0/15、2001:2::/48、
+// fc00::/18，以及档案 dns.fakeIpRange 自定义的 IPv4 段。
+func FilterProfileFakeDirectCIDRs(profile map[string]any, in []string) []string {
+	excludes := []string{"198.18.0.0/15", "2001:2::/48", "fc00::/18"}
+	if dns, _ := profile["dns"].(map[string]any); dns != nil {
+		if s, ok := dns["fakeIpRange"].(string); ok {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil && p.Addr().Is4() {
+				excludes = append(excludes, p.Masked().String())
+			}
+		}
+	}
+	out := make([]string, 0, len(in))
+	for _, c := range in {
+		if c == "" {
+			continue
+		}
+		skip := false
+		for _, ex := range excludes {
+			if sameCIDRRange(ex, c) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out = append(out, c)
+		}
+	}
+	return out
+}
 
 func joinLookupHost(host string, port int) string {
 	if port == 53 {
@@ -1764,4 +1920,28 @@ func toIntAny(v any) (int, bool) {
 		return int(n), true
 	}
 	return 0, false
+}
+
+// enabledChainDNS 取启用的链式代理名 → 可用的自定义 DNS(与 core PlanClientDNS 原先的继承口径一致,
+// 511 mihomo 的终端 DNS 实测仍会继承;sing-box 不继承,见 core/internal/config/clientdns.go)。
+func enabledChainDNS(list any) map[string]*RouteDNS {
+	out := map[string]*RouteDNS{}
+	arr, _ := list.([]any)
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		if en, has := m["enabled"].(bool); has && !en {
+			continue
+		}
+		name := strings.TrimSpace(stringOf(m["name"]))
+		if name == "" {
+			continue
+		}
+		if d, ok := routeDNS(m["dns"]); ok {
+			out[name] = d
+		}
+	}
+	return out
 }

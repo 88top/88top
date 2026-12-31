@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/core"
@@ -25,6 +26,9 @@ const fileRuntime = "runtime" // {"clashApiSecret": "..."}
 
 // ErrCoreUnavailable:openbox-core 不可用。
 var ErrCoreUnavailable = errors.New("openbox-core 不可用,无法生成配置")
+
+// ErrDNSFilterNotReady:档案开了域名过滤,但当前设置还没应用出对应的名单产物(511 实测的 500 文案)。
+var ErrDNSFilterNotReady = errors.New("域名过滤名单尚未准备好,请更新名单后应用 DNS 设置")
 
 // Caller 是用到的核心调用(*core.Client 满足)。
 type Caller interface {
@@ -58,6 +62,15 @@ type System struct {
 	// ResolveDirectCIDRs 在生成前解析节点/订阅域名的直连 IP(CIDR 列表),结果作为 directHostCidrs
 	// 交给 core(上游 resolveHostsToCidrs)。nil = 不解析。
 	ResolveDirectCIDRs func(ctx context.Context, nodes, subs []any) []string
+	// ResolveBypass 把 core 的入口旁路计划解码成「哪些集合能在入口放行、放行哪些网段」。
+	// 接上后 BuildWith 会在纯 tun 路径把解析后的结论传回 core 重新装配配置(上游 v0.1.462 的
+	// nativeBypassPlan → resolveNativeBypass → dp 两阶段),并直接填好 Built.Bypass;
+	// nil = 只按 core 返回的计划生成(旧调用方 / 测试)。
+	ResolveBypass func(ctx context.Context, plan any, pools []string) (*entrybypass.EntryBypass, error)
+	// RoutingFingerprint 算 core 的 routingFingerprint(忽略 default / fallbackDefault / notes 等
+	// 只影响页面选择、不影响分流规则的字段)。接上后待重启指纹用它替代原始 routing,避免
+	// 「选择即默认」写回档案默认出口时误报 route 待重启(上游 v0.1.526 同口径)。
+	RoutingFingerprint func(ctx context.Context, routing any) (string, error)
 }
 
 // Options 是装配用的路径和平台。
@@ -81,6 +94,8 @@ type Generator struct {
 	filter   FilterSource
 	// selections 返回正在运行的内核里各 selector 组此刻选中的出站({组: 出站});nil / 返回 nil = 按档案默认装配。
 	selections func(ctx context.Context) map[string]any
+	// unlockTokens 返回解锁账本里每个节点 tag 已通过的平台(用于目标分流解锁派生组 __uf:)。
+	unlockTokens func(ctx context.Context) map[string][]string
 }
 
 // FilterSource 提供域名过滤的产物(*dnsfilter.Service 满足)。
@@ -103,6 +118,13 @@ func (g *Generator) WithFilter(f FilterSource) *Generator {
 // f 返回 nil(内核没在跑等)时同样退回默认。返回 g 方便链式调用。
 func (g *Generator) WithSelections(f func(ctx context.Context) map[string]any) *Generator {
 	g.selections = f
+	return g
+}
+
+// WithUnlockTokens 接上解锁账本 token(tag → 已解锁平台)。nil 时任何带 unlockFilter 的策略都按无匹配处理
+// (严格 fail-closed,生成 __uf:block 而不是放行直连)。
+func (g *Generator) WithUnlockTokens(f func(ctx context.Context) map[string][]string) *Generator {
+	g.unlockTokens = f
 	return g
 }
 
@@ -177,6 +199,10 @@ type Built struct {
 	// FirstLayer 是这次部署要写进 config.meta.json 的 firstLayer(除 DNS 转发那 7 个键之外的部分),
 	// 由 kernelgen 生成后算好;部署流程在 DNS 接管之后合并写盘。nil = 不算。
 	FirstLayer map[string]any `json:"-"`
+	// UnlockDerived / PolicyUnlockBindings / UnlockEffectiveHash 写进 config.meta.json 的解锁元数据。
+	UnlockDerived        map[string]any
+	PolicyUnlockBindings map[string]any
+	UnlockEffectiveHash  string
 	// ListIssues:规则集链接没处理好的(tag → 原因),只有 ListedBuilder 会填;部署据此把原因写给用户。
 	ListIssues     map[string]string `json:"-"`
 	rawConfigBytes []byte
@@ -236,6 +262,17 @@ func nodeJSON(cn subs.CatalogNode) (map[string]any, error) {
 
 // chainNodes 把档案里启用的链式代理解析成候选节点:tag = 名字,detour = 上游,chain = true。
 // 解析不了的跳过(core 还会再核对上游是否存在 / 成环)。
+func filterSingBoxNodeMaps(list []any) []any {
+	out := make([]any, 0, len(list))
+	for _, n := range list {
+		if m, ok := n.(map[string]any); ok && sub.IsMihomoOnlyNodeMap(m) {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 func chainNodes(profile map[string]any) []any {
 	list, _ := profile["chainProxies"].([]any)
 	out := []any{}
@@ -288,16 +325,40 @@ type Override struct {
 
 // PreviewOverride 把一份预览出来的节点(还没保存的订阅)变成 Override。
 func PreviewOverride(nodes []sub.Node, nodeDNS map[string]any, name string) (*Override, error) {
+	o, _, err := PreviewOverrideTagged(nodes, nodeDNS, name)
+	return o, err
+}
+
+// PreviewOverrideTagged 与 PreviewOverride 相同,并返回每个节点在临时配置里的实际 tag
+// (与传入 nodes 一一对应)。526 起预览测速按「原名 + 同名里的第几个」选节点:同名的节点
+// 仍然都放进配置,但配置里的 tag 必须互不相同,否则内核会以「出站名称重复」拒绝生成。
+func PreviewOverrideTagged(nodes []sub.Node, nodeDNS map[string]any, name string) (*Override, []string, error) {
 	const previewID = "preview"
 	o := &Override{Nodes: []any{}, Subs: []any{map[string]any{"id": previewID, "name": name, "enabled": true, "nodeDns": nodeDNS}}}
-	for _, n := range nodes {
+	tags := make([]string, 0, len(nodes))
+	used := make(map[string]bool, len(nodes))
+	for i, n := range nodes {
 		m, err := nodeJSON(subs.CatalogNode{SubscriptionID: previewID, SubscriptionName: name, Node: n})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		tag, _ := m["tag"].(string)
+		if used[tag] {
+			base := tag
+			for k := i; ; k++ {
+				candidate := base + "#preview-" + strconv.Itoa(k)
+				if !used[candidate] {
+					tag = candidate
+					break
+				}
+			}
+			m["tag"] = tag
+		}
+		used[tag] = true
+		tags = append(tags, tag)
 		o.Nodes = append(o.Nodes, m)
 	}
-	return o, nil
+	return o, tags, nil
 }
 
 // ChainOverride 把一条链式代理(分享链接 + 上游)变成只含它的 Override;链接解析不了返回错误。
@@ -374,14 +435,17 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 	var filterArt map[string]any
 	var filterKey string
 	if enabled := dnsFilterEnabled(prof); enabled {
-		ready := false
 		if g.filter != nil {
-			var err error
-			if filterArt, filterKey, _, ready, err = g.filter.CoreArtifact(ctx, prof); err != nil {
+			art, key, _, ready, err := g.filter.CoreArtifact(ctx, prof)
+			if err != nil {
 				return nil, fmt.Errorf("读取域名过滤状态失败: %w", err)
 			}
-		}
-		if !ready {
+			if ready {
+				filterArt, filterKey = art, key
+			}
+			// 511:已启用过滤但还没按当前设置应用名单产物时,生成配置(预览 / 部署)直接报
+			// 「域名过滤名单尚未准备好,请更新名单后应用 DNS 设置」,不把过滤悄悄当成关。
+		} else {
 			p, filterArt = filterOff(p), nil
 		}
 	}
@@ -398,6 +462,8 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 	if chains == nil {
 		chains = []any{}
 	}
+	nodes = filterSingBoxNodeMaps(nodes)
+	chains = filterSingBoxNodeMaps(chains)
 
 	var resolvers, subnets []string
 	if g.sys.Resolvers != nil {
@@ -443,7 +509,7 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 	if filterArt != nil {
 		args["dnsFilter"], args["filterExpectedKey"] = filterArt, filterKey
 	}
-	var res struct {
+	type configDetailedResult struct {
 		Config               json.RawMessage   `json:"config"`
 		DNSRuleOwners        any               `json:"dnsRuleOwners"`
 		DirectHosts          any               `json:"directHosts"`
@@ -455,8 +521,40 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 		FlipNames            map[string]string `json:"flipNames"`
 		FlipBypassCandidates []string          `json:"flipBypassCandidates"`
 	}
-	if err := g.core.CallInto(ctx, "configDetailed", []any{args}, &res); err != nil {
+	callCore := func(in any, out *configDetailedResult) error {
+		if err := g.core.CallInto(ctx, "configDetailed", []any{in}, out); err != nil {
+			var ce *core.CoreError
+			if errors.As(err, &ce) && ce.Message == ErrDNSFilterNotReady.Error() {
+				return ErrDNSFilterNotReady
+			}
+			return err
+		}
+		return nil
+	}
+	var res configDetailedResult
+	if err := callCore(args, &res); err != nil {
 		return nil, err
+	}
+	// 入口旁路两阶段:core 给的计划先把规则集解码、扣掉 FakeIP 池与前面规则重叠的段;纯 tun 没有
+	// 热切换 nft 集合,配置必须按解析后的 nativeBypass(去哪几份、哪些被裁剪)重新装配一遍,
+	// 否则 tun 的 route_exclude_address_set 和 route.rule_set 里会缺 obflip-byp-* 引用
+	// (上游 deploy.mjs 的 bp → Dr(resolveNativeBypass) → dp 顺序)。
+	var resolvedBypass *entrybypass.EntryBypass
+	if g.sys.ResolveBypass != nil && res.BypassPlan != nil {
+		if bp, berr := g.sys.ResolveBypass(ctx, res.BypassPlan, res.FakeIPPools); berr == nil && bp != nil {
+			resolvedBypass = bp
+			if !profileAutoRedirect(p) {
+				var plan entrybypass.BypassPlan
+				if raw, merr := json.Marshal(res.BypassPlan); merr == nil && json.Unmarshal(raw, &plan) == nil && bypassPlanNeedsResolvedConfig(plan, *bp) {
+					args["nativeBypass"] = bypassInputMap(bp)
+					var res2 configDetailedResult
+					if err := callCore(args, &res2); err != nil {
+						return nil, err
+					}
+					res = res2
+				}
+			}
+		}
 	}
 	flipNames := res.FlipNames
 	if flipNames == nil {
@@ -469,14 +567,41 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 	localSubnets := append([]string{}, subnets...)
 	systemDNS := append([]string{}, resolvers...)
 	b := &Built{DNSRuleOwners: res.DNSRuleOwners, DirectHosts: res.DirectHosts, Failover: res.Failover, FlipFlags: res.FlipFlags,
-		BypassPlan: res.BypassPlan, FakeIPPools: res.FakeIPPools, Builtin: res.Builtin,
+		BypassPlan: res.BypassPlan, FakeIPPools: res.FakeIPPools, Builtin: res.Builtin, Bypass: resolvedBypass,
 		FlipNames: flipNames, FlipBypassCandidates: flipCandidates,
 		LocalSubnets: localSubnets, SystemDNS: systemDNS,
 		NodeCount: len(nodes), ProfileSecret: secret, rawConfigBytes: []byte(res.Config),
 		Nodes: nodes, Subscriptions: subList,
-		Profile: prof, Groups: groups, Selections: selections}
+		Profile: p, Groups: groups, Selections: selections}
 	if err := json.Unmarshal(res.Config, &b.Config); err != nil {
 		return nil, fmt.Errorf("核心返回的配置不是 JSON 对象: %w", err)
+	}
+	// 目标分流解锁筛选(v0.1.514):按账本 token 生成 __uf: 派生组并把策略规则改指派生组;
+	// 无匹配节点时派生组指向 __uf:block（严格拒绝,不放行直连）。没有启用解锁策略时清理孤儿派生组。
+	if g.unlockTokens != nil || hasUnlockPolicies(p) {
+		tokens := map[string][]string{}
+		if g.unlockTokens != nil {
+			if t := g.unlockTokens(ctx); t != nil {
+				tokens = t
+			}
+		}
+		if changed, derivedMeta, bindingsMeta, effectiveHash, combinedFailover := ApplyUnlockRoutingWithMeta(b.Config, p, groups, tokens, selections, res.Failover); changed {
+			b.InvalidateRaw()
+			b.UnlockDerived = derivedMeta
+			b.PolicyUnlockBindings = bindingsMeta
+			b.UnlockEffectiveHash = effectiveHash
+			if combinedFailover != nil {
+				b.Failover = combinedFailover
+			}
+		} else if len(tokens) > 0 || hasUnlockPolicies(p) {
+			// 无变化也记录当前绑定,穿透/路由结果显示用
+			b.UnlockDerived = derivedMeta
+			b.PolicyUnlockBindings = bindingsMeta
+			b.UnlockEffectiveHash = effectiveHash
+			if combinedFailover != nil {
+				b.Failover = combinedFailover
+			}
+		}
 	}
 	// 入口旁路(etc/entry-bypass.nft):端口放行与不进内核的终端。
 	// 这一步以前完全没有——sing-box 下「进内核前放行端口」因此是个只写进档案、没有实现的开关。
@@ -497,7 +622,7 @@ func (g *Generator) BuildWith(ctx context.Context, o *Override) (*Built, error) 
 			directAnswered = g.sys.DirectAnswerFlag()
 		}
 		entry, eerr := g.sys.EntryNft(EntryNftRequest{
-			Profile: prof, Config: b.Config, LANIfaces: lanIfaces,
+			Profile: p, Config: b.Config, LANIfaces: lanIfaces,
 			DirectAnswered: directAnswered, FakeIPPools: b.FakeIPPools, Builtin: res.Builtin,
 		})
 		if eerr != nil {
@@ -548,6 +673,53 @@ func Redacted(cfg map[string]any) map[string]any {
 		out["experimental"] = e
 	}
 	return out
+}
+
+// profileAutoRedirect 与 core build.go 的 autoRedirect 同口径:
+// tun 存在且 autoRedirect 为真、DNS 不是 off(缺 tun 时按假)。
+func profileAutoRedirect(p map[string]any) bool {
+	tun, _ := p["tun"].(map[string]any)
+	if tun == nil {
+		return false
+	}
+	on, _ := tun["autoRedirect"].(bool)
+	if !on {
+		return false
+	}
+	dns, _ := p["dns"].(map[string]any)
+	mode, _ := dns["mode"].(string)
+	return mode != "off"
+}
+
+// bypassPlanNeedsResolvedConfig 判断纯 tun 配置有没有必要按解析后的结论重装配:
+// core 第一次按计划(未展开规则集)生成;解析会去掉没通过核对的集合、换成裁剪过的集合,
+// 这两件事都会改变 tun 的 route_exclude_address_set / route.rule_set。
+func bypassPlanNeedsResolvedConfig(plan entrybypass.BypassPlan, resolved entrybypass.EntryBypass) bool {
+	if plan.Enabled != resolved.Enabled || len(resolved.Trimmed) > 0 {
+		return true
+	}
+	if len(plan.Sets) != len(resolved.Sets) {
+		return true
+	}
+	for i := range plan.Sets {
+		if plan.Sets[i] != resolved.Sets[i] {
+			return true
+		}
+	}
+	return false
+}
+
+// bypassInputMap 把解析后的旁路结论收成 core 认的入参形状(只带 core 用到的 enabled / sets / trimmed)。
+func bypassInputMap(b *entrybypass.EntryBypass) map[string]any {
+	sets := make([]any, 0, len(b.Sets))
+	for _, s := range b.Sets {
+		sets = append(sets, s)
+	}
+	trimmed := map[string]any{}
+	for tag, ts := range b.Trimmed {
+		trimmed[tag] = map[string]any{"cidrs": append([]string{}, ts.CIDRs...)}
+	}
+	return map[string]any{"enabled": b.Enabled, "sets": sets, "trimmed": trimmed}
 }
 
 // cfgAutoRedirect 报告这份配置的 tun 入站是不是 auto_redirect(有 nft 重定向)。

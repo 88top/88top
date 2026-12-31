@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"net/netip"
 	"strings"
 
 	"github.com/timeflysoon/Open-Box/core/internal/clientroutes"
@@ -20,6 +21,13 @@ type DirectHosts struct {
 	Cidrs   []string
 }
 
+// SubscriptionProxyRoute 是关闭官网直连 / 订阅链接直连的订阅域名要走的代理出口（512）。
+type SubscriptionProxyRoute struct {
+	Outbound string
+	Domains  []string
+	Cidrs    []string
+}
+
 // RouteOptions 是 buildRoute 的 options。
 type RouteOptions struct {
 	DNSMode string // 空 = hijack
@@ -31,14 +39,17 @@ type RouteOptions struct {
 	GhfastDirect bool
 	DirectTag    string // 内置直连当前的名字;空 = "direct"
 	BlockTag     string // 空 = "block"
+	// DnsmasqTag 保留字段兼容旧调用方;v0.1.521 起不再生成 dnsmasq 出站/route 规则。
+	DnsmasqTag string
 	// 订阅和节点站点直连:部署的配置用两份本地规则集(DirectHostSets),直接给地址的(DirectHosts,测试)照旧写进规则
 	DirectHosts    *DirectHosts
 	DirectHostSets *DirectHostSets
+	// 关闭直连的订阅官网/订阅链接域名走 proxyOutbound（512）。
+	SubscriptionProxyRoutes []SubscriptionProxyRoute
 	// 出口此刻是代理线路的规则前面插 v6 / UDP 443 的 reject;nil = 不插
 	RejectV6For   func(tag string) bool
 	RejectQuicFor func(tag string) bool
 	TunCidrs      []string
-	DnsmasqTag    string
 	// 名单外终端的专用 DNS 入站(「只让这些终端进内核」),和 dns-in 一起劫持
 	DNSDirectInbound string
 	ClientRoutes     []clientroutes.Route
@@ -46,6 +57,9 @@ type RouteOptions struct {
 	RuleLists        ruleLists
 	// 首包预判放行(「直连不进内核」开着、有 nft 重定向时才写)
 	PreMatchBypass bool
+	// LocalSubnets 是本机局域网网段;策略/目标覆写里与私网重叠的 CIDR 要从私网直连规则里挖掉,
+	// 但这些本机网段要保护,不能被挖走。
+	LocalSubnets []string
 }
 
 // tagSet 是保序去重的集合(JS 的 Set 按插入顺序迭代,规则集清单的顺序要和它一致)。
@@ -389,12 +403,12 @@ func BuildRoute(routing any, rulesetDir string, o RouteOptions) (map[string]any,
 	case "off":
 		rules = append(rules, map[string]any{"inbound": []string{"dns-in"}, "action": "hijack-dns"})
 	case "dnsmasq":
+		// v0.1.521:去掉 dnsmasq 出站把 172.19.0.0/30:53 送回 127.0.0.1:53 的旧路径(dnsmasq 上游
+		// 同时指向内核时形成 53 端口自环)。协议 DNS 与去往 tun 网段 53 的查询都直接 hijack 进内核。
+		rules = append(rules, map[string]any{"protocol": "dns", "action": "hijack-dns"})
 		rules = append(rules, map[string]any{"inbound": dnsInbound, "action": "hijack-dns"})
-		if len(o.TunCidrs) > 0 && o.DnsmasqTag != "" {
-			rules = append(rules, map[string]any{
-				"ip_cidr": o.TunCidrs, "port": []int{53}, "action": "route",
-				"outbound": o.DnsmasqTag, "override_address": "127.0.0.1",
-			})
+		if len(o.TunCidrs) > 0 {
+			rules = append(rules, map[string]any{"ip_cidr": o.TunCidrs, "port": []int{53}, "action": "hijack-dns"})
 		}
 	}
 	// 防回环:目标是 tun 自己的网段的连接直接拒绝,必须排在 ip_is_private 前面
@@ -425,7 +439,14 @@ func BuildRoute(routing any, rulesetDir string, o RouteOptions) (map[string]any,
 		}
 	}
 
-	rules = append(rules, map[string]any{"ip_is_private": true, "outbound": directTag})
+	if punch := privatePolicyPunchCIDRs(conf, o.LocalSubnets); len(punch) > 0 {
+		rules = append(rules, andRule([]map[string]any{
+			{"ip_is_private": true},
+			{"ip_cidr": punch, "invert": true},
+		}, map[string]any{"outbound": directTag}))
+	} else {
+		rules = append(rules, map[string]any{"ip_is_private": true, "outbound": directTag})
+	}
 	// NTP 对时直连(GitHub #156):UDP 123 一律直连;排在前置自定义分流后面,真要经节点对时可以在那里写一条端口 123
 	rules = append(rules, map[string]any{"network": "udp", "port": []int{123}, "outbound": directTag})
 
@@ -441,6 +462,27 @@ func BuildRoute(routing any, rulesetDir string, o RouteOptions) (map[string]any,
 			rule["ip_cidr"] = dh.Cidrs
 		}
 		rules = append(rules, rule)
+	}
+
+	// 订阅代理出口(512):关闭官网直连或订阅链接直连的域名走订阅指定的 proxyOutbound,排在直连之后、订阅加速域名之前。
+	for _, pr := range o.SubscriptionProxyRoutes {
+		outbound := strings.TrimSpace(pr.Outbound)
+		if outbound == "" || outbound == directTag || outbound == blockTag {
+			continue
+		}
+		if known != nil && !known[outbound] {
+			continue
+		}
+		rule := map[string]any{"outbound": outbound}
+		if len(pr.Domains) > 0 {
+			rule["domain"] = pr.Domains
+		}
+		if len(pr.Cidrs) > 0 {
+			rule["ip_cidr"] = pr.Cidrs
+		}
+		if len(rule) > 1 {
+			rules = append(rules, rule)
+		}
 	}
 
 	// 订阅加速域名(上游 v0.1.509 写死):排在订阅/节点直连之后、所有站点集之前,顺序与 511 一致
@@ -459,6 +501,20 @@ func BuildRoute(routing any, rulesetDir string, o RouteOptions) (map[string]any,
 		}
 		match["outbound"] = cr.Outbound
 		pushRule(match, false)
+	}
+
+	// 目标覆写(511 增量):把某个目标钉到某个站点集。全部覆写按列表顺序排在所有站点集自己的规则之前;
+	// 出口就是站点集的名字(selector),和站点集规则同一套 pushRule(开关 / QUIC 拒绝都跟着走)。
+	for _, ov := range conf.TargetOverrides {
+		policy, _, ok := activePolicyByID(conf.ActivePolicies, ov.PolicyID)
+		if !ok {
+			continue
+		}
+		if a, isIP := ov.IPAddr(); isIP {
+			pushRule(map[string]any{"ip_cidr": []string{netip.PrefixFrom(a, a.BitLen()).String()}, "outbound": policy.Name}, true)
+		} else {
+			pushRule(map[string]any{"domain": []string{ov.Target}, "outbound": policy.Name}, false)
+		}
 	}
 
 	// 站点集按用户排的顺序逐条匹配。每个站点集拆成「看域名」「看 IP」两份:看 IP 的那份带着「连接没有域名」的前提;

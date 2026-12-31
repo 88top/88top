@@ -42,6 +42,16 @@ func asList(v any) []any {
 	return []any{}
 }
 
+func anyStrings(list []any) []string {
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func strsToAny(s []string) []any {
 	out := make([]any, len(s))
 	for i, v := range s {
@@ -72,7 +82,8 @@ func localEntry(tag, format, path string) map[string]any {
 // (后三个是自研多带的,基线没有;warnings 记录装配时跳过了什么)。
 func BuildDetailed(args any) (map[string]any, error) {
 	get := func(k string) any { return jsx.Get(args, k) }
-	nodes := asList(get("nodes"))
+	rawNodes := asList(get("nodes"))
+	nodes := emit.SingBoxNodes(rawNodes)
 	profile := get("profile")
 	userGroups := get("userGroups")
 	subscriptions := asList(get("subscriptions"))
@@ -155,10 +166,11 @@ func BuildDetailed(args any) (map[string]any, error) {
 	}
 
 	// ---- 链式代理:核对过上游和环之后并进节点表 ----
-	chain, err := resolveChainNodes(get("chainNodes"), nodes, userGroups)
+	chain, err := resolveChainNodes(get("chainNodes"), rawNodes, userGroups)
 	if err != nil {
 		return nil, err
 	}
+	chain = emit.SingBoxNodes(chain)
 	allNodes := append(append([]any{}, nodes...), chain...)
 	wireguardNodes, outboundNodes := []any{}, []any{}
 	for _, n := range allNodes {
@@ -189,6 +201,9 @@ func BuildDetailed(args any) (map[string]any, error) {
 	userGroupOutbounds := asList(toAny(emitRes.Outbounds))
 
 	// ---- 站点集 selector ----
+	if err := routing.ValidatePolicyIPCIDR(jsx.Get(profile, "routing")); err != nil {
+		return nil, err
+	}
 	routingConf := routing.NormalizeRouting(jsx.Get(profile, "routing"))
 	groupTags := emitRes.PublicTags
 	policyMemberTags := routing.PolicyOutboundOptions(groupTags, b)
@@ -212,11 +227,12 @@ func BuildDetailed(args any) (map[string]any, error) {
 			return nil, err
 		}
 		resolver := nodeDns.Lookup(jsx.Get(n, "subscriptionId"))
-		if resolver == "" {
-			// 订阅没配节点 DNS:与 511 一样显式指到 dns-direct(而不是留给内核的 default_domain_resolver)
+		if resolver == "" && !jsx.Truthy(jsx.Get(n, "chain")) {
+			// 订阅没配节点 DNS:与 511 一样显式指到 dns-direct(而不是留给内核的 default_domain_resolver)。
+			// 链式代理不是订阅:511 实测链式节点不带 domain_resolver(既没有默认 dns-direct,也不吃链路的 dns 字段)。
 			resolver = "dns-direct"
 		}
-		outbounds = append(outbounds, WithNodeResolver(o, resolver))
+		outbounds = append(outbounds, WithNodeResolverFor(o, resolver, jsx.Truthy(jsx.Get(profile, "ipv6"))))
 	}
 	endpoints := []any{}
 	for _, n := range wireguardNodes {
@@ -228,9 +244,6 @@ func BuildDetailed(args any) (map[string]any, error) {
 	}
 
 	dnsMode := routing.DNSMode(profile)
-	if dnsMode == "dnsmasq" {
-		outbounds = append(outbounds, map[string]any{"type": "direct", "tag": DNSMasqOutboundTag, "bind_interface": "lo"})
-	}
 	if dup, found := FindDuplicateTag(append(append([]any{}, outbounds...), endpoints...)); found {
 		return nil, fmt.Errorf("出站名称重复:「%s」——节点组、站点集、节点、内置直连/拒绝之间不能同名,请改名后再启动", dup)
 	}
@@ -291,8 +304,10 @@ func BuildDetailed(args any) (map[string]any, error) {
 		SystemDNS: asList(get("systemDns")), GroupTags: groupTags, Builtin: b, Selections: selections,
 		DirectHostSets: directHostSets, RuleLists: routing.ParseRuleLists(get("ruleLists")), ClientRoutes: clientRoutes,
 		KnownOutbounds: knownOutbounds, FilterRules: filtering.Rules, SkipRuleSetRows: skipRuleSetRows,
-		GhfastDirect: jsx.Truthy(get("ghfastDirect")),
-		Terminal:     routing.TerminalDNS{AutoRedirect: autoRedirect, DirectBypassOff: !directBypass, AdmitDirect: admitTag},
+		GhfastDirect:         jsx.Truthy(get("ghfastDirect")),
+		ClientDNSServers:     clientDNSServers,
+		Terminal:             routing.TerminalDNS{AutoRedirect: autoRedirect, DirectBypassOff: !directBypass, AdmitDirect: admitTag},
+		DnsmasqLocalTunRules: dnsMode == "dnsmasq",
 	}
 	if inlineHosts != nil {
 		dnsOpts.DirectDomains = inlineHosts.Domains
@@ -307,9 +322,6 @@ func BuildDetailed(args any) (map[string]any, error) {
 			appendTo(dns, "servers", s)
 		}
 	}
-	for _, s := range clientDNSServers {
-		appendTo(dns, "servers", s)
-	}
 
 	// ---- 路由 ----
 	v6InTun := routing.IPv6InTun(profile)
@@ -317,22 +329,26 @@ func BuildDetailed(args any) (map[string]any, error) {
 	if v6InTun {
 		tunCidrs = []string{TunV4Net, TunV6Net}
 	}
-	dnsmasqTag := ""
-	if dnsMode == "dnsmasq" {
-		dnsmasqTag = DNSMasqOutboundTag
-	}
 	geoCacheDir := ""
 	// 生产布局是 <DataDir>/rulesets(随包 geo 集缓存在同级 geo-cache);测试/旧布局不拆。
 	if strings.HasSuffix(rulesetDir, "/rulesets") {
 		geoCacheDir = rulesetDir[:strings.LastIndex(rulesetDir, "/")] + "/geo-cache"
 	}
+	localSubnets := asList(get("localSubnets"))
+	localSubnetList := anyStrings(localSubnets)
+	var subProxyRoutes []routing.SubscriptionProxyRoute
+	for _, pr := range directhosts.CollectProxyRoutes(subscriptions) {
+		subProxyRoutes = append(subProxyRoutes, routing.SubscriptionProxyRoute{Outbound: pr.Outbound, Domains: pr.Domains, Cidrs: pr.Cidrs})
+	}
 	routeRaw, _ := routing.BuildRoute(jsx.Get(profile, "routing"), rulesetDir, routing.RouteOptions{
 		GeoCacheDir: geoCacheDir,
 		DNSMode:     dnsMode, DirectTag: b.Direct(), BlockTag: b.Block(), DirectHostSets: directHostSets, DirectHosts: inlineHosts,
-		RejectV6For: rejectV6For, RejectQuicFor: rejectQuicFor, TunCidrs: tunCidrs, DnsmasqTag: dnsmasqTag,
+		SubscriptionProxyRoutes: subProxyRoutes,
+		RejectV6For:             rejectV6For, RejectQuicFor: rejectQuicFor, TunCidrs: tunCidrs,
 		ClientRoutes: clientRoutes, KnownOutbounds: knownOutbounds, RuleLists: routing.ParseRuleLists(get("ruleLists")),
 		PreMatchBypass: autoRedirect && directBypass, DNSDirectInbound: admitTag,
 		GhfastDirect: jsx.Truthy(get("ghfastDirect")),
+		LocalSubnets: localSubnetList,
 	})
 	route := toAny(routeRaw).(map[string]any)
 	if len(filtering.Sets) > 0 {
@@ -361,7 +377,6 @@ func BuildDetailed(args any) (map[string]any, error) {
 	if v6InTun {
 		tunAddress = []any{TunV4, TunV6}
 	}
-	localSubnets := asList(get("localSubnets"))
 	holes := []any{TunV4Net, TunV6Net}
 	if autoRedirect && dnsMode == "hijack" {
 		holes = append(append([]any{}, localSubnets...), TunV4Net, TunV6Net)
@@ -406,6 +421,9 @@ func BuildDetailed(args any) (map[string]any, error) {
 				holes = append(holes, h)
 			}
 		}
+	}
+	for _, h := range routing.PrivatePolicyPunchCIDRs(jsx.Get(profile, "routing"), localSubnetList) {
+		holes = append(holes, h)
 	}
 	routeExclude := ipx.SubtractCidrs(excludeBase, holes)
 	if autoRedirect {

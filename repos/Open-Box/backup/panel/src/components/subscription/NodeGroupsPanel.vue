@@ -150,6 +150,7 @@
                 clearable
                 globes
                 brands
+                :fill-name="builtinDraft.name"
                 :placeholder="$t('groupIconNone')"
               />
             </div>
@@ -197,6 +198,7 @@
                   clearable
                   globes
                   brands
+                  :fill-name="draft.name"
                   :placeholder="$t('groupIconNone')"
                 />
               </div>
@@ -284,17 +286,22 @@
               class="flex min-w-min flex-1 flex-wrap items-center gap-3"
             >
               <div class="flex shrink-0 items-center gap-1">
-                <label class="flex min-h-8 cursor-pointer items-center gap-2 text-xs font-medium">
+                <label
+                  class="flex min-h-8 items-center gap-2 text-xs font-medium"
+                  :class="bandwidthToggleDisabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'"
+                >
                   <span>{{ $t('bandwidthEnable') }}</span>
                   <input
-                    v-model="draft.bandwidth"
+                    v-model="bandwidthChecked"
                     type="checkbox"
                     class="toggle toggle-sm"
+                    :disabled="bandwidthToggleDisabled"
                   />
                 </label>
                 <!-- 与上游一致:说明按钮用公共 HelpTrigger(圆圈 i) -->
                 <HelpTrigger
-                  :label="$t('bandwidthHelpTitle')"
+                  aria-haspopup="dialog"
+                  :aria-label="$t('bandwidthHelpTitle')"
                   @click.stop="showBandwidthHelp = true"
                 />
               </div>
@@ -333,14 +340,18 @@
             </div>
             <div class="flex shrink-0 flex-col gap-1 sm:w-40">
               <label
+                :for="expectedStatusInputId"
                 class="text-xs font-medium"
                 v-tip="$t('groupExpectedStatusHint')"
               >{{ $t('groupExpectedStatus') }}</label>
-              <input
-                v-model="draft.expectedStatus"
-                type="text"
-                class="input input-sm w-full font-mono text-xs"
+              <TagInput
+                ref="expectedStatusInput"
+                :model-value="expectedStatusTags"
+                :input-id="expectedStatusInputId"
+                :label="$t('groupExpectedStatus')"
                 :placeholder="$t('groupExpectedStatusPlaceholder')"
+                :separator="EXPECTED_STATUS_SEPARATOR"
+                @update:model-value="setExpectedStatusTags"
               />
             </div>
           </div>
@@ -359,10 +370,95 @@
               {{ $t('failoverDropBlocked') }}
             </button>
           </div>
+          <!-- 故障转移:主备页签和当前页签设置。对齐上游 526:整块在主工具栏占满一行,顺序即优先级
+               (第一个主用,后面依次备用),拖拽排序;页签按稳定 id 认,拖完选中的还是原来那个 -->
+          <template v-if="isFailover && draft.lanes">
+            <div class="flex min-w-0 items-center justify-between gap-2">
+              <Draggable
+                v-model="draft.lanes"
+                :animation="150"
+                :force-fallback="true"
+                :fallback-tolerance="5"
+                :fallback-on-body="true"
+                :delay="200"
+                :delay-on-touch-only="true"
+                ghost-class="opacity-40"
+                item-key="id"
+                role="tablist"
+                :aria-label="$t('failoverLaneOrderHint')"
+                v-segmented
+                class="tabs-box tabs tabs-xs min-w-0 flex-nowrap overflow-x-auto overflow-y-hidden"
+              >
+                <template #item="{ element: lane, index }">
+                  <button
+                    type="button"
+                    role="tab"
+                    :class="['tab shrink-0 cursor-move whitespace-nowrap', lane.id === activeLaneId && 'tab-active']"
+                    @click="selectLane(lane.id)"
+                  >
+                    <!-- 页签栏只标角色和有效节点数;自定义名在下面当前页签那行改,不占页签栏的宽度 -->
+                    {{ laneRoleLabel(index) }}
+                    <span class="opacity-70 tabular-nums">· {{ validCount(lane) }}</span>
+                  </button>
+                </template>
+              </Draggable>
+              <!-- 最多 3 个页签(主用 + 备用 1 + 备用 2),满了加号置灰 -->
+              <button
+                type="button"
+                class="btn btn-ghost btn-circle btn-sm shrink-0"
+                :disabled="draft.lanes.length >= FAILOVER_MAX_LANES"
+                :aria-label="$t('failoverAddLane')"
+                v-tip="draft.lanes.length >= FAILOVER_MAX_LANES ? $t('failoverMaxLanes', { n: FAILOVER_MAX_LANES }) : $t('failoverAddLane')"
+                @click="addLane"
+              >
+                <PlusIcon class="h-4 w-4" />
+              </button>
+            </div>
+            <!-- 当前页签一行:图标(默认显示分组的图标,单独挑了才存自己的)· 页签名 · 自动优选/手动选择 · 删除 -->
+            <div
+              v-if="activeLane"
+              class="flex min-w-0 flex-wrap items-center gap-2 text-xs"
+            >
+              <div class="w-32 shrink-0">
+                <CountrySelect
+                  v-model="activeLaneIcon"
+                  clearable
+                  globes
+                  brands
+                  :fill-name="activeLane.name"
+                  :placeholder="$t('groupIconLabel')"
+                />
+              </div>
+              <input
+                v-model="activeLane.name"
+                type="text"
+                class="input input-sm min-w-0 flex-1"
+                :placeholder="$t('failoverLaneNamePlaceholder')"
+              />
+              <select
+                v-model="activeLaneMode"
+                v-tip="$t('failoverLaneModeHint')"
+                class="select select-sm w-auto shrink-0"
+                :aria-label="$t('failoverLaneModeHint')"
+              >
+                <option value="auto">{{ $t('failoverLaneModeAuto') }}</option>
+                <option value="manual">{{ $t('failoverLaneModeManual') }}</option>
+              </select>
+              <button
+                type="button"
+                class="btn btn-ghost btn-square btn-sm shrink-0 hover:text-error"
+                :aria-label="$t('failoverDeleteLane')"
+                v-tip="$t('failoverDeleteLane')"
+                @click="askDeleteLane(activeLane)"
+              >
+                <TrashIcon class="h-4 w-4" />
+              </button>
+            </div>
+          </template>
           <!-- 成员怎么来:动态组按关键词现算,静态组手工挑。放在这儿是因为下面整块
-               (穿梭框 / 关键词框)都归它管。故障转移只有静态一种,不给切换(也没有说明文字,与上游 v0.1.473 一致) -->
+               (穿梭框 / 关键词框)都归它管。对齐上游 526:故障转移也按当前页签切换动态组/静态组 -->
           <div
-            v-if="!isFailover"
+            v-if="modeTarget"
             class="flex flex-wrap items-center justify-between gap-2"
           >
             <div
@@ -373,31 +469,33 @@
               <button
                 type="button"
                 role="tab"
-                :class="['tab', draft.mode === 'dynamic' && 'tab-active']"
-                @click="draft.mode = 'dynamic'"
+                :aria-selected="targetMode === 'dynamic'"
+                :class="['tab', targetMode === 'dynamic' && 'tab-active']"
+                @click="setTargetMode('dynamic')"
               >
                 {{ $t('groupModeDynamic') }}
               </button>
               <button
                 type="button"
                 role="tab"
-                :class="['tab', draft.mode === 'static' && 'tab-active']"
-                @click="draft.mode = 'static'"
+                :aria-selected="targetMode === 'static'"
+                :class="['tab', targetMode === 'static' && 'tab-active']"
+                @click="setTargetMode('static')"
               >
                 {{ $t('groupModeStatic') }}
               </button>
             </div>
             <!-- 动态组:关键词 OR / AND(静态组没有) -->
             <div
-              v-if="draft.mode === 'dynamic'"
+              v-if="targetMode === 'dynamic'"
               class="ml-auto flex min-w-0 items-center gap-2"
             >
               <!-- 订阅范围:只在这条订阅的节点里按关键词匹配;存的订阅已被删掉时仍保留原值并提示 -->
               <SubscriptionFilter
                 class="w-32"
-                :model-value="draft.subscriptionIds ?? []"
+                :model-value="targetSubscriptionIds"
                 :options="subscriptionScopeOptions"
-                @update:model-value="draft.subscriptionIds = $event"
+                @update:model-value="setTargetSubscriptionIds"
               />
               <div
                 role="tablist"
@@ -408,18 +506,18 @@
                 <button
                   type="button"
                   role="tab"
-                  :aria-selected="draft.keywordMode !== 'and'"
-                  :class="['tab', draft.keywordMode !== 'and' && 'tab-active']"
-                  @click="draft.keywordMode = 'or'"
+                  :aria-selected="targetKeywordMode !== 'and'"
+                  :class="['tab', targetKeywordMode !== 'and' && 'tab-active']"
+                  @click="setTargetKeywordMode('or')"
                 >
                   OR
                 </button>
                 <button
                   type="button"
                   role="tab"
-                  :aria-selected="draft.keywordMode === 'and'"
-                  :class="['tab', draft.keywordMode === 'and' && 'tab-active']"
-                  @click="draft.keywordMode = 'and'"
+                  :aria-selected="targetKeywordMode === 'and'"
+                  :class="['tab', targetKeywordMode === 'and' && 'tab-active']"
+                  @click="setTargetKeywordMode('and')"
                 >
                   AND
                 </button>
@@ -462,7 +560,7 @@
              的老问题。行末的 › ‹ 是单条快捷键:不用先勾再按箭头,一下就挪过去。
              两侧面板各自撑满剩余高度,列表在面板内部滚动。 -->
         <div
-          v-if="draft.mode === 'static'"
+          v-if="targetMode === 'static'"
           class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-3 max-sm:grid-cols-1 max-sm:grid-rows-[minmax(0,1fr)_auto_minmax(0,1fr)]"
         >
           <div class="group-member-panel border-base-content/10 grid min-h-0 min-w-0 grid-rows-[minmax(0,max-content)_minmax(4rem,1fr)] overflow-hidden rounded-lg border">
@@ -550,96 +648,11 @@
 
           <div class="group-member-panel border-base-content/10 grid min-h-0 min-w-0 grid-rows-[minmax(0,max-content)_minmax(4rem,1fr)] overflow-hidden rounded-lg border">
             <div class="group-member-controls flex min-h-0 flex-col overflow-y-auto overscroll-contain [&>*]:shrink-0">
-              <!-- 故障转移:右侧上方是主备页签。顺序即优先级(第一个主用,后面依次备用),拖拽排序;
-                   页签按稳定 id 认,拖完选中的还是原来那个;多了在容器内横向滚动,不把弹窗撑宽 -->
-              <template v-if="isFailover && draft.lanes">
-                <div class="border-base-content/10 flex min-w-0 items-center gap-1 border-b px-2 py-1.5">
-                  <Draggable
-                    v-model="draft.lanes"
-                    :animation="150"
-                    :force-fallback="true"
-                    :fallback-tolerance="5"
-                    :fallback-on-body="true"
-                    :delay="200"
-                    :delay-on-touch-only="true"
-                    ghost-class="opacity-40"
-                    item-key="id"
-                    role="tablist"
-                    :aria-label="$t('failoverLaneOrderHint')"
-                    v-segmented
-                    class="tabs-box tabs tabs-xs min-w-0 flex-nowrap overflow-x-auto overflow-y-hidden"
-                  >
-                    <template #item="{ element: lane, index }">
-                      <button
-                        type="button"
-                        role="tab"
-                        :class="['tab shrink-0 cursor-move whitespace-nowrap', lane.id === activeLaneId && 'tab-active']"
-                        @click="selectLane(lane.id)"
-                      >
-                        <!-- 页签栏只标角色和有效节点数;自定义名在下面当前页签那行改,不占页签栏的宽度 -->
-                        {{ laneRoleLabel(index) }}
-                        <span class="opacity-70 tabular-nums">· {{ validCount(lane) }}</span>
-                      </button>
-                    </template>
-                  </Draggable>
-                  <!-- 最多 3 个页签(主用 + 备用 1 + 备用 2),满了加号置灰 -->
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-circle btn-sm shrink-0"
-                    :disabled="draft.lanes.length >= FAILOVER_MAX_LANES"
-                    :aria-label="$t('failoverAddLane')"
-                    v-tip="draft.lanes.length >= FAILOVER_MAX_LANES ? $t('failoverMaxLanes', { n: FAILOVER_MAX_LANES }) : $t('failoverAddLane')"
-                    @click="addLane"
-                  >
-                    <PlusIcon class="h-4 w-4" />
-                  </button>
-                </div>
-                <!-- 当前页签一行:图标(默认显示分组的图标,单独挑了才存自己的)· 页签名 · 删除。顺序靠拖页签调 -->
-                <div
-                  v-if="activeLane"
-                  class="border-base-content/10 flex min-w-0 items-center gap-1 border-b px-2 py-1 text-xs"
-                >
-                  <div class="w-32 shrink-0">
-                    <CountrySelect
-                      v-model="activeLaneIcon"
-                      clearable
-                      globes
-                      brands
-                      :placeholder="$t('groupIconLabel')"
-                    />
-                  </div>
-                  <input
-                    v-model="activeLane.name"
-                    type="text"
-                    class="input input-sm min-w-0 flex-1"
-                    :placeholder="$t('failoverLaneNamePlaceholder')"
-                  />
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-square btn-sm shrink-0 hover:text-error"
-                    :aria-label="$t('failoverDeleteLane')"
-                    v-tip="$t('failoverDeleteLane')"
-                    @click="askDeleteLane(activeLane)"
-                  >
-                    <TrashIcon class="h-4 w-4" />
-                  </button>
-                </div>
-              </template>
               <div class="border-base-content/10 flex flex-col gap-1 border-b px-2 py-1.5">
                 <div class="flex items-center gap-2">
                   <span class="text-xs font-medium whitespace-nowrap">
                     {{ $t('groupSelected') }} ({{ members.length }})
                   </span>
-                  <select
-                    v-if="isFailover && activeLane"
-                    v-model="activeLaneMode"
-                    v-tip="$t('failoverLaneModeHint')"
-                    class="select select-xs w-auto shrink-0"
-                    :aria-label="$t('failoverLaneModeHint')"
-                  >
-                    <option value="auto">{{ $t('failoverLaneModeAuto') }}</option>
-                    <option value="manual">{{ $t('failoverLaneModeManual') }}</option>
-                  </select>
                   <div class="relative min-w-0 flex-1">
                     <input
                       v-model="selectedFilter"
@@ -726,9 +739,9 @@
               </div>
             </div>
             <TagInput
-              v-if="draft"
+              v-if="modeTarget"
               ref="keywordInput"
-              v-model="draft.keywords"
+              v-model="targetKeywords"
               v-model:pending="keywordPending"
               unique
               clearable
@@ -736,7 +749,7 @@
               :placeholder="$t('groupKeywordsPlaceholder')"
             />
             <p class="text-base-content/50 text-xs">
-              {{ $t(draft.keywordMode === 'and' ? 'groupKeywordsAllHint' : 'groupKeywordsHint') }}
+              {{ $t(targetKeywordMode === 'and' ? 'groupKeywordsAllHint' : 'groupKeywordsHint') }}
             </p>
           </div>
           <div class="border-base-content/10 flex min-h-0 flex-col overflow-hidden rounded-lg border">
@@ -770,7 +783,7 @@
       box-class="w-full max-w-lg"
     >
       <div
-        v-if="draft"
+        v-if="modeTarget"
         class="flex flex-col gap-3 p-2"
       >
         <div
@@ -784,16 +797,16 @@
             :key="m"
             type="button"
             role="tab"
-            :aria-selected="(draft.excludeKeywordMode === 'and') === (m === 'and')"
-            :class="['tab', (draft.excludeKeywordMode === 'and') === (m === 'and') && 'tab-active']"
-            @click="draft.excludeKeywordMode = m"
+            :aria-selected="(targetExcludeKeywordMode === 'and') === (m === 'and')"
+            :class="['tab', (targetExcludeKeywordMode === 'and') === (m === 'and') && 'tab-active']"
+            @click="targetExcludeKeywordMode = m"
           >
             {{ m.toUpperCase() }}
           </button>
         </div>
         <TagInput
           ref="excludeInput"
-          v-model="draft.excludeKeywords"
+          v-model="targetExcludeKeywords"
           v-model:pending="excludePending"
           unique
           clearable
@@ -801,7 +814,7 @@
           :placeholder="$t('groupKeywordsPlaceholder')"
         />
         <p class="text-base-content/50 text-xs">
-          {{ $t(draft.excludeKeywordMode === 'and' ? 'groupExcludeKeywordsAllHint' : 'groupExcludeKeywordsHint') }}
+          {{ $t(targetExcludeKeywordMode === 'and' ? 'groupExcludeKeywordsAllHint' : 'groupExcludeKeywordsHint') }}
         </p>
       </div>
       <template #footer>
@@ -1145,7 +1158,9 @@
 import type {
   OpenboxFailoverLane,
   OpenboxFailoverSettings,
+  OpenboxGroupMode,
   OpenboxGroupType,
+  OpenboxKeywordMode,
   OpenboxProfile,
   OpenboxUserGroup,
 } from '@/api/openbox'
@@ -1219,6 +1234,7 @@ watch(showBandwidthHelp, (open) => {
 // 关键词标签输入:还没回车提交的文字放在 pending 里,保存 / 关弹窗时由 commit() 收进标签
 const keywordInput = ref<InstanceType<typeof TagInput> | null>(null)
 const excludeInput = ref<InstanceType<typeof TagInput> | null>(null)
+const expectedStatusInput = ref<InstanceType<typeof TagInput> | null>(null)
 const keywordPending = ref('')
 const excludePending = ref('')
 const showExclude = ref(false)
@@ -1227,7 +1243,7 @@ watch(showExclude, (open) => {
 })
 // 编辑器标题行里的排除词摘要:OR / AND 连接
 const excludeSummary = computed(() =>
-  (draft.value?.excludeKeywords || []).join(draft.value?.excludeKeywordMode === 'and' ? ' AND ' : ' OR '),
+  (modeTarget.value?.excludeKeywords || []).join(modeTarget.value?.excludeKeywordMode === 'and' ? ' AND ' : ' OR '),
 )
 // 提示一律走右上角那套 toast(zashboard 自带的 showNotification),不在页面里挂
 // 内联文字:内联的会把列表往下顶、切走再回来还在,而且同一屏里两种提示样式看着
@@ -1274,7 +1290,7 @@ onMounted(load)
 // 订阅范围里代表「链式代理」的那一项(和服务端、core 的 chain-proxy 一致)
 const CHAIN_PROXY_SCOPE = 'chain-proxy'
 
-// 动态组的候选:没有订阅范围时链式代理不进动态组;范围里选了「链式代理」,链式节点才是候选(见 matchedNodes)。
+// 动态组的候选:所有节点(含链式代理);范围里选订阅 /「链式代理」时按范围过滤(见 matchedNodes)。
 // 匹配文本 = 地区名 + 节点名,和服务端一致
 const allMatchNodes = computed(() =>
   availableNodes.value.map((n) => ({
@@ -1288,9 +1304,19 @@ const allMatchNodes = computed(() =>
 )
 const matchableNodes = computed(() => allMatchNodes.value.filter((n) => !n.chain))
 const hasChainNodes = computed(() => availableNodes.value.some((n) => n.chain))
+const nodeNameSet = computed(() => new Set(availableNodes.value.map((n) => n.name)))
 
 // 订阅范围:新字段 subscriptionIds(可多选);老记录只有单个 subscriptionId,折成数组
-const scopeIdsOf = (group: OpenboxUserGroup) => [
+type MemberModeTarget = {
+  mode?: OpenboxGroupMode
+  keywords?: string[]
+  keywordMode?: OpenboxKeywordMode
+  excludeKeywords?: string[]
+  excludeKeywordMode?: OpenboxKeywordMode
+  subscriptionIds?: string[]
+  subscriptionId?: string
+}
+const scopeIdsOf = (group: MemberModeTarget) => [
   ...new Set(
     (group.subscriptionIds ?? (group.subscriptionId ? [group.subscriptionId] : []))
       .map((id) => id.trim())
@@ -1300,7 +1326,7 @@ const scopeIdsOf = (group: OpenboxUserGroup) => [
 
 // 订阅范围筛选的选项;存的订阅已被删掉时仍保留原值并提示
 const subscriptionScopeOptions = computed(() => {
-  const chosen = draft.value ? scopeIdsOf(draft.value) : []
+  const chosen = modeTarget.value ? scopeIdsOf(modeTarget.value) : []
   return [
     ...groupSubscriptions.value.map((sub) => ({ value: sub.id, label: sub.name })),
     // 「链式代理」:节点池里有链式代理节点,或这个组已经选了它(链式代理删光了也别把选项吞掉)
@@ -1322,8 +1348,10 @@ const chainReachesGroup = (chainName: string, group: OpenboxUserGroup) => {
     if (chainUpstream.has(name)) return chainUpstream.get(name) ? [chainUpstream.get(name) as string] : []
     const g = others.find((x) => x.name === name)
     if (!g) return []
-    if (g.type === 'failover') return (g.lanes || []).flatMap((l) => l.members)
-    if (g.mode === 'dynamic') return scopedMatches(g, false)
+    if (g.type === 'failover') {
+      return (g.lanes || []).flatMap((l) => (l.mode === 'dynamic' ? scopedMatches(l, false, g) : l.members))
+    }
+    if (g.mode === 'dynamic') return scopedMatches(g, false, g)
     return g.members || []
   }
   const seen = new Set<string>()
@@ -1340,15 +1368,16 @@ const chainReachesGroup = (chainName: string, group: OpenboxUserGroup) => {
 }
 
 // 动态组按订阅范围和关键词挑出的节点名(skipCycle = false 时不做链式环检测,给 chainReachesGroup 里别的动态组用)
-const scopedMatches = (group: OpenboxUserGroup, skipCycle = true): string[] => {
+const scopedMatches = (group: MemberModeTarget, skipCycle = true, owner?: OpenboxUserGroup): string[] => {
   const keywords = group.keywords || []
-  // 没选订阅范围 = 所有非链式节点;选了就只在范围里的节点里匹配,范围含「链式代理」时链式节点也是候选
+  // 没选订阅范围 = 所有节点(含链式代理);选了就只在范围里的节点里匹配,范围含「链式代理」时链式节点也是候选
   const scopeIds = scopeIdsOf(group)
-  const scoped = scopeIds.length
-    ? allMatchNodes.value.filter(
-        (n) => n.scopeId && scopeIds.includes(n.scopeId) && !(skipCycle && n.chain && chainReachesGroup(n.name, group)),
-      )
-    : matchableNodes.value
+  const self = owner ?? (group as OpenboxUserGroup)
+  const scoped = allMatchNodes.value.filter((n) => {
+    if (scopeIds.length && !(n.scopeId && scopeIds.includes(n.scopeId))) return false
+    if (skipCycle && n.chain && chainReachesGroup(n.name, self)) return false
+    return true
+  })
   // 排除词:全是空词时不排除任何节点(与 core 一致);or 命中任一就移出,and 要全部命中才移出
   const excludes = (group.excludeKeywords || []).filter((kw) => kw.trim())
   const excluded = (text: string) =>
@@ -1366,12 +1395,14 @@ const scopedMatches = (group: OpenboxUserGroup, skipCycle = true): string[] => {
     .map((n) => n.name)
 }
 
-const matchedNodes = (group: OpenboxUserGroup) => scopedMatches(group)
+const matchedNodes = (group: OpenboxUserGroup) => scopedMatches(group, true, group)
+const matchedLaneNodes = (group: OpenboxUserGroup, lane: OpenboxFailoverLane) =>
+  lane.mode === 'dynamic' ? scopedMatches(lane, true, group) : lane.members
 
 const memberSummary = (group: OpenboxUserGroup) => {
   if (group.type === 'failover') {
     const lanes = group.lanes || []
-    const nodes = new Set(lanes.flatMap((l) => l.members))
+    const nodes = new Set(lanes.flatMap((l) => matchedLaneNodes(group, l).filter((m) => nodeNameSet.value.has(m))))
     return t('failoverSummary', { lanes: lanes.length, count: nodes.size })
   }
   return group.mode === 'dynamic'
@@ -1464,8 +1495,45 @@ const ensureFailoverFields = (d: OpenboxUserGroup) => {
 }
 const activeLaneId = ref('')
 const activeLane = computed(() => draft.value?.lanes?.find((l) => l.id === activeLaneId.value) ?? null)
-const nodeNameSet = computed(() => new Set(availableNodes.value.map((n) => n.name)))
-const validCount = (lane: OpenboxFailoverLane) => lane.members.filter((m) => nodeNameSet.value.has(m)).length
+// 动态/静态目标:普通组是整个组,故障转移是当前页签(对齐 526,页签也能按关键词动态挑节点)
+const modeTarget = computed<MemberModeTarget | null>(() => (isFailover.value ? activeLane.value : draft.value))
+const targetMode = computed<OpenboxGroupMode>(() => modeTarget.value?.mode ?? 'static')
+const setTargetMode = (mode: OpenboxGroupMode) => {
+  if (!modeTarget.value || targetMode.value === mode) return
+  modeTarget.value.mode = mode
+  checkedAvailable.value = []
+  checkedSelected.value = []
+}
+const targetKeywords = computed<string[]>({
+  get: () => modeTarget.value?.keywords ?? [],
+  set: (v) => { if (modeTarget.value) modeTarget.value.keywords = v },
+})
+const targetKeywordMode = computed<OpenboxKeywordMode>({
+  get: () => (modeTarget.value?.keywordMode === 'and' ? 'and' : 'or'),
+  set: (v) => { if (modeTarget.value) modeTarget.value.keywordMode = v },
+})
+const setTargetKeywordMode = (mode: OpenboxKeywordMode) => { targetKeywordMode.value = mode }
+const targetExcludeKeywords = computed<string[]>({
+  get: () => modeTarget.value?.excludeKeywords ?? [],
+  set: (v) => { if (modeTarget.value) modeTarget.value.excludeKeywords = v },
+})
+const targetExcludeKeywordMode = computed<OpenboxKeywordMode>({
+  get: () => (modeTarget.value?.excludeKeywordMode === 'and' ? 'and' : 'or'),
+  set: (v) => { if (modeTarget.value) modeTarget.value.excludeKeywordMode = v },
+})
+const targetSubscriptionIds = computed<string[]>({
+  get: () => (modeTarget.value ? scopeIdsOf(modeTarget.value) : []),
+  set: (v) => {
+    if (!modeTarget.value) return
+    modeTarget.value.subscriptionIds = [...v]
+    delete modeTarget.value.subscriptionId
+  },
+})
+const setTargetSubscriptionIds = (v: string[]) => { targetSubscriptionIds.value = v }
+const validCount = (lane: OpenboxFailoverLane) => {
+  if (lane.mode === 'dynamic' && draft.value) return scopedMatches(lane, true, draft.value).length
+  return lane.members.filter((m) => nodeNameSet.value.has(m)).length
+}
 const laneRoleLabel = (index: number) => (index === 0 ? t('failoverPrimary') : t('failoverBackupN', { n: index }))
 const laneLabelOf = (lane: OpenboxFailoverLane) => {
   const index = draft.value?.lanes?.findIndex((l) => l.id === lane.id) ?? 0
@@ -1478,6 +1546,14 @@ const allLanesSingle = computed(() => (draft.value?.lanes ?? []).every((l) => va
 const anyAutoLaneMulti = computed(() =>
   (draft.value?.lanes ?? []).some((l) => !l.manual && validCount(l) > 1),
 )
+// 526:故障转移只有「至少一个自动页签且含多个有效节点」才允许开启节点评分;其余页签下置灰并显示为关
+const bandwidthToggleDisabled = computed(() => isFailover.value && !anyAutoLaneMulti.value)
+const bandwidthChecked = computed({
+  get: () => !!draft.value?.bandwidth && !bandwidthToggleDisabled.value,
+  set: (v: boolean) => {
+    if (draft.value && !bandwidthToggleDisabled.value) draft.value.bandwidth = v
+  },
+})
 // 容差项的悬浮说明:开了带宽择优(综合评分)→ 容差不参与比较;否则按「全单节点 / 有自动多节点页签 / 只有手动多节点页签」分三种
 const toleranceTip = computed(() => {
   if (draft.value?.bandwidth) return t('groupToleranceDisabledByScoring')
@@ -1529,8 +1605,12 @@ const deleteLane = (id: string) => {
     checkedSelected.value = []
   }
 }
+const laneHasContent = (lane: OpenboxFailoverLane) => {
+  const hasText = (list?: Array<string | undefined>) => (list || []).some((v) => typeof v === 'string' && v.trim() !== '')
+  return lane.mode === 'dynamic' || hasText(lane.members) || hasText(lane.keywords) || hasText(lane.subscriptionIds) || Boolean(lane.subscriptionId?.trim())
+}
 const askDeleteLane = (lane: OpenboxFailoverLane) => {
-  if (!lane.members.length) {
+  if (!laneHasContent(lane)) {
     deleteLane(lane.id)
     return
   }
@@ -1601,12 +1681,20 @@ const paramsHoldSeconds = computed<number>({
 // 「自定义测速地址」折叠区:默认收起
 const showCustomTestUrl = ref(false)
 const customTestUrlId = `group-test-url-${Math.random().toString(36).slice(2, 8)}`
+const expectedStatusInputId = `group-expected-status-${Math.random().toString(36).slice(2, 8)}`
 
 // 类型切换:普通 ↔ 故障转移之间成员形状不同,两边各留一份草稿便于切回;组成员进不了页签的列出来拦住保存
 const lastType = ref<OpenboxGroupType>('urltest')
 const blockedMembers = ref<string[]>([])
 let normalBackup: { mode: OpenboxUserGroup['mode']; members: string[]; keywords: string[]; excludeKeywords: string[]; interval?: string } | null = null
-let failoverBackup: { lanes: OpenboxFailoverLane[] } | null = null
+let failoverBackup: { lanes: OpenboxFailoverLane[]; interval?: string; blockedMembers: string[] } | null = null
+const cloneLane = (l: OpenboxFailoverLane): OpenboxFailoverLane => ({
+  ...l,
+  members: [...l.members],
+  ...(l.keywords ? { keywords: [...l.keywords] } : {}),
+  ...(l.excludeKeywords ? { excludeKeywords: [...l.excludeKeywords] } : {}),
+  ...(l.subscriptionIds ? { subscriptionIds: [...l.subscriptionIds] } : {}),
+})
 const onTypeChange = () => {
   const d = draft.value
   if (!d) return
@@ -1617,7 +1705,8 @@ const onTypeChange = () => {
   if (next === 'failover') {
     normalBackup = { mode: d.mode, members: [...d.members], keywords: [...(d.keywords || [])], excludeKeywords: [...(d.excludeKeywords || [])], interval: d.interval }
     if (failoverBackup) {
-      d.lanes = failoverBackup.lanes.map((l) => ({ ...l, members: [...l.members] }))
+      d.lanes = failoverBackup.lanes.map(cloneLane)
+      blockedMembers.value = [...failoverBackup.blockedMembers]
     } else {
       // 已有的真实节点放进主用页签;引用了组的成员不能悄悄展开或丢掉,列出来等用户处理;
       // 只有动态规则的组进入空草稿,不自动取全量节点
@@ -1626,11 +1715,11 @@ const onTypeChange = () => {
       d.lanes = [makeLane(nodes), makeLane()]
     }
     d.members = []
-    d.interval = ''
+    d.interval = failoverBackup?.interval ?? ''
     ensureFailoverFields(d)
     activeLaneId.value = d.lanes?.[0]?.id ?? ''
   } else if (prev === 'failover') {
-    failoverBackup = { lanes: (d.lanes ?? []).map((l) => ({ ...l, members: [...l.members] })) }
+    failoverBackup = { lanes: (d.lanes ?? []).map(cloneLane), interval: d.interval, blockedMembers: [...blockedMembers.value] }
     blockedMembers.value = []
     d.mode = normalBackup?.mode ?? 'static'
     d.members = normalBackup ? [...normalBackup.members] : []
@@ -1639,8 +1728,11 @@ const onTypeChange = () => {
     d.interval = normalBackup?.interval && /^(\d+)(s|m|h)$/.test(normalBackup.interval) ? normalBackup.interval : '300s'
     if (typeof d.tolerance !== 'number') d.tolerance = 100
   }
-  // 负载均衡:检测间隔默认 120s(与上游 v0.1.387 一致)
-  if (next === 'loadbalance') d.interval = '120s'
+  // 负载均衡:检测间隔默认 300s(对齐 526);编辑已保存的负载均衡组时保留它原来的间隔
+  if (next === 'loadbalance' && prev !== 'loadbalance') {
+    const saved = editing.value?.type === 'loadbalance' && editing.value.interval?.trim()
+    d.interval = saved ? editing.value!.interval!.trim() : '300s'
+  }
   // 手动选择不会自己测速,没有带宽择优这项:切过去就清掉,免得带着旧开关存下去
   if (next === 'selector') delete d.bandwidth
   checkedAvailable.value = []
@@ -1819,7 +1911,15 @@ const moveLeft = () => {
 }
 
 // 按当前节点实时算一遍:关键词写完能立刻看到会选中谁,不用保存了再回来看
-const dynamicMatched = computed(() => (draft.value ? matchedNodes(draft.value) : []))
+const dynamicMatched = computed(() => {
+  const target = modeTarget.value
+  if (!target || targetMode.value !== 'dynamic' || !draft.value) return []
+  return scopedMatches(target, true, draft.value)
+})
+watch([modeTarget, targetMode], () => {
+  keywordPending.value = ''
+  excludePending.value = ''
+})
 
 // ---------- 自动分组 ----------
 const showAuto = ref(false)
@@ -1993,6 +2093,16 @@ const persist = async (next: OpenboxUserGroup[]) => {
 }
 
 // 「可接受状态码」:200-399 或 204,多段用 / 连接;空 / * = 用全局设置。写法不对返回 null(服务端校验同一套规则)
+const EXPECTED_STATUS_SEPARATOR = /[/,，\r\n]+/
+const expectedStatusTags = computed(() =>
+  (draft.value?.expectedStatus || '')
+    .split(EXPECTED_STATUS_SEPARATOR)
+    .map((s) => s.trim())
+    .filter(Boolean),
+)
+const setExpectedStatusTags = (tags: string[]) => {
+  if (draft.value) draft.value.expectedStatus = tags.join('/')
+}
 const normalizeExpectedStatus = (raw: string | undefined): string | null => {
   const text = (raw ?? '').trim().replace(/\s+/g, '')
   if (!text || text === '*') return ''
@@ -2013,6 +2123,7 @@ const saveDraft = async (typeChangeConfirmed = false) => {
   // 还停在输入框里没回车的关键词先收进标签,免得保存时丢掉
   keywordInput.value?.commit()
   excludeInput.value?.commit()
+  expectedStatusInput.value?.commit()
   // 保存时再做一次范围校正,避免输入框尚未触发 blur 时把临时值写进配置。
   if (draft.value.type === 'urltest' || draft.value.type === 'failover' || draft.value.type === 'loadbalance') normalizeIntervalSeconds()
   if (draft.value.type === 'selector') delete draft.value.bandwidth
@@ -2033,7 +2144,8 @@ const saveDraft = async (typeChangeConfirmed = false) => {
       return
     }
     const lanes = draft.value.lanes ?? []
-    const nonEmpty = lanes.filter((l) => validCount(l) > 0).length
+    // 526:动态页签本身就算已配置;静态页签在新建时只算当前有效节点,编辑旧组时沿用已保存成员
+    const nonEmpty = lanes.filter((l) => l.mode === 'dynamic' || (editing.value ? l.members.length > 0 : validCount(l) > 0)).length
     // 新建至少两个非空候选(只有一个候选就不是故障转移);已保存的组允许历史失效后只剩一个,
     // 但不能一个都没有
     if ((editing.value ? nonEmpty < 1 : nonEmpty < 2)) {
@@ -2084,12 +2196,11 @@ const saveDraft = async (typeChangeConfirmed = false) => {
       // 页签是唯一的成员来源:members / keywords 清空;页签名去掉首尾空白
       item = {
         ...base, mode: 'static', members: [], keywords: [],
+        ...(anyAutoLaneMulti.value ? {} : { bandwidth: false }),
         lanes: (base.lanes ?? []).map((l) => ({
-          id: l.id,
+          ...cloneLane(l),
           name: l.name.trim(),
           icon: l.icon || '',
-          members: [...l.members],
-          ...(l.manual ? { manual: true } : {}),
         })),
         failover: { ...FAILOVER_DEFAULTS, ...(base.failover || {}) },
       }

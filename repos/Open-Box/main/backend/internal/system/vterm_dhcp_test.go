@@ -40,7 +40,7 @@ func (d *dhcpFake) run(ctx context.Context, name string, args ...string) (RunRes
 	return d.fakeIP.run(ctx, name, args...)
 }
 
-const goodLease = "OB ip 192.168.1.50\nOB mask 24\nOB subnet 255.255.255.0\nOB router 192.168.1.1\nOB dns 192.168.1.1 1.1.1.1\nOB serverid 192.168.1.1\nOB lease 600\n"
+const goodLease = "LEASE ip=192.168.1.50 mask=24 router=192.168.1.1 dns=192.168.1.1 1.1.1.1\n"
 
 type scriptRec struct {
 	written map[string]os.FileMode
@@ -50,10 +50,9 @@ type scriptRec struct {
 
 func newDHCPNet(t *testing.T) (*VTermNet, *dhcpFake, *scriptRec) {
 	t.Helper()
-	n, f, _ := newVTerm(t)
+	n, f := newVTerm(t)
 	d := &dhcpFake{fakeIP: f, execOut: goodLease}
 	rec := &scriptRec{written: map[string]os.FileMode{}}
-	state := n.StateFile
 	n.Run = d.run
 	n.LookPath = func(file string) (string, error) {
 		if file == "udhcpc" {
@@ -63,9 +62,6 @@ func newDHCPNet(t *testing.T) (*VTermNet, *dhcpFake, *scriptRec) {
 	}
 	n.ScriptDir = "/run/obtest"
 	n.WriteFile = func(p string, b []byte, perm os.FileMode) error {
-		if p == state { // 记账文件照常写
-			return os.WriteFile(p, b, perm)
-		}
 		if rec.failW {
 			return errors.New("read-only file system")
 		}
@@ -73,9 +69,6 @@ func newDHCPNet(t *testing.T) (*VTermNet, *dhcpFake, *scriptRec) {
 		return nil
 	}
 	n.Remove = func(p string) error {
-		if p == state {
-			return os.Remove(p)
-		}
 		rec.removed = append(rec.removed, p)
 		return nil
 	}
@@ -84,40 +77,48 @@ func newDHCPNet(t *testing.T) (*VTermNet, *dhcpFake, *scriptRec) {
 
 func TestVTermAcquireDHCP(t *testing.T) {
 	ctx := context.Background()
-	t.Run("取到地址:清旧的 → 跑客户端 → 配地址和默认路由,脚本用完就删", func(t *testing.T) {
+	t.Run("取到地址:清旧的 → 跑客户端 → 配地址和默认路由,脚本留着(拆虚拟终端时一起删)", func(t *testing.T) {
 		n, d, rec := newDHCPNet(t)
 		v, err := n.Ensure(ctx, "br-lan")
 		if err != nil {
 			t.Fatal(err)
 		}
+		rec.removed = nil // Ensure 先拆后建时删过一次残留脚本,下面只看取址这一步
 		l, err := n.AcquireDHCP(ctx, v)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if l.IP != "192.168.1.50" || l.Mask != 24 || l.Gateway != "192.168.1.1" || l.Server != "192.168.1.1" || l.LeaseSeconds != 600 ||
+		if l.IP != "192.168.1.50" || l.Mask != 24 || l.Gateway != "192.168.1.1" ||
 			len(l.DNS) != 2 || l.DNS[0] != "192.168.1.1" || l.DNS[1] != "1.1.1.1" {
 			t.Fatalf("租约不对:%+v", l)
 		}
+		// 526 同款脚本自己配地址和路由(ip addr add / ip route replace 在脚本里),这里不再多跑一遍。
 		want := []string{
 			"ip -n openbox-probe addr flush dev obprobe1",
 			"ip -n openbox-probe route flush dev obprobe1",
 			"ip netns exec openbox-probe /sbin/udhcpc -i obprobe1 -n -q -f -t 3 -T 2 -x hostname:openbox-probe -s /run/obtest/openbox-probe-dhcp.sh",
-			"ip -n openbox-probe addr add 192.168.1.50/24 dev obprobe1",
-			"ip -n openbox-probe route add default via 192.168.1.1 dev obprobe1",
 		}
 		if strings.Join(d.dcalls, "\n") != strings.Join(want, "\n") {
 			t.Fatalf("命令不对:\n%s", strings.Join(d.dcalls, "\n"))
 		}
-		if perm, ok := rec.written["/run/obtest/openbox-probe-dhcp.sh"]; !ok || perm != 0o700 {
+		// 脚本权限 0755(526 真机 -rwxr-xr-x)
+		if perm, ok := rec.written["/run/obtest/openbox-probe-dhcp.sh"]; !ok || perm != 0o755 {
 			t.Fatalf("脚本没写或权限不对:%v", rec.written)
 		}
+		if len(rec.removed) != 0 {
+			t.Fatalf("取址完脚本不该删(和虚拟终端同生命周期,拆除时才删):%v", rec.removed)
+		}
+		// 拆掉虚拟终端:脚本一起删。
+		if err := n.Teardown(ctx); err != nil {
+			t.Fatal(err)
+		}
 		if len(rec.removed) != 1 || rec.removed[0] != "/run/obtest/openbox-probe-dhcp.sh" {
-			t.Fatalf("脚本该删:%v", rec.removed)
+			t.Fatalf("拆虚拟终端时该删脚本:%v", rec.removed)
 		}
 	})
 	t.Run("服务器没给网关:不加默认路由", func(t *testing.T) {
 		n, d, _ := newDHCPNet(t)
-		d.execOut = "OB ip 10.0.0.9\nOB mask 8\nOB router \nOB dns \n"
+		d.execOut = "LEASE ip=10.0.0.9 mask=8 router= dns=\n"
 		v, _ := n.Ensure(ctx, "br-lan")
 		l, err := n.AcquireDHCP(ctx, v)
 		if err != nil || l.Gateway != "" || len(l.DNS) != 0 {
@@ -181,6 +182,7 @@ func TestVTermAcquireDHCP(t *testing.T) {
 		}
 		d.execOut = "reason='TEST'\ninterface='obprobe1'\nnew_ip_address='192.168.1.77'\nnew_subnet_cidr='24'\nnew_subnet_mask='255.255.255.0'\nnew_routers='192.168.1.1'\nnew_domain_name_servers='192.168.1.1 8.8.4.4'\nnew_dhcp_server_identifier='192.168.1.1'\nnew_dhcp_lease_time='7200'\n"
 		v, _ := n.Ensure(ctx, "br-lan")
+		rec.removed = nil // Ensure 先拆后建时删过一次残留脚本
 		l, err := n.AcquireDHCP(ctx, v)
 		if err != nil {
 			t.Fatal(err)
@@ -234,6 +236,7 @@ func TestVTermAcquireDHCP(t *testing.T) {
 		d.execOut = "OB ip 10.9.8.7\nOB subnet 255.255.255.0\nOB router 10.9.8.1\nOB dns 10.9.8.1\nOB serverid 10.9.8.1\nOB lease 3600\n"
 		d.execCode = -1
 		v, _ := n.Ensure(ctx, "br-lan")
+		rec.removed = nil // Ensure 先拆后建时删过一次残留脚本
 		l, err := n.AcquireDHCP(ctx, v)
 		if err != nil {
 			t.Fatal(err)
@@ -254,8 +257,8 @@ func TestVTermAcquireDHCP(t *testing.T) {
 		if perm, ok := rec.written["/run/obtest/openbox-probe-dhcp.sh"]; !ok || perm != 0o700 {
 			t.Fatalf("脚本没写或权限不对:%v", rec.written)
 		}
-		if len(rec.removed) != 3 {
-			t.Fatalf("脚本、pid、租约文件都该删:%v", rec.removed)
+		if len(rec.removed) != 2 {
+			t.Fatalf("pid、租约文件该删,脚本留着(拆虚拟终端时才删):%v", rec.removed)
 		}
 	})
 	t.Run("dhclient:没拿到租约且退出码非 0:如实报错,不配东西,临时文件照删", func(t *testing.T) {
@@ -268,6 +271,7 @@ func TestVTermAcquireDHCP(t *testing.T) {
 		}
 		d.execOut, d.execCode, d.execStderr = "", 2, "No DHCPOFFERS received.\nNo working leases in persistent database - sleeping.\n"
 		v, _ := n.Ensure(ctx, "br-lan")
+		rec.removed = nil // Ensure 先拆后建时删过一次残留脚本
 		_, err := n.AcquireDHCP(ctx, v)
 		if err == nil || !strings.Contains(err.Error(), "退出码 2") || !strings.Contains(err.Error(), "sleeping") {
 			t.Fatalf("err=%v", err)
@@ -277,8 +281,8 @@ func TestVTermAcquireDHCP(t *testing.T) {
 				t.Fatalf("不该配:%s", c)
 			}
 		}
-		if len(rec.removed) != 3 {
-			t.Fatalf("临时文件该删:%v", rec.removed)
+		if len(rec.removed) != 2 {
+			t.Fatalf("pid、租约文件该删:%v", rec.removed)
 		}
 	})
 	t.Run("dhclient 回调脚本:只在父进程是 dhclient 时才结束它", func(t *testing.T) {
@@ -293,6 +297,7 @@ func TestVTermAcquireDHCP(t *testing.T) {
 		n, d, rec := newDHCPNet(t)
 		d.execOut, d.execCode, d.execStderr = "", 1, "udhcpc: started\nudhcpc: no lease, failing\n"
 		v, _ := n.Ensure(ctx, "br-lan")
+		rec.removed = nil // Ensure 先拆后建时删过一次残留脚本
 		_, err := n.AcquireDHCP(ctx, v)
 		if err == nil || !strings.Contains(err.Error(), "no lease, failing") || !strings.Contains(err.Error(), "退出码 1") {
 			t.Fatalf("err=%v", err)
@@ -302,8 +307,8 @@ func TestVTermAcquireDHCP(t *testing.T) {
 				t.Fatalf("不该配:%s", c)
 			}
 		}
-		if len(rec.removed) != 1 {
-			t.Fatalf("脚本该删:%v", rec.removed)
+		if len(rec.removed) != 0 {
+			t.Fatalf("脚本不该删(拆除时才删):%v", rec.removed)
 		}
 	})
 	t.Run("客户端起不来 / 超时", func(t *testing.T) {
@@ -321,7 +326,7 @@ func TestVTermAcquireDHCP(t *testing.T) {
 	})
 	t.Run("输出看不懂:不配地址", func(t *testing.T) {
 		n, d, _ := newDHCPNet(t)
-		d.execOut = "OB ip not-an-ip\nOB mask 24\n"
+		d.execOut = "LEASE ip=not-an-ip mask=24 router= dns=\n"
 		v, _ := n.Ensure(ctx, "br-lan")
 		if _, err := n.AcquireDHCP(ctx, v); err == nil || !strings.Contains(err.Error(), "看不懂") {
 			t.Fatalf("err=%v", err)
@@ -332,9 +337,16 @@ func TestVTermAcquireDHCP(t *testing.T) {
 			}
 		}
 	})
-	t.Run("配地址或路由失败:清掉这一头再报错", func(t *testing.T) {
+	t.Run("配地址或路由失败:清掉这一头再报错(dhcpcd 路径由本程序配)", func(t *testing.T) {
 		for _, bad := range []string{"addr add", "route add"} {
 			n, d, _ := newDHCPNet(t)
+			n.LookPath = func(f string) (string, error) {
+				if f == "dhcpcd" {
+					return "/sbin/dhcpcd", nil
+				}
+				return "", errors.New("nf")
+			}
+			d.execOut = "new_ip_address=192.168.1.77\nnew_subnet_cidr=24\nnew_routers=192.168.1.1\n"
 			d.failOn = func(l string) bool { return strings.Contains(l, bad) }
 			v, _ := n.Ensure(ctx, "br-lan")
 			if _, err := n.AcquireDHCP(ctx, v); err == nil || !strings.Contains(err.Error(), "boom") {
@@ -397,6 +409,58 @@ func TestParseDhcpcdLease(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			l, err := parseDhcpcdLease(c.in)
+			if (err == nil) != c.ok {
+				t.Fatalf("err=%v", err)
+			}
+			if c.ok && !c.check(l) {
+				t.Fatalf("%+v", l)
+			}
+		})
+	}
+}
+
+// 526 真机 /tmp/openbox-probe-dhcp.sh 是 293 字节、-rwxr-xr-x(与 462 明文 DHCP_SCRIPT 逐字节一致)。
+// 这里钉住正文大小与几个关键行,防止以后被改回自研的 "OB …" 版本。
+func TestVTermDHCPScriptMatches526(t *testing.T) {
+	if len(vtermDHCPScript) != 293 {
+		t.Fatalf("脚本应为 293 字节(526 真机),实际 %d", len(vtermDHCPScript))
+	}
+	for _, want := range []string{
+		`ip addr add "$ip/${mask:-24}" dev "$interface"`,
+		`[ -n "$router" ] && ip route replace default via "${router%% *}" dev "$interface"`,
+		`echo "LEASE ip=$ip mask=$mask router=$router dns=$dns"`,
+	} {
+		if !strings.Contains(vtermDHCPScript, want) {
+			t.Fatalf("脚本里缺 %q", want)
+		}
+	}
+	if strings.Contains(vtermDHCPScript, "OB ip") || strings.Contains(vtermDHCPScript, "serverid") {
+		t.Fatal("脚本不该再是自研的 OB 行版本")
+	}
+}
+
+func TestParseUdhcpcLease(t *testing.T) {
+	cases := []struct {
+		name, in string
+		ok       bool
+		check    func(DHCPLease) bool
+	}{
+		{"正常一行", "udhcpc: started\nLEASE ip=192.168.2.160 mask=24 router=192.168.2.1 dns=192.168.2.1\n", true,
+			func(l DHCPLease) bool {
+				return l.IP == "192.168.2.160" && l.Mask == 24 && l.Gateway == "192.168.2.1" && len(l.DNS) == 1 && l.DNS[0] == "192.168.2.1"
+			}},
+		{"掩码缺省 24", "LEASE ip=10.1.2.3 mask= router=10.1.2.1 dns=\n", true, func(l DHCPLease) bool { return l.Mask == 24 }},
+		{"没给网关和 DNS", "LEASE ip=10.0.0.9 mask=8 router= dns=\n", true, func(l DHCPLease) bool { return l.Gateway == "" && len(l.DNS) == 0 }},
+		{"网关取第一个合法的", "LEASE ip=10.1.2.3 mask=24 router=x 0.0.0.0 10.1.2.254 10.1.2.253 dns=8.8.8.8 zzz ::1 9.9.9.9\n", true,
+			func(l DHCPLease) bool { return l.Gateway == "10.1.2.254" && len(l.DNS) == 2 && l.DNS[1] == "9.9.9.9" }},
+		{"没有 LEASE 行", "OB ip 10.1.2.3\nOB mask 24\n", false, nil},
+		{"0.0.0.0 不算", "LEASE ip=0.0.0.0 mask=24 router= dns=\n", false, nil},
+		{"IPv6 不算", "LEASE ip=fe80::1 mask=24 router= dns=\n", false, nil},
+		{"空输出", "", false, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l, err := parseUdhcpcLease(c.in)
 			if (err == nil) != c.ok {
 				t.Fatalf("err=%v", err)
 			}
@@ -535,8 +599,7 @@ func realDHCPCase(t *testing.T, kind string) {
 	t.Cleanup(func() { _ = srv.Process.Kill(); _ = srv.Wait() })
 	time.Sleep(500 * time.Millisecond)
 
-	state := filepath.Join(dir, "terminal-net.json")
-	n := &VTermNet{Run: ExecRunner, StateFile: state, Namespace: "obtd-ns", HostIf: "obtd-h", PeerIf: "obtd-p",
+	n := &VTermNet{Run: ExecRunner, Namespace: "obtd-ns", HostIf: "obtd-h", PeerIf: "obtd-p",
 		LookPath: func(f string) (string, error) {
 			if f != kind {
 				return "", errors.New("nf")
@@ -547,7 +610,7 @@ func realDHCPCase(t *testing.T, kind string) {
 			return real, nil
 		},
 		ScriptDir: dir, Kill: func(int, syscall.Signal) error { return nil }}
-	t.Cleanup(func() { _, _ = n.Recover(context.Background()) })
+	t.Cleanup(func() { _, _ = n.Sweep(context.Background()) })
 	ctx := context.Background()
 	v, err := n.Ensure(ctx, br)
 	if err != nil {

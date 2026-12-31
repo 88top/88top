@@ -1,9 +1,7 @@
 <template>
-  <!-- 成员里没有组可以往下穿(比如「节点」页签里的组,成员全是节点)就整个不显示,
-       不留一个灰掉的按钮 -->
   <div
     v-if="canPenetrate"
-    class="mt-2.5"
+    class="mt-[var(--app-card-space)]"
   >
     <div class="flex flex-wrap items-center gap-3">
       <button
@@ -20,27 +18,31 @@
     </div>
 
     <div
-      v-if="isExpanded && renderedGroups.length"
-      class="border-base-300/60 mt-2 border-t"
+      v-if="isExpanded && penetratedGroups.length"
+      class="border-base-300/60 mt-[var(--app-card-space)] border-t"
     >
       <div
-        v-for="(level, index) in renderedLevels"
+        v-for="level in renderedLevels"
         :key="level.key"
-        class="border-base-300/60 border-b pt-2.5 pb-4 last:border-b-0 last:pb-0 max-md:pb-3 max-md:last:pb-0"
+        class="border-base-300/60 border-b pt-[var(--app-card-space)] pb-[var(--app-card-space)] last:border-b-0 last:pb-0"
       >
-        <!-- 故障转移组后面跟一层「当前选中页签的明细节点」;页签本身在上一层(父组那一栏)里选 -->
         <FailoverLaneDetail
           v-if="level.kind === 'lane'"
           :group-name="level.groupName"
           :lane-id="level.laneId"
+          :collapse-key="level.key"
+          :default-expanded="false"
         />
         <ProxyEmbeddedGroup
           v-else
           :name="level.groupName"
-          :level="index + 1"
+          :level="level.groupLevel"
           :root-group-name="groupNameRoot"
-          :selected-lane-id="selectedLaneFor(level.groupName)"
-          @selection-change="handleSelectionChange"
+          :collapse-key="level.key"
+          :penetration-key-prefix="level.key"
+          :configured-upstream="level.configuredUpstream"
+          :default-expanded="false"
+          :selected-lane-id="level.selectedLaneId"
           @lane-change="handleLaneChange"
         />
       </div>
@@ -49,8 +51,20 @@
 </template>
 
 <script setup lang="ts">
-import { failoverCurrentLaneId, failoverLanesOf, isFailoverGroup, isFailoverInternalTag } from '@/store/openboxFailover'
-import { getDescendantProxyGroups, getProxyGroupChains, proxyMap } from '@/store/proxies'
+import {
+  failoverCurrentLaneId,
+  failoverLanesOf,
+  isFailoverGroup,
+  isFailoverInternalTag,
+} from '@/store/openboxFailover'
+import {
+  resolveUnlockPolicyState,
+  unlockConfiguredUpstreams,
+  unlockExecTag,
+  unlockPolicyStatusByName,
+} from '@/store/openboxPolicyState'
+import { nodeUpstreams } from '@/store/openboxSiteSets'
+import { getProxyGroupChains, pendingProxySelectionFor, proxyMap } from '@/store/proxies'
 import { collapseGroupMap } from '@/store/settings'
 import { ChevronDownIcon } from '@heroicons/vue/24/outline'
 import { computed, ref, watch } from 'vue'
@@ -58,152 +72,202 @@ import { useI18n } from 'vue-i18n'
 import FailoverLaneDetail from './FailoverLaneDetail.vue'
 import ProxyEmbeddedGroup from './ProxyEmbeddedGroup.vue'
 
-// 穿透:展开站点集卡片只看到它的成员(节点 / 节点组),穿透默认收着;点「策略穿透」
-// 才把整条链(站点集 → 组 → … → 节点)一次全部摆出来,每一层的节点列表也是展开的。
-// 没有「逐层 / 到底」的模式可选——原来那套逐层展开只是多点几次鼠标。
-const props = defineProps<{
-  groupName: string
-}>()
-
+const props = defineProps<{ groupName: string }>()
 const { t } = useI18n()
 const isExpanded = ref(false)
 const groupNameRoot = props.groupName
-const selectedPenetrationGroupMap = ref<Record<string, string>>({})
 
-// 故障转移的内部子组(__fo:…)不单独成一层:父组那一层已经直接列到节点了
-const getActualNextGroupName = (groupName: string) => {
+const actualNextGroupName = (groupName: string) => {
   const next = getProxyGroupChains(groupName)[1] ?? ''
   return isFailoverInternalTag(next) ? '' : next
 }
-
-const getSelectedNextGroupName = (groupName: string) => {
-  const selectedName = selectedPenetrationGroupMap.value[groupName]
-
+const selectedNextGroupName = (groupName: string) => {
+  const selected = pendingProxySelectionFor(groupName)
+  if (!selected) return ''
+  if (isFailoverInternalTag(selected)) return ''
+  return (proxyMap.value[groupName]?.all ?? []).includes(selected) &&
+    proxyMap.value[selected]?.all?.length
+    ? selected
+    : ''
+}
+const nextGroupName = (groupName: string) => {
+  const selected = selectedNextGroupName(groupName)
+  if (selected) return selected
+  const now = proxyMap.value[groupName]?.now ?? ''
   if (
-    selectedName &&
-    !isFailoverInternalTag(selectedName) &&
-    (proxyMap.value[groupName]?.all ?? []).includes(selectedName) &&
-    proxyMap.value[selectedName]?.all?.length
+    now &&
+    !isFailoverInternalTag(now) &&
+    (proxyMap.value[groupName]?.all ?? []).includes(now) &&
+    proxyMap.value[now]?.all?.length
   ) {
-    return selectedName
+    return now
   }
-
-  return ''
+  return actualNextGroupName(groupName)
 }
-
-const buildPenetratedGroupNames = () => {
-  if (!props.groupName) {
-    return []
+const penetratedGroups = computed(() => {
+  const root = groupNameRoot
+  if (!root) return []
+  const out: string[] = []
+  const visited = new Set([root])
+  let current = root
+  for (;;) {
+    const next = nextGroupName(current)
+    if (!next || visited.has(next)) break
+    out.push(next)
+    visited.add(next)
+    current = next
   }
+  return out
+})
+const canPenetrate = computed(() => penetratedGroups.value.length > 0)
+const buttonLabel = computed(() =>
+  isExpanded.value ? t('collapsePenetration') : t('strategyPenetration'),
+)
 
-  const groupNames: string[] = []
-  const visited = new Set<string>([groupNameRoot])
-  let currentGroupName = groupNameRoot
-
-  while (true) {
-    const nextGroupName =
-      getSelectedNextGroupName(currentGroupName) || getActualNextGroupName(currentGroupName)
-
-    if (!nextGroupName || visited.has(nextGroupName)) {
-      break
-    }
-
-    groupNames.push(nextGroupName)
-    visited.add(nextGroupName)
-    currentGroupName = nextGroupName
-  }
-
-  return groupNames
-}
-
-const penetratedGroupNames = computed(() => buildPenetratedGroupNames())
-const canPenetrate = computed(() => penetratedGroupNames.value.length > 0)
-const renderedGroups = computed(() => (canPenetrate.value ? penetratedGroupNames.value : []))
-
-// 故障转移组:上面一栏选页签(不动内核),下面一栏看它的节点。没点过就看内核此刻在的那个页签
 const selectedLaneMap = ref<Record<string, string>>({})
 const selectedLaneFor = (groupName: string) => {
   if (!isFailoverGroup(groupName)) return null
   const lanes = failoverLanesOf(groupName, proxyMap.value) ?? []
   const picked = selectedLaneMap.value[groupName]
-  if (picked && lanes.some((l) => l.id === picked)) return picked
-  return failoverCurrentLaneId(groupName, lanes, proxyMap.value[groupName]?.now) ?? lanes[0]?.id ?? null
+  if (picked && lanes.some((lane) => lane.id === picked)) return picked
+  return (
+    failoverCurrentLaneId(groupName, lanes, proxyMap.value[groupName]?.now) ?? lanes[0]?.id ?? null
+  )
 }
 const handleLaneChange = (groupName: string, laneId: string) => {
   selectedLaneMap.value = { ...selectedLaneMap.value, [groupName]: laneId }
 }
-type Level = { key: string; kind: 'group'; groupName: string } | { key: string; kind: 'lane'; groupName: string; laneId: string }
+type Level =
+  | {
+      key: string
+      kind: 'group'
+      groupName: string
+      groupLevel: number
+      configuredUpstream: boolean
+      selectedLaneId: string | null
+    }
+  | { key: string; kind: 'lane'; groupName: string; groupLevel: number; laneId: string }
 const renderedLevels = computed<Level[]>(() => {
+  const root = groupNameRoot
   const out: Level[] = []
-  for (const groupName of renderedGroups.value) {
-    out.push({ key: groupName, kind: 'group', groupName })
-    if (isFailoverGroup(groupName)) {
-      const laneId = selectedLaneFor(groupName)
-      if (laneId) out.push({ key: `lane:${groupName}:${laneId}`, kind: 'lane', groupName, laneId })
+  const policyStatus = unlockPolicyStatusByName(root)
+  const policyState = resolveUnlockPolicyState(
+    root,
+    policyStatus,
+    proxyMap.value,
+    unlockExecTag(root),
+  )
+  const pushGroup = (
+    groupName: string,
+    groupLevel: number,
+    key: string,
+    configuredUpstream: boolean,
+    selectedLaneId: string | null,
+  ) => {
+    out.push({
+      key,
+      kind: 'group',
+      groupName,
+      groupLevel,
+      configuredUpstream,
+      selectedLaneId,
+    })
+    if (selectedLaneId) {
+      out.push({
+        key: `${key}:lane:${groupName}:${selectedLaneId}`,
+        kind: 'lane',
+        groupName,
+        groupLevel,
+        laneId: selectedLaneId,
+      })
     }
   }
+  penetratedGroups.value.forEach((groupName, index) => {
+    const groupLevel = index + 1
+    const baseKey = penetrationLevelKey(root, groupLevel)
+    const laneId = selectedLaneFor(groupName)
+    if (policyStatus?.logicalTarget === groupName) {
+      const lane =
+        laneId && isFailoverGroup(groupName)
+          ? (failoverLanesOf(groupName, proxyMap.value) ?? []).find((item) => item.id === laneId)
+          : null
+      const members = lane ? lane.valid : (proxyMap.value[groupName]?.all ?? [])
+      const upstreams = unlockConfiguredUpstreams({
+        policy: root,
+        group: groupName,
+        status: policyStatus,
+        proxies: proxyMap.value,
+        upstreams: nodeUpstreams.value,
+        members,
+        path: penetratedGroups.value,
+        execTag: unlockExecTag(root),
+      })
+      for (const upstream of upstreams) {
+        pushGroup(
+          upstream,
+          groupLevel,
+          `${baseKey}:chain-upstream:${groupName}:${upstream}`,
+          true,
+          selectedLaneFor(upstream),
+        )
+      }
+    }
+    // 策略被拒绝也要保留配置的前置上游组(上面已按 configuredUpstream 列出),普通层照旧显示。
+    if (policyState.kind === 'blocked' && policyStatus?.logicalTarget === groupName) {
+      // 目标层本身仍显示(让用户看见它被拒绝);其成员卡片由 ProxyEmbeddedGroup 按 blocked 处理。
+    }
+    pushGroup(groupName, groupLevel, baseKey, false, laneId)
+  })
   return out
 })
 
-const buttonLabel = computed(() =>
-  isExpanded.value ? t('collapsePenetration') : t('strategyPenetration'),
-)
-
-const handleSelectionChange = (groupName: string, nodeName: string) => {
-  const nextSelectedPenetrationGroupMap = { ...selectedPenetrationGroupMap.value }
-
-  getDescendantProxyGroups(groupName).forEach((descendantGroupName) => {
-    delete nextSelectedPenetrationGroupMap[descendantGroupName]
-  })
-
-  if (
-    (proxyMap.value[groupName]?.all ?? []).includes(nodeName) &&
-    proxyMap.value[nodeName]?.all?.length
-  ) {
-    nextSelectedPenetrationGroupMap[groupName] = nodeName
-  } else {
-    delete nextSelectedPenetrationGroupMap[groupName]
+const penetrationKeyPrefix = (groupName: string) => `penetration:${groupName}:`
+const penetrationLevelKey = (groupName: string, level: number) =>
+  `penetration:${groupName}:level-${level}`
+const clearCollapseKeys = (current: Record<string, boolean>, root: string, levels?: number[]) => {
+  if (!root) return null
+  const prefix = penetrationKeyPrefix(root)
+  const targetKeys =
+    levels && levels.length > 0 ? levels.map((level) => penetrationLevelKey(root, level)) : null
+  let changed = false
+  const next = { ...current }
+  for (const key of Object.keys(next)) {
+    if (!key.startsWith(prefix)) continue
+    if (
+      targetKeys &&
+      !targetKeys.some((levelKey) => key === levelKey || key.startsWith(`${levelKey}:`))
+    )
+      continue
+    delete next[key]
+    changed = true
   }
-
-  selectedPenetrationGroupMap.value = nextSelectedPenetrationGroupMap
+  return changed ? next : null
 }
-
-// 每一层的节点列表都展开(ProxyEmbeddedGroup 按这个 key 决定显示圆点预览还是节点卡片)
-const openRenderedGroups = (groupNames: string[]) => {
-  groupNames.forEach((_groupName, index) => {
-    collapseGroupMap.value[`penetration:${groupNameRoot}:level-${index + 1}`] = true
-  })
+const clearRenderedGroupKeys = (levels?: number[]) => {
+  const next = clearCollapseKeys(collapseGroupMap.value, groupNameRoot, levels)
+  if (next) collapseGroupMap.value = next
 }
-
 watch(canPenetrate, (value) => {
   if (!value) {
     isExpanded.value = false
-    selectedPenetrationGroupMap.value = {}
   }
 })
-
-// 链条变了(比如在某一层换选了别的组)就把新出现的层也展开
 watch(
-  renderedGroups,
-  (groupNames) => {
-    if (isExpanded.value) {
-      openRenderedGroups(groupNames)
-    }
+  penetratedGroups,
+  (groupNames, previous = []) => {
+    if (!isExpanded.value) return
+    const changedLevels: number[] = []
+    groupNames.forEach((groupName, index) => {
+      if (groupName !== previous[index]) changedLevels.push(index + 1)
+    })
+    if (changedLevels.length) clearRenderedGroupKeys(changedLevels)
   },
   { immediate: true },
 )
-
 const togglePenetration = () => {
-  if (!canPenetrate.value) {
-    return
-  }
-
-  const nextExpanded = !isExpanded.value
-
-  if (nextExpanded) {
-    openRenderedGroups(renderedGroups.value)
-  }
-
-  isExpanded.value = nextExpanded
+  if (!canPenetrate.value) return
+  const next = !isExpanded.value
+  if (next) clearRenderedGroupKeys()
+  isExpanded.value = next
 }
 </script>

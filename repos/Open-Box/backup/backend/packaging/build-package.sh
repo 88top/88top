@@ -12,7 +12,8 @@
 # 规则库:versions.env 的 INCLUDE_GEODATA=1 时,既没编也没传会直接失败——以前是静默跳过,
 # 于是「开关打开了包还是不带规则库」(真机踩过:装完 geodata/ 空的,国内直连等分流不生效)。
 #
-# 产出:<outdir>/openbox-<版本>-linux-<架构>.tar.gz 与 SHA256SUMS。
+# 产出:<outdir>/openbox-<版本>-linux-<架构>.tar.gz、SHA256SUMS,以及 OpenWrt 离线包
+# open-box-<版本>-openwrt-<x64|arm64>.{ipk,apk} 与各自的 .sha256。
 #
 # 目录布局跟 /opt/open-box 走(见 scripts/install.sh)。包里的 openwrt/ 与 debian/
 # 是同步来的上游脚本(内核服务、LuCI、安装辅助),install.sh 从包里取它们;我们自己的后端服务脚本
@@ -87,6 +88,16 @@ STAGE="$OUT/.staging-$ARCH/$TOP"
 mkdir -p "$STAGE/bin"
 
 BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# Docker 离线镜像构建脚本（对齐上游 526）会校验包内 sourceCommit；CI 用 GITHUB_SHA，
+# 本地构建回退到当前 Git HEAD。写入前统一校验 40 位十六进制，避免发出无法追踪来源的包。
+SOURCE_COMMIT="${GITHUB_SHA:-}"
+if [ -z "$SOURCE_COMMIT" ]; then
+  SOURCE_COMMIT=$(git -C "$REPO" rev-parse --verify HEAD 2>/dev/null || true)
+fi
+case "$SOURCE_COMMIT" in
+  *[!0-9a-f]*|'') die "无法确定源码提交号（需要 40 位十六进制 GITHUB_SHA 或当前 Git HEAD）" ;;
+esac
+[ "${#SOURCE_COMMIT}" -eq 40 ] || die "源码提交号长度不是 40：$SOURCE_COMMIT"
 
 info "编后端($ARCH,$VERSION)"
 ( cd "$REPO/backend" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
@@ -175,6 +186,7 @@ cat > "$STAGE/meta.json" <<METAEOF
   "panelRuntime": "go-static",
   "arch": "$ARCH_META",
   "builtAt": "$BUILT_AT",
+  "sourceCommit": "$SOURCE_COMMIT",
   "geoVersion": "${GEO_REF}"
 }
 METAEOF
@@ -241,11 +253,16 @@ else
       -singbox-version "$SINGBOX_BUILD_VERSION" ) || die "打包失败"
 fi
 
+info "生成 OpenWrt 离线安装包(.ipk / .apk)"
+( cd "$REPO/backend" && go run ./packaging/openwrtpkg \
+    -root "$STAGE" -version "$VERSION" -arch "$ARCH" -out "$OUT" \
+    -built-at "$BUILT_AT" -modes "$MODES" ) || die "OpenWrt 离线包打包失败"
+
 if [ "$KEEP_STAGING" = 1 ]; then
   info "暂存目录保留在 $STAGE"
 else
   ( cd "$OUT" && rm -rf ".staging-$ARCH" )
 fi
 
-info "完成:$OUT/openbox-$VERSION-linux-$ARCH.tar.gz"
-ls -l "$OUT"/*.tar.gz "$OUT"/SHA256SUMS 2>/dev/null >&2 || true
+info "完成:$OUT/openbox-$VERSION-linux-$ARCH.tar.gz + OpenWrt .ipk/.apk"
+ls -l "$OUT"/*.tar.gz "$OUT"/*.ipk "$OUT"/*.apk "$OUT"/*.sha256 "$OUT"/SHA256SUMS 2>/dev/null >&2 || true

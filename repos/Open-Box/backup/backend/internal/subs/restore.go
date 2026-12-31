@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/store"
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
 )
 
@@ -168,18 +169,23 @@ func cleanRecord(r Record, nodeCount int, now int64) (Record, error) {
 }
 
 // planRestore 把整理好的文件内容和现有数据合成恢复之后的订阅和节点(纯计算)。
-func planRestore(mode RestoreMode, curRecs []Record, curNodes map[string][]sub.Node, recs []Record, byID map[string][]sub.Node) ([]Record, map[string][]sub.Node, int) {
+// reserved 是非节点出站占用的名字(节点组/链式代理/目标分流/内置直连拒绝),
+// 追加时导入节点与 reserved 冲突也要像重名一样加后缀。
+func planRestore(mode RestoreMode, curRecs []Record, curNodes map[string][]sub.Node, recs []Record, byID map[string][]sub.Node, reserved map[string]bool) ([]Record, map[string][]sub.Node, int) {
 	if mode == RestoreReplace {
 		return recs, byID, 0
 	}
-	// 追加:id 冲突换新 id;节点名与现有节点(或文件里别的节点)冲突的改名。
+	// 追加:id 冲突换新 id;节点名与现有节点、文件里别的节点或 reserved 名冲突的改名。
 	usedID := make(map[string]bool, len(curRecs))
 	for _, r := range curRecs {
 		usedID[r.ID] = true
 	}
 	existing := takenTags(curRecs, curNodes, "")
-	blocked := make(map[string]bool, len(existing))
+	blocked := make(map[string]bool, len(existing)+len(reserved))
 	for k := range existing {
+		blocked[k] = true
+	}
+	for k := range reserved {
 		blocked[k] = true
 	}
 	for _, ns := range byID { // 文件里的名字也先占住,改名时不会撞上它们
@@ -206,7 +212,7 @@ func planRestore(mode RestoreMode, curRecs []Record, curNodes map[string][]sub.N
 		usedID[r.ID] = true
 		ns := make([]sub.Node, 0, len(byID[oldID]))
 		for _, n := range byID[oldID] {
-			if existing[n.Tag] {
+			if existing[n.Tag] || reserved[n.Tag] {
 				n.Tag = unique(n.Tag, nil, blocked)
 				blocked[n.Tag] = true
 				renamed++
@@ -241,26 +247,44 @@ func (s *Service) CheckRestore(_ context.Context, in RestoreInput) (*RestoreResu
 	if err != nil {
 		return nil, err
 	}
-	outRecs, outNodes, renamed := planRestore(in.Mode, curRecs, curNodes, recs, byID)
+	outRecs, outNodes, renamed := planRestore(in.Mode, curRecs, curNodes, recs, byID, s.reservedNonNodeNames())
 	return s.summary(outRecs, outNodes, len(recs), renamed), nil
 }
 
 // Restore 把 in 写进存储:replace 先清空再写,append 加在现有的后面。不联网、不重启内核。
 // 先写节点再写元数据(与 persist 一致):中途失败最多留下没人引用的节点。
-func (s *Service) Restore(_ context.Context, in RestoreInput) (*RestoreResult, error) {
+func (s *Service) Restore(ctx context.Context, in RestoreInput) (*RestoreResult, error) {
+	return s.restoreWith(ctx, s.st, in, true)
+}
+
+// RestoreTx 是事务版 Restore:读写都走 tx,供备份导入把订阅与节点写进整份导入的同一个事务。
+// 通知(长轮询唤醒)由调用方在事务提交成功后调 RestoreCommitted 发出;
+// 刷新代际在写事务时就推进,避免导入提交后旧的刷新结果再覆盖回来(回滚时只是让旧刷新多失败一次)。
+func (s *Service) RestoreTx(ctx context.Context, tx *store.Tx, in RestoreInput) (*RestoreResult, error) {
+	return s.restoreWith(ctx, tx, in, false)
+}
+
+// RestoreCommitted 在事务提交后唤醒等订阅版本变化的长轮询。
+func (s *Service) RestoreCommitted() { s.notify() }
+
+func (s *Service) restoreWith(ctx context.Context, st store.Backend, in RestoreInput, notify bool) (*RestoreResult, error) {
 	recs, byID, err := s.cleanRestore(in)
 	if err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	curRecs, curNodes, err := s.loadAll()
+	curRecs, curNodes, err := s.loadAllWith(st)
 	if err != nil {
 		return nil, err
 	}
-	outRecs, outNodes, renamed := planRestore(in.Mode, curRecs, curNodes, recs, byID)
-	if err := s.persist(outRecs, outNodes); err != nil {
+	outRecs, outNodes, renamed := planRestore(in.Mode, curRecs, curNodes, recs, byID, s.reservedNonNodeNamesWith(st))
+	if err := s.persistWith(st, outRecs, outNodes); err != nil {
 		return nil, err
+	}
+	s.bumpAllRefreshes()
+	if notify {
+		s.notify()
 	}
 	return s.summary(outRecs, outNodes, len(recs), renamed), nil
 }

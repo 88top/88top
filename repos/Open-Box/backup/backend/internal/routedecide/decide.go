@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/dnsdecide"
@@ -47,6 +48,10 @@ type Target struct {
 	DestIP netip.Addr
 	// FakeIP:内核 DNS 给这个域名的是占位地址,连接进内核时只带域名、没有目的地址。
 	FakeIP bool
+	// Port 是已知的目标端口(1-65535);0 = 不知道(端口条件记成前提)。
+	Port int
+	// Network 是已知的连接网络类型("tcp" / "udp");空按 TCP 口径处理(兼容规则路由的推算)。
+	Network string
 }
 
 // NoResolveKey 是 mihomo 规则的 no-resolve 标记(mihomo.RouteShape 写进推算形状):这条里的 IP 条件
@@ -208,17 +213,87 @@ var skipKeys = map[string]bool{
 	NoResolveKey: true,
 }
 
-// ruleMatchesNetwork 报告这条规则管不管 TCP:network 缺省就是 tcp+udp;写成 "udp" 或 ["udp"]
-// 的规则(比如「同条件 + UDP 443 → 拒绝」那条屏蔽 QUIC 的规则)和推算的这条 TCP 连接无关,整条跳过。
-// 上游 terminal/penetration 都这么处理,以前把它记成「缺端口」前提会让前提数量虚高。
-func ruleMatchesNetwork(rule map[string]any) bool {
+// targetNetwork 返回推算用的连接网络类型:没给时按 TCP 处理(规则路由 / 真实路由的推算都是 TCP 口径)。
+func targetNetwork(t Target) string {
+	if strings.EqualFold(t.Network, "udp") {
+		return "udp"
+	}
+	return "tcp"
+}
+
+// ruleMatchesNetwork 报告这条规则管不管这次连接的网络类型:network 缺省就是 tcp+udp;
+// 写成 "udp" 或 ["udp"] 的规则只和 UDP 连接有关,推算 TCP 时整条跳过(反之亦然)。
+func ruleMatchesNetwork(rule map[string]any, network string) bool {
 	v, has := rule["network"]
 	if !has || v == nil {
 		return true
 	}
 	for _, s := range strs(v) {
-		if strings.EqualFold(s, "tcp") {
+		if strings.EqualFold(s, network) {
 			return true
+		}
+	}
+	return false
+}
+
+// portMatches 按 462/511 的口径判断已知目标端口是否命中规则里的 port / port_range(两者之间是或)。
+func portMatches(rule map[string]any, port int) bool {
+	toInt := func(v any) (int, bool) {
+		switch x := v.(type) {
+		case float64:
+			if x == float64(int(x)) {
+				return int(x), true
+			}
+		case int:
+			return x, true
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
+				return n, true
+			}
+		}
+		return 0, false
+	}
+	for _, p := range strs(rule["port"]) {
+		if n, ok := toInt(p); ok && n == port {
+			return true
+		}
+	}
+	if n, ok := toInt(rule["port"]); ok && n == port {
+		return true
+	}
+	if vals, ok := rule["port"].([]any); ok {
+		for _, x := range vals {
+			if n, ok := toInt(x); ok && n == port {
+				return true
+			}
+		}
+	}
+	for _, r := range strs(rule["port_range"]) {
+		parts := strings.SplitN(strings.TrimSpace(r), ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		a, aok := toInt(parts[0])
+		b, bok := toInt(parts[1])
+		if aok && bok && port >= a && port <= b {
+			return true
+		}
+	}
+	if vals, ok := rule["port_range"].([]any); ok {
+		for _, x := range vals {
+			s, ok := x.(string)
+			if !ok {
+				continue
+			}
+			parts := strings.SplitN(strings.TrimSpace(s), ":", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			a, aok := toInt(parts[0])
+			b, bok := toInt(parts[1])
+			if aok && bok && port >= a && port <= b {
+				return true
+			}
 		}
 	}
 	return false
@@ -359,7 +434,7 @@ func Decide(ctx context.Context, v *View, sets Sets, t Target) *Decision {
 			continue
 		}
 		// 只管 UDP 的规则和推算的这条 TCP 连接无关:整条跳过,不记前提(上游同样跳过)
-		if !ruleMatchesNetwork(rule) {
+		if !ruleMatchesNetwork(rule, targetNetwork(t)) {
 			continue
 		}
 		ec := &evalCtx{ctx: ctx, sets: sets, t: t, needs: map[string]bool{}}
@@ -438,7 +513,80 @@ func assumptionRule(rule map[string]any) map[string]any {
 	return out
 }
 
+// flattenGuardLogical 把 core 生成的「正向条件 + !(domain_regex 守卫)」logical AND 规则摊平成
+// 511 penetration 响应里 matched.rule / assumption.rule 的普通规则形状:
+//
+//	logical{ rules:[{ip_cidr 或 rule_set …}, {domain_regex:[…], invert:true}], outbound } → {ip_cidr / rule_set …, outbound}
+//
+// 守卫只是让规则只对 IP 目标生效,不丢任何实际条件(和 evalRule 里 noDomain 守卫的判法一致)。
+func flattenGuardLogical(rule map[string]any) (map[string]any, bool) {
+	if t, _ := rule["type"].(string); t != "logical" {
+		return nil, false
+	}
+	if mode, _ := rule["mode"].(string); mode != "and" {
+		return nil, false
+	}
+	subs, _ := rule["rules"].([]any)
+	if len(subs) == 0 {
+		return nil, false
+	}
+	out := make(map[string]any, len(rule))
+	for k, v := range rule {
+		if k == NoResolveKey || k == "type" || k == "mode" || k == "rules" || k == "invert" {
+			continue
+		}
+		out[k] = v
+	}
+	positive := 0
+	for _, s := range subs {
+		m, ok := s.(map[string]any)
+		if !ok || m == nil {
+			return nil, false
+		}
+		if inv, _ := m["invert"].(bool); inv {
+			// core 的 noDomain 守卫只可能是 domain_regex + invert 两项;别的 invert 子规则保持原样
+			if len(m) != 2 || m["domain_regex"] == nil {
+				return nil, false
+			}
+			continue
+		}
+		if t2, _ := m["type"].(string); t2 == "logical" {
+			return nil, false
+		}
+		for k, v := range m {
+			if k == NoResolveKey {
+				continue
+			}
+			if k == "invert" {
+				if inv, _ := v.(bool); inv {
+					return nil, false
+				}
+				continue
+			}
+			if cur, has := out[k]; has {
+				a, aok := cur.([]any)
+				b, bok := v.([]any)
+				if aok && bok {
+					out[k] = append(append([]any{}, a...), b...)
+				} else {
+					out[k] = v
+				}
+			} else {
+				out[k] = v
+			}
+		}
+		positive++
+	}
+	if positive == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
 func publicRule(rule map[string]any) map[string]any {
+	if flat, ok := flattenGuardLogical(rule); ok {
+		return flat
+	}
 	out := make(map[string]any, len(rule))
 	for k, v := range rule {
 		if k == NoResolveKey {
@@ -466,7 +614,7 @@ func (e *evalCtx) evalRule(rule map[string]any) tri {
 	// 以前子规则里的 network 被当成「已满足」,于是整条逻辑规则因为「缺端口」变成前提:
 	// 真机上表现为徽标变「按前提推算」、还多一行「目标端口为  时拒绝」(端口在子规则里,前端读不到)。
 	// 上游 v0.1.511 同一条查询的前提是 0 条(2026-12-11 真机对照)。
-	if !ruleMatchesNetwork(rule) {
+	if !ruleMatchesNetwork(rule, targetNetwork(e.t)) {
 		return no
 	}
 	var res tri
@@ -552,6 +700,7 @@ func (e *evalCtx) evalDefault(rule map[string]any) tri {
 	}
 	sort.Strings(keys) // map 遍历顺序不定,按名字排,记下的前提和原因才稳定
 	addrDone := false
+	portDone := false
 	noResolve, _ := rule[NoResolveKey].(bool)
 	e.noAddr = noResolve && e.t.FakeIP && !e.dest().IsValid()
 	e.fakeOnly = e.t.FakeIP && !e.dest().IsValid()
@@ -625,8 +774,16 @@ func (e *evalCtx) evalDefault(rule map[string]any) tri {
 			e.need(NeedSourceMAC)
 			add(unknown)
 		case "port", "port_range":
-			e.need(NeedPort)
-			add(unknown)
+			if portDone {
+				continue
+			}
+			portDone = true
+			if e.t.Port > 0 {
+				add(boolTri(portMatches(rule, e.t.Port)))
+			} else {
+				e.need(NeedPort)
+				add(unknown)
+			}
 		default:
 			add(no) // 入站、协议、clash_mode 等描述连接来历的条件:见包注释
 		}

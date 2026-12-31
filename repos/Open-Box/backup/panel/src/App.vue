@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, type Ref, watch } from 'vue'
 import { RouterView } from 'vue-router'
 import ConfirmDialog from './components/common/ConfirmDialog.vue'
 import OpenboxUpdateDialog from './components/kernel/OpenboxUpdateDialog.vue'
+import ProxyGroupRulePenetrationDialog from './components/proxies/ProxyGroupRulePenetrationDialog.vue'
 import { resumeUpdateWatch } from './composables/openboxUpdate'
 import { useKeyboard } from './composables/keyboard'
 import { EMOJIS, FONTS, IS_APPLE_DEVICE } from './constant'
@@ -159,9 +160,8 @@ const blurClass = computed(() => {
 const appStyles = computed(() => {
   const r = Math.min(50, Math.max(0, Math.round(globalRadius.value || 0)))
   const fieldRadius = `${r}px`
-  const boxRadius = `${r + 1}px`
-  const navRadius = fieldRadius
-  const panelRadius = `${r + 2}px`
+  const cardRadius = `${r + 1}px`
+  const panelRadius = `${r + 3}px`
 
   return [
     backgroundImage.value,
@@ -170,14 +170,17 @@ const appStyles = computed(() => {
       '--app-space': '0.5rem',
       // 卡片内边距 / 卡片间距 / 页面边距统一用 12px(对齐上游 v0.1.394~396)
       '--app-card-space': '12px',
-      '--radius-box': boxRadius,
-      '--radius-selector': fieldRadius,
-      '--radius-field': fieldRadius,
-      '--app-radius-panel': panelRadius,
-      '--app-radius-card': boxRadius,
-      '--app-radius-nav': navRadius,
+      // 511 的半径推导:字段/选择器/导航 = R,卡片 = R+1,面板 = 卡片+2 = R+3;
+      // --radius-box 指向面板档,进度条按面板半径的 4% 取。
       '--app-radius-field': fieldRadius,
-      '--app-radius-bar': `${(r * 0.04).toFixed(1)}px`,
+      '--app-radius-card': cardRadius,
+      '--app-radius-panel': panelRadius,
+      '--radius-box': 'var(--app-radius-panel)',
+      '--radius-selector': 'var(--app-radius-field)',
+      '--radius-field': 'var(--app-radius-field)',
+      '--app-radius-nav': 'var(--app-radius-field)',
+      '--app-radius-bar': `${((r + 3) * 0.04).toFixed(1)}px`,
+      '--app-radius-round': '9999px',
     },
   ]
 })
@@ -207,8 +210,10 @@ useKeyboard()
          没有弹窗)。路由页的弹窗不受影响,因为路由是懒加载的、挂载时根节点已经在文档里了。 -->
     <OpenboxUpdateDialog v-if="appMounted" />
     <ConfirmDialog v-if="appMounted" />
+    <ProxyGroupRulePenetrationDialog v-if="appMounted" />
     <div
       ref="toast"
+      aria-live="polite"
       class="toast-sm toast toast-end toast-top z-[100000] max-w-80 text-sm md:max-w-96 md:translate-y-8"
     />
   </div>

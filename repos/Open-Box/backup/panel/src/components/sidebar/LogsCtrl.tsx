@@ -4,6 +4,7 @@ import { logSeverityLabel } from '@/helper/logSeverity'
 import { useTooltip } from '@/helper/tooltip'
 import { isMiddleScreen } from '@/helper/utils'
 import {
+  clearLogs,
   initLogs,
   isPaused,
   logFilter,
@@ -24,7 +25,8 @@ import {
 } from '@heroicons/vue/24/outline'
 import dayjs from 'dayjs'
 import { debounce } from 'lodash'
-import { computed, defineComponent, watch } from 'vue'
+import { useMediaQuery } from '@vueuse/core'
+import { computed, defineComponent, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import TextInput from '../common/TextInput.vue'
 import LogTabs from '../logs/LogTabs.vue'
@@ -69,12 +71,8 @@ export const LogLevelSelect = defineComponent({
 
     return () => (
       <select
-        class={[
-          'select select-sm',
-          isMiddleScreen.value ? 'max-w-24 min-w-0 flex-1' : 'join-item w-24 shrink-0',
-        ]}
+        class="select select-sm w-24"
         aria-label={t('logReceiveLevel')}
-        title={logSeverityLabel(logLevel.value, t)}
         v-model={logLevel.value}
         onChange={initLogs}
       >
@@ -132,7 +130,7 @@ export const LogActionButtons = defineComponent({
             class="btn btn-circle btn-sm hover:text-error"
             aria-label={t('logClear')}
             onMouseenter={(e) => showTip(e, t('logClear'))}
-            onClick={() => (logs.value = [])}
+            onClick={clearLogs}
           >
             <TrashIcon class="h-4 w-4" />
           </button>
@@ -146,6 +144,7 @@ export default defineComponent({
   setup() {
     const { t } = useI18n()
     const { showTip } = useTooltip()
+    const isNarrowSearch = useMediaQuery('(max-width: 420px)')
     const insertLogSearchHistory = debounce((log: string) => {
       if (!log) {
         return
@@ -164,6 +163,7 @@ export default defineComponent({
     }, 1500)
 
     watch(logFilter, insertLogSearchHistory)
+    onBeforeUnmount(() => insertLogSearchHistory.cancel())
 
     // 筛选项:内核支持的级别(不含静默) + 已收到日志里出现过的级别
     const logFilterLevels = computed(() => {
@@ -180,18 +180,26 @@ export default defineComponent({
 
     return () => {
       const searchInput = (
-        <div class="flex min-w-0 flex-1 items-center gap-2">
+        <div
+          class={[
+            'app-inline-gap flex flex-1 items-center',
+            isMiddleScreen.value ? 'min-w-0' : 'min-w-min',
+          ]}
+        >
           <TextInput
             v-model={logFilter.value}
-            beforeClose={true}
-            class={isMiddleScreen.value ? 'min-w-0 flex-1' : 'min-w-12 flex-1'}
-            placeholder={isMiddleScreen.value ? t('search') : `${t('search')} | Regex`}
+            class={[
+              'log-toolbar-search flex-1',
+              isMiddleScreen.value ? 'min-w-0' : 'min-w-12',
+            ]}
+            placeholder={isNarrowSearch.value ? t('search') : `${t('search')} | Regex`}
             clearable={true}
             menus={logSearchHistory.value}
             menusDeleteable={true}
             onUpdate:menus={(val) => (logSearchHistory.value = val)}
           />
           <button
+            type="button"
             class="btn btn-circle btn-sm shrink-0 max-[360px]:hidden"
             aria-label={t('ruleFormatQuery')}
             // 和连接页一样:整条 URL 整理成主机名(不带端口)再搜

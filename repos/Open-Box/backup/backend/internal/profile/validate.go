@@ -85,6 +85,9 @@ func checkAll(p map[string]any, reserved []string) error {
 	if err := checkUpdates(p); err != nil {
 		return err
 	}
+	if err := checkAutoRestart(p); err != nil {
+		return err
+	}
 	if err := checkClientRoutes(p); err != nil {
 		return err
 	}
@@ -95,6 +98,9 @@ func checkAll(p map[string]any, reserved []string) error {
 		return err
 	}
 	if err := checkDNS(p); err != nil {
+		return err
+	}
+	if err := checkUnlockSchedule(p); err != nil {
 		return err
 	}
 	if err := checkRoutingWithReserved(p, reserved); err != nil {
@@ -127,24 +133,24 @@ func wantString(m map[string]any, key, label string) (string, bool, error) {
 }
 
 func wantEnum(m map[string]any, key, label string, allowed []string) error {
-	s, ok, err := wantString(m, key, label)
-	if err != nil || !ok {
-		return err
+	v, has := m[key]
+	if !has {
+		return nil
 	}
-	for _, a := range allowed {
-		if s == a {
-			return nil
-		}
+	s, ok := v.(string)
+	if ok && slices.Contains(allowed, s) {
+		return nil
 	}
 	return fmt.Errorf("%s must be one of %s", label, strings.Join(allowed, ", "))
 }
 
 func wantRegion(m map[string]any, key, label string) error {
-	s, ok, err := wantString(m, key, label)
-	if err != nil || !ok {
-		return err
+	v, has := m[key]
+	if !has {
+		return nil
 	}
-	if !ValidRegion(s) {
+	s, ok := v.(string)
+	if !ok || !ValidRegion(s) {
 		return fmt.Errorf("%s must be one of cn, intl", label)
 	}
 	return nil
@@ -287,6 +293,10 @@ func checkRoutingWithReserved(p map[string]any, reserved []string) error {
 		if !isStr || strings.TrimSpace(s) == "" {
 			return fmt.Errorf("routing.fallbackName must be a non-empty string")
 		}
+		// 511:兜底站点集的名字同样是出站 tag,"." / ".." / 含 "/" 一律不行
+		if outboundNameInvalid(strings.TrimSpace(s)) {
+			return fmt.Errorf("routing.fallbackName must not be \".\", \"..\" or contain \"/\"")
+		}
 	}
 	if v, ok := routing["fallbackIcon"]; ok {
 		if _, isStr := v.(string); !isStr {
@@ -310,8 +320,36 @@ func checkRoutingWithReserved(p map[string]any, reserved []string) error {
 			}
 		}
 	}
+	// 514:兜底目标分流不接受解锁筛选。
+	if v, has := routing["fallback"]; has {
+		if m, ok := v.(map[string]any); ok {
+			if _, has := m["unlockFilter"]; has {
+				return fmt.Errorf("fallback target routing does not support unlockFilter")
+			}
+			if _, has := m["unlockFilterMode"]; has {
+				return fmt.Errorf("fallback target routing does not support unlockFilterMode")
+			}
+		}
+	}
+	if v, has := routing["fallbackUnlockFilter"]; has {
+		if s, ok := v.([]any); ok && len(s) > 0 {
+			return fmt.Errorf("fallback target routing does not support unlockFilter")
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			return fmt.Errorf("fallback target routing does not support unlockFilter")
+		}
+	}
+	if _, has := routing["fallbackUnlockFilterMode"]; has {
+		return fmt.Errorf("fallback target routing does not support unlockFilterMode")
+	}
 	if v, has := routing["custom"]; has {
-		if err := validateCustomPolicy(v); err != nil {
+		if err := validateCustomPolicyMerged(v); err != nil {
+			return err
+		}
+	}
+	// 511:目标覆写(把某个目标钉到某个站点集),每项 {target, policyId}
+	if v, has := routing["targetOverrides"]; has {
+		if err := validateTargetOverrides(v); err != nil {
 			return err
 		}
 	}
@@ -363,7 +401,7 @@ func checkDNS(p map[string]any) error {
 	if err := wantRegion(dns, "region", "dns.region"); err != nil {
 		return err
 	}
-	for _, k := range []string{"split", "fakeIpForProxy", "listen53"} {
+	for _, k := range []string{"fakeIpForProxy", "listen53"} {
 		if err := wantBool(dns, k, "dns."+k); err != nil {
 			return err
 		}
@@ -402,6 +440,66 @@ func checkDNS(p map[string]any) error {
 		if err := checkExtras(dns, side+"Extras", "dns."+side+"Extras"); err != nil {
 			return err
 		}
+	}
+	return checkRegionDnsError(dns)
+}
+
+// checkDNSRawEnums 在合并前检查显式写了 null / 非字符串的 DNS 枚举字段:
+// main 的 Merge 会把 null 当删键,而 511 对这些字段的 null 直接报枚举错误。
+func checkDNSRawEnums(patch map[string]any) error {
+	dns, ok := patch["dns"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	check := func(key, label string, allowed []string) error {
+		v, has := dns[key]
+		if !has {
+			return nil
+		}
+		s, isStr := v.(string)
+		if !isStr || !slices.Contains(allowed, s) {
+			return fmt.Errorf("%s must be one of %s", label, strings.Join(allowed, ", "))
+		}
+		return nil
+	}
+	if err := check("mode", "dns.mode", dnsModes); err != nil {
+		return err
+	}
+	if v, has := dns["region"]; has {
+		s, isStr := v.(string)
+		if !isStr || !ValidRegion(s) {
+			return fmt.Errorf("dns.region must be one of cn, intl")
+		}
+	}
+	for _, side := range []string{"direct", "proxy"} {
+		if err := check(side+"Protocol", "dns."+side+"Protocol", dnsProtocols); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkRegionDnsError 对齐 511 regionDnsError:路由器在中国大陆(dns.region 不是 intl)时,
+// 代理侧 DNS 不能是系统上游(wan),主上游和任一备用都算。
+func checkRegionDnsError(dns map[string]any) error {
+	if r, _ := dns["region"].(string); r == "intl" {
+		return nil
+	}
+	bad := false
+	if p, ok := dns["proxy"].(string); ok && p == WAN {
+		bad = true
+	}
+	if extras, ok := dns["proxyExtras"].([]any); ok {
+		for _, e := range extras {
+			if m, ok := e.(map[string]any); ok {
+				if s, ok := m["server"].(string); ok && s == WAN {
+					bad = true
+				}
+			}
+		}
+	}
+	if bad {
+		return fmt.Errorf("路由器在中国大陆时,代理 DNS 不能用上游 DNS:中国大陆的 DNS 对境外域名有污染")
 	}
 	return nil
 }
@@ -555,6 +653,9 @@ func checkDomainUpstreams(dns map[string]any) error {
 	if !isList {
 		return fmt.Errorf("dns.domainUpstreams.rules 必须为数组")
 	}
+	if len(rules) > maxDomainUpstreamRules {
+		return fmt.Errorf("dns.domainUpstreams 规则数量不能超过 %d 条", maxDomainUpstreamRules)
+	}
 	for i, e := range rules {
 		item, isItem := e.(map[string]any)
 		if !isItem {
@@ -573,6 +674,16 @@ func checkDomainUpstreamRule(r map[string]any, label string) error {
 			return fmt.Errorf("%s.enabled 必须为布尔值", label)
 		}
 	}
+	if v, has := r["id"]; has {
+		if _, isStr := v.(string); !isStr {
+			return fmt.Errorf("%s.id 必须为字符串", label)
+		}
+	}
+	if v, has := r["note"]; has {
+		if _, isStr := v.(string); !isStr {
+			return fmt.Errorf("%s.note 必须为字符串", label)
+		}
+	}
 	if v, has := r["matchType"]; has {
 		mt, isStr := v.(string)
 		if !isStr || (mt != "domain" && mt != "domainSuffix") {
@@ -580,19 +691,21 @@ func checkDomainUpstreamRule(r map[string]any, label string) error {
 		}
 	}
 	matchType, _, _ := wantString(r, "matchType", label+".matchType")
-	proto, _, err := wantString(r, "protocol", label+".protocol")
-	if err != nil {
-		return err
-	}
-	if proto == "" {
-		proto = "udp"
-	}
-	if !slices.Contains(dnsProtocols, proto) {
-		return fmt.Errorf("%s.protocol 上游 DNS 协议无效", label)
+	proto := ""
+	if v, has := r["protocol"]; has && v != nil {
+		s, isStr := v.(string)
+		if !isStr {
+			return fmt.Errorf("%s.protocol 必须为字符串", label)
+		}
+		proto = s
+		if proto != "" && !slices.Contains(dnsProtocols, proto) {
+			q, _ := json.Marshal(v)
+			return fmt.Errorf("%s.protocol 不支持 %s", label, string(q))
+		}
 	}
 	server, present, err := wantString(r, "server", label+".server")
 	if err != nil {
-		return err
+		return fmt.Errorf("%s.server 必须为字符串", label)
 	}
 	if !present || strings.TrimSpace(server) == "" {
 		return fmt.Errorf("%s.server 不能为空", label)
@@ -600,13 +713,25 @@ func checkDomainUpstreamRule(r map[string]any, label string) error {
 	if strings.EqualFold(strings.TrimSpace(server), WAN) {
 		return fmt.Errorf("%s.server 不能使用 wan", label)
 	}
+	if proto == "" {
+		// 511:协议缺省 / 空 / null 时按地址协议头推断(https:// → https,tls:// → tls,其余 udp)。
+		lower := strings.ToLower(strings.TrimSpace(server))
+		switch {
+		case strings.HasPrefix(lower, "https://"):
+			proto = "https"
+		case strings.HasPrefix(lower, "tls://"):
+			proto = "tls"
+		default:
+			proto = "udp"
+		}
+	}
 	if err := validUpstreamAddr(server, proto, label+".server"); err != nil {
 		return fmt.Errorf("%s.server 上游 DNS 地址无效", label)
 	}
 	if err := checkDNSUpstreamPort(r, "port", label+".port"); err != nil {
 		return fmt.Errorf("%s.port 端口无效", label)
 	}
-	if err := checkBootstrap(r, "bootstrap", label); err != nil {
+	if err := checkDomainUpstreamBootstrap(r); err != nil {
 		return err
 	}
 	// 域名为空时这条规则不会生效,与其让用户以为改了,不如直接告诉他。
@@ -616,18 +741,86 @@ func checkDomainUpstreamRule(r map[string]any, label string) error {
 		return fmt.Errorf("%s.domains 必须为非空数组", label)
 	}
 	if len(domains) > 64 {
-		return fmt.Errorf("%s.domains 最多 64 个域名", label)
+		return fmt.Errorf("%s.domains 数量不能超过 64 个", label)
 	}
 	for i, d := range domains {
 		str, isStr := d.(string)
 		if !isStr {
 			continue
 		}
-		if normalizeDomainUpstreamHost(str, matchType == "domainSuffix") == "" {
+		if !validDomainUpstreamDomain(str, matchType == "domainSuffix") {
 			return fmt.Errorf("%s.domains[%d] 域名格式无效", label, i)
 		}
 	}
 	return nil
+}
+
+// checkDomainUpstreamBootstrap 对齐 511:domainUpstreams 规则的 bootstrap 报错不带规则前缀。
+func checkDomainUpstreamBootstrap(r map[string]any) error {
+	v, has := r["bootstrap"]
+	if !has || v == nil {
+		return nil
+	}
+	item, isObj := v.(map[string]any)
+	if !isObj {
+		return fmt.Errorf("bootstrap must be an object")
+	}
+	server, present, err := wantString(item, "server", "bootstrap.server")
+	if err != nil {
+		return fmt.Errorf(`bootstrap.server must be an IP address or "wan"`)
+	}
+	server = strings.TrimSpace(server)
+	if !present || server == "" {
+		return fmt.Errorf(`bootstrap.server must be an IP address or "wan"`)
+	}
+	if server != WAN {
+		if _, err := netip.ParseAddr(server); err != nil {
+			return fmt.Errorf(`bootstrap.server must be an IP address or "wan"`)
+		}
+	}
+	if v, has := item["protocol"]; has {
+		pr, isStr := v.(string)
+		if !isStr || (pr != "udp" && pr != "tcp") {
+			return fmt.Errorf("bootstrap.protocol must be udp or tcp")
+		}
+	}
+	if n, has, err := wantInt(item, "port", "bootstrap.port"); err != nil || (has && (n < 1 || n > 65535)) {
+		return fmt.Errorf("bootstrap.port must be 1-65535")
+	}
+	return nil
+}
+
+// validDomainUpstreamDomain 对齐 511 的域名格式校验:允许单标签/IP、下划线、字母数字与中间连字符,
+// 不允许首尾连字符、空标签、通配符(后缀形态先剥掉开头的 "*. " / ".")、总长 >253 或单标签 >63;
+// 允许末尾一个点。仅校验,不改写存储值。
+func validDomainUpstreamDomain(raw string, suffix bool) bool {
+	s := strings.TrimSpace(raw)
+	if suffix {
+		if strings.HasPrefix(s, "*.") {
+			s = s[2:]
+		} else if strings.HasPrefix(s, ".") {
+			s = s[1:]
+		}
+	}
+	s = strings.TrimRight(s, ".")
+	if s == "" || len(s) > 253 || strings.ContainsAny(s, "* \t\r\n") {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+				return false
+			}
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeDomainUpstreamHost:与 core 的 routing.normalizeDomainUpstreamHost 同一口径(去空白、转小写、
@@ -861,6 +1054,27 @@ func checkUpdates(p map[string]any) error {
 	return nil
 }
 
+func checkAutoRestart(p map[string]any) error {
+	ar, err := wantObject(p, "autoRestart", "autoRestart")
+	if err != nil || ar == nil {
+		return err
+	}
+	if err := wantBool(ar, "enabled", "autoRestart.enabled"); err != nil {
+		return err
+	}
+	if n, ok, err := wantInt(ar, "hour", "autoRestart.hour"); err != nil {
+		return fmt.Errorf("autoRestart.hour must be an integer 0-23")
+	} else if ok && (n < 0 || n > 23) {
+		return fmt.Errorf("autoRestart.hour must be an integer 0-23")
+	}
+	if n, ok, err := wantInt(ar, "days", "autoRestart.days"); err != nil {
+		return fmt.Errorf("autoRestart.days must be an integer 1-30")
+	} else if ok && (n < 1 || n > 30) {
+		return fmt.Errorf("autoRestart.days must be an integer 1-30")
+	}
+	return nil
+}
+
 // checkEntryDNS 校验链式代理和终端分流条目里的自定义 DNS（{ url, bootstrap? }，对齐上游
 // engine/node-dns.mjs validateNodeDns）：url 只收 https:// DoH，主机是域名时必须有 IP 形式的 bootstrap。
 func checkEntryDNS(p map[string]any) error {
@@ -885,9 +1099,29 @@ func checkEntryDNS(p map[string]any) error {
 			if err := validateEntryDNSValue(raw); err != nil {
 				return fmt.Errorf("%s%s", prefix, err.Error())
 			}
+			// 511:终端分流里「不进内核」「只让这些进内核」没有固定出口,配了自定义 DNS(有 url)
+			// 就没有意义,保存时直接拒绝。dns 是空对象 / url 为空时视同没配(与 511 一致)。
+			if key == "clientRoutes" && entryDNSUrlSet(raw) {
+				if b, _ := m["bypass"].(bool); b {
+					return fmt.Errorf("clientRoutes[].dns requires a fixed outbound")
+				}
+				if a, _ := m["admit"].(bool); a {
+					return fmt.Errorf("clientRoutes[].dns requires a fixed outbound")
+				}
+			}
 		}
 	}
 	return nil
+}
+
+// entryDNSUrlSet 报告条目里的自定义 DNS 是否填了 url(去空白后非空)。
+func entryDNSUrlSet(raw any) bool {
+	m, ok := raw.(map[string]any)
+	if !ok || m == nil {
+		return false
+	}
+	u, _ := m["url"].(string)
+	return strings.TrimSpace(u) != ""
 }
 
 func validateEntryDNSValue(raw any) error {
@@ -1027,4 +1261,35 @@ func anyNonEmpty(modes map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// checkUnlockSchedule 校验 514 的目标分流解锁定时复测配置。
+func checkUnlockSchedule(p map[string]any) error {
+	v, ok := p["unlockSchedule"]
+	if !ok {
+		return nil
+	}
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return fmt.Errorf("unlockSchedule must be an object")
+	}
+	if raw, has := m["intervalDays"]; has {
+		f, isNum := raw.(float64)
+		if i, isInt := raw.(int); isInt {
+			f = float64(i)
+		}
+		if !isNum || f != math.Trunc(f) || (f != 1 && f != 3 && f != 7) {
+			return fmt.Errorf("unlockSchedule.intervalDays must be 1, 3, or 7")
+		}
+	}
+	if raw, has := m["startHour"]; has {
+		f, isNum := raw.(float64)
+		if i, isInt := raw.(int); isInt {
+			f = float64(i)
+		}
+		if !isNum || f != math.Trunc(f) || f < 0 || f > 23 {
+			return fmt.Errorf("unlockSchedule.startHour must be an integer between 0 and 23")
+		}
+	}
+	return nil
 }

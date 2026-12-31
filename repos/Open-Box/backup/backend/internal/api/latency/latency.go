@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -44,6 +45,8 @@ type Profiles interface {
 // HistoryRecorder 记延迟历史(*latencyhistory.Service 满足);为 nil 时不记、响应也不带 history。
 type HistoryRecorder interface {
 	Record(ctx context.Context, entries []latencyhistory.Item) (latencyhistory.History, error)
+	// RecordWithInfo 同 Record,另外带回本次改到的名字与前后 updatedAt(516:historyScope=batch 的增量历史)
+	RecordWithInfo(ctx context.Context, entries []latencyhistory.Item) (latencyhistory.Recorded, error)
 }
 
 // Deps 是本分组的依赖。
@@ -90,9 +93,16 @@ type nodesReq struct {
 	RenameOptions map[string]any  `json:"renameOptions"`
 	NodeDNS       map[string]any  `json:"nodeDns"`
 	Tags          []string        `json:"tags"`
+	// 526:预览测速可选 testUrl(不合法/没传就用档案里的测速地址);occurrences[i] 是 tags[i]
+	// 在该原名里的第几个(从 0 数,浮点向下取整,负数 / 非数字按 0)。用 any 收:
+	// 上游对非数组 / 非数字不报错,统一按 0。
+	TestURL     any `json:"testUrl"`
+	Occurrences any `json:"occurrences"`
 	// 已保存节点
 	Jobs     []storedJob `json:"jobs"`
 	Progress bool        `json:"progress"`
+	// 516:historyScope = batch(只回本批变了的名字) / none(不回历史);缺省或其它值 = 整份
+	HistoryScope string `json:"historyScope"`
 
 	TimeoutMs int `json:"timeoutMs"`
 }
@@ -192,6 +202,47 @@ func validJobURL(s string) bool {
 	return false
 }
 
+// previewOccurrenceList 取 occurrences:只有严格是数组且与 tags 等长才生效(462/526 同款);
+// 其余情况(缺省、非数组、长度不对)整份忽略,按同名标签的出现次序回退。
+func previewOccurrenceList(raw any, n int) []any {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) != n {
+		return nil
+	}
+	return arr
+}
+
+// previewOccurrenceAt 取某一项的 occurrence:正数向下取整(526 接受 1.9 → 1、0.2 → 0);
+// 非数字 / 负数 / 缺项按 fallback(该标签在本次请求里是第几次出现,从 0 数)。
+// 极大的值不必精确转 int,超过任何实际节点数即可。
+func previewOccurrenceAt(arr []any, index, fallback int) int {
+	if arr == nil || index < 0 || index >= len(arr) {
+		return fallback
+	}
+	f, ok := arr[index].(float64)
+	if !ok || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return fallback
+	}
+	if f >= 1_000_000 {
+		return 1_000_000
+	}
+	return int(math.Floor(f))
+}
+
+// previewTestURL 取请求里的 testUrl:只认合法的 http(s) 地址(与测速任务同一口径),
+// 没传 / 非字符串 / 不合法时沿用档案里的测速地址(526 实测:非法 testUrl 不报错,回落默认)。
+func previewTestURL(raw any, fallback string) string {
+	s, ok := raw.(string)
+	if !ok {
+		return fallback
+	}
+	s = strings.TrimSpace(s)
+	if !validJobURL(s) {
+		return fallback
+	}
+	return s
+}
+
 func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if rerr != nil {
@@ -272,6 +323,8 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 		built *singbox.Built
 		jobs  []probe.Job
 		err   error
+		// 预览里没找到的目标(原名 / 同名序号越界):526 的临时测速返回带 error:"not found"
+		previewMissing []bool
 	)
 	if req.isPreview() {
 		if len(req.Tags) == 0 {
@@ -288,7 +341,7 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 			fail(w, err, "解析订阅失败")
 			return
 		}
-		ov, err := singbox.PreviewOverride(nodes, req.NodeDNS, req.Name)
+		ov, nodeTags, err := singbox.PreviewOverrideTagged(nodes, req.NodeDNS, req.Name)
 		if err != nil {
 			fail(w, err, "准备测速失败")
 			return
@@ -297,10 +350,34 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 			fail(w, err, "生成配置失败")
 			return
 		}
-		u := h.testURL(ctx)
+		// 526:tags 里是预览表显示的原名(originalTag),occurrences 是它在同名里的序号。
+		// 按预览节点的顺序(与预览表 / PreviewEntry 一致)取对应节点在临时配置里的 tag。
+		byOriginal := make(map[string][]string, len(nodes))
+		for i := range nodes {
+			orig := nodes[i].OriginalTag
+			if orig == "" {
+				orig = nodes[i].Tag
+			}
+			byOriginal[orig] = append(byOriginal[orig], nodeTags[i])
+		}
+		fallbackURL := h.testURL(ctx)
+		u := previewTestURL(req.TestURL, fallbackURL)
 		exp := h.testExpected(ctx) // 预览测的就是全局地址:可接受状态码与已保存节点同一套
-		for _, t := range req.Tags {
-			jobs = append(jobs, probe.Job{Tag: t, URL: u, Expected: exp})
+		previewMissing = make([]bool, len(req.Tags))
+		occList := previewOccurrenceList(req.Occurrences, len(req.Tags))
+		seenRequested := make(map[string]int, len(req.Tags))
+		for i, t := range req.Tags {
+			fallback := seenRequested[t]
+			seenRequested[t]++
+			occ := previewOccurrenceAt(occList, i, fallback)
+			jobTag := ""
+			if list := byOriginal[t]; occ >= 0 && occ < len(list) {
+				jobTag = list[occ]
+			}
+			if jobTag == "" {
+				previewMissing[i] = true
+			}
+			jobs = append(jobs, probe.Job{Tag: jobTag, URL: u, Expected: exp})
 		}
 	} else {
 		if len(req.Jobs) == 0 {
@@ -346,12 +423,17 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 			fail(w, err, "测速失败")
 			return
 		}
+		for i, missing := range previewMissing {
+			if missing && i < len(res) {
+				res[i] = probe.Result{Reason: "not-found", Error: "not found"}
+			}
+		}
 		httpx.JSON(w, http.StatusOK, map[string]any{"results": res})
 		return
 	}
 
 	if req.Progress {
-		h.streamStored(w, r, jobs, opt, req.Jobs)
+		h.streamStored(w, r, jobs, opt, req.Jobs, req.HistoryScope)
 		return
 	}
 	res, err := h.runStored(ctx, jobs, opt, nil)
@@ -360,8 +442,8 @@ func (h *handlers) nodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{"results": res}
-	if hist := h.record(ctx, req.Jobs, res); hist != nil {
-		out["history"] = hist
+	if rec := h.record(ctx, req.Jobs, res); rec != nil {
+		addRecorded(out, rec, req.HistoryScope)
 	}
 	httpx.JSON(w, http.StatusOK, out)
 }
@@ -532,13 +614,46 @@ func isFailedReason(reason string) bool {
 	return false
 }
 
-// record 把已保存节点的测速结果记进延迟历史,返回整份最新的历史;不记(没接历史 / 全都 record=false / 写盘失败)返回 nil。
+// recordOutcome 是一次测速记录的结果。
+type recordOutcome struct {
+	history           latencyhistory.History
+	changed           latencyhistory.History
+	updatedAt         int64
+	previousUpdatedAt int64
+}
+
+// addRecorded 按请求的 historyScope 把记录结果放进响应(516):
+//   - "batch":只回本次变了的名字(完整样本列表)+ historyScope/previousUpdatedAt/updatedAt;
+//   - "none":不回 history,只回 historyScope/previousUpdatedAt/updatedAt;
+//   - 缺省或其它值:整份 history + updatedAt(与旧形状兼容,多了 updatedAt)。
+func addRecorded(out map[string]any, rec *recordOutcome, scope string) {
+	if rec == nil {
+		return
+	}
+	switch scope {
+	case "batch":
+		out["history"] = rec.changed
+		out["historyScope"] = "batch"
+		out["previousUpdatedAt"] = rec.previousUpdatedAt
+		out["updatedAt"] = rec.updatedAt
+	case "none":
+		out["historyScope"] = "none"
+		out["previousUpdatedAt"] = rec.previousUpdatedAt
+		out["updatedAt"] = rec.updatedAt
+	default:
+		out["history"] = rec.history
+		out["updatedAt"] = rec.updatedAt
+	}
+}
+
+// record 把已保存节点的测速结果记进延迟历史;不记(没接历史 / 写盘失败)返回 nil,
+// 但「没有一条可记」(全是 record=false / not-found)仍返回结果——516 起整份响应也带 history 和 updatedAt。
 // 测速本身已经成功,记历史失败不该让它整体失败。
 // 只记真测过的:通了记耗时(至少 1),超时 / 被拒 / 失败记 0;invalid / not-found 这类「根本没测」的不记。
 // 内核 15 秒去重复用的结果(reused=true)同样要记:这个结果可能是内核后台健康检查刚测出来的,
 // 面板的延迟历史里还没有这一笔;跳过会让面板继续显示上一次的旧值(第一次手动测速后卡片残留旧成功数/旧延迟)。
 // 节点组经临时实例测出来的结果不知道当时选中了哪个节点,所以这里的样本不带 node(内核同步来的带)。
-func (h *handlers) record(ctx context.Context, jobs []storedJob, res []probe.Result) latencyhistory.History {
+func (h *handlers) record(ctx context.Context, jobs []storedJob, res []probe.Result) *recordOutcome {
 	if h.History == nil || len(jobs) == 0 || len(res) != len(jobs) {
 		return nil
 	}
@@ -560,42 +675,36 @@ func (h *handlers) record(ctx context.Context, jobs []storedJob, res []probe.Res
 		default:
 			continue
 		}
-		// 手动测速记的样本一律带 src=probe(上游 v0.1.511 的口径:内核定时测的同步进来时不带 src)。
-		entries = append(entries, latencyhistory.Item{Name: j.Tag, Sample: latencyhistory.Sample{Time: now, Delay: delay, Src: "probe"}})
+		// 手动测速记的样本一律带 src=probe(上游 v0.1.511 的口径:内核定时测的同步进来时不带 src),
+		// 并带上实际测的地址 / 期望状态(511 节点样本的形状:没有 url 的旧样本前端按地址过滤时会被忽略)。
+		smp := latencyhistory.Sample{Time: now, Delay: delay, Src: "probe"}
+		if u := strings.TrimSpace(j.URL); u != "" {
+			smp.URL = u
+			exp := strings.TrimSpace(j.Expected)
+			smp.Expected = &exp
+		}
+		entries = append(entries, latencyhistory.Item{Name: j.Tag, Sample: smp})
 	}
-	if len(entries) == 0 {
-		// 511:有可记录任务(如全是 not-found)时仍回带整份 history;全部显式 record=false 时不带 history。
-		anyRecord := false
-		for _, j := range jobs {
-			if j.Record == nil || *j.Record {
-				anyRecord = true
-				break
-			}
-		}
-		if !anyRecord {
-			return nil
-		}
-		hist, err := h.History.Record(ctx, nil)
-		if err != nil {
-			return nil
-		}
-		if hist == nil {
-			hist = latencyhistory.History{}
-		}
-		return hist
-	}
-	hist, err := h.History.Record(ctx, entries)
+	out, err := h.History.RecordWithInfo(ctx, entries)
 	if err != nil {
 		return nil
 	}
-	if hist == nil {
-		hist = latencyhistory.History{}
+	if out.History == nil {
+		out.History = latencyhistory.History{}
 	}
-	return hist
+	if out.Changed == nil {
+		out.Changed = latencyhistory.History{}
+	}
+	return &recordOutcome{
+		history:           out.History,
+		changed:           out.Changed,
+		updatedAt:         out.UpdatedAt,
+		previousUpdatedAt: out.PreviousUpdatedAt,
+	}
 }
 
 // streamStored 回 NDJSON:每测完一个任务一行 {"done":[下标]},最后一行是 {"results":[...]}(出错则 {"error":"..."})。
-func (h *handlers) streamStored(w http.ResponseWriter, r *http.Request, jobs []probe.Job, opt probe.Options, stored []storedJob) {
+func (h *handlers) streamStored(w http.ResponseWriter, r *http.Request, jobs []probe.Job, opt probe.Options, stored []storedJob, historyScope string) {
 	var mu sync.Mutex
 	wrote := false
 	fl, _ := w.(http.Flusher)
@@ -616,6 +725,10 @@ func (h *handlers) streamStored(w http.ResponseWriter, r *http.Request, jobs []p
 		defer mu.Unlock()
 		line(map[string]any{"done": []int{i}})
 	}
+	// 516 对照(462/526 同):开流先报一行空 done,让客户端立刻拿到响应头与首行。
+	mu.Lock()
+	line(map[string]any{"done": []int{}})
+	mu.Unlock()
 	res, err := h.runStored(r.Context(), jobs, opt, onDone)
 	mu.Lock()
 	defer mu.Unlock()
@@ -632,8 +745,8 @@ func (h *handlers) streamStored(w http.ResponseWriter, r *http.Request, jobs []p
 		return
 	}
 	out := map[string]any{"results": res}
-	if hist := h.record(r.Context(), stored, res); hist != nil {
-		out["history"] = hist
+	if rec := h.record(r.Context(), stored, res); rec != nil {
+		addRecorded(out, rec, historyScope)
 	}
 	line(out)
 }
@@ -710,7 +823,8 @@ func decodeChainReq(raw []byte) (chainReq, string) {
 	return req, ""
 }
 
-func probeableNode(cfg map[string]any, leaf string) bool {
+// probeableOutbound 返回配置里 tag 对应的可测出站(节点 / 链式节点);组和内置直连、拒绝不算。
+func probeableOutbound(cfg map[string]any, tag string) map[string]any {
 	for _, k := range []string{"outbounds", "endpoints"} {
 		list, _ := cfg[k].([]any)
 		for _, item := range list {
@@ -718,19 +832,81 @@ func probeableNode(cfg map[string]any, leaf string) bool {
 			if m == nil {
 				continue
 			}
-			tag, _ := m["tag"].(string)
-			if tag != leaf {
+			t, _ := m["tag"].(string)
+			if t != tag {
 				continue
 			}
 			typ, _ := m["type"].(string)
 			switch typ {
 			case "selector", "urltest", "fallback", "loadbalance", "direct", "block":
-				return false
+				return nil
 			}
-			return true
+			return m
 		}
 	}
-	return false
+	return nil
+}
+
+func probeableNode(cfg map[string]any, leaf string) bool { return probeableOutbound(cfg, leaf) != nil }
+
+// maxChainProbeDepth 是链式代理测速时顺着上游 detour 往下落的最大层数(462 api/node-latency.mjs
+// upstreamOutbounds / 511 同为 8 层,超过报「上游的链式代理嵌套太深」)。
+const maxChainProbeDepth = 8
+
+// chainProxyUpstreams 从档案里取启用的链式代理名 → 上游(detour)。和 462 chainNodes 一样只要解析得出节点的。
+func chainProxyUpstreams(prof map[string]any) map[string]string {
+	out := map[string]string{}
+	list, _ := prof["chainProxies"].([]any)
+	for _, it := range list {
+		m, ok := it.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		if en, has := m["enabled"].(bool); has && !en {
+			continue
+		}
+		name, _ := m["name"].(string)
+		name = strings.TrimSpace(name)
+		up, _ := m["upstream"].(string)
+		up = strings.TrimSpace(up)
+		if name == "" || up == "" {
+			continue
+		}
+		link, _ := m["link"].(string)
+		if _, err := sub.ParseChainNode(link); err != nil {
+			continue
+		}
+		out[name] = up
+	}
+	return out
+}
+
+// resolveProbeUpstream 对应 462 api/node-latency.mjs upstreamOutbounds(511 同):
+// 先看上游此刻选中的节点;上游本身是链式代理时顺着它的 detour 再落一层(最多 8 层),
+// 直到落到不是链式代理的节点。leaf 是最终经手的第一层节点(via 用),errMsg 是 409 的原文。
+func resolveProbeUpstream(cfg map[string]any, chains map[string]string, upstream string) (leaf, errMsg string) {
+	name := upstream
+	for depth := 0; depth < maxChainProbeDepth; depth++ {
+		cur := ResolveVia(cfg, name)
+		var detour string
+		if ob := probeableOutbound(cfg, cur); ob != nil {
+			detour, _ = ob["detour"].(string)
+		} else if up, ok := chains[cur]; ok {
+			// 核心可能把成环 / 上游无效的链式节点从配置里剔掉,但它仍是可测的节点(462 nodeByTag 也收)
+			detour = up
+		} else {
+			return "", fmt.Sprintf("上游「%s」此刻落在「%s」,不是可以测的节点", name, cur)
+		}
+		if depth == 0 {
+			leaf = cur
+		}
+		detour = strings.TrimSpace(detour)
+		if detour == "" {
+			return leaf, ""
+		}
+		name = detour
+	}
+	return "", "上游的链式代理嵌套太深"
 }
 
 func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
@@ -773,9 +949,10 @@ func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, "生成配置失败")
 		return
 	}
-	leaf := ResolveVia(base.Config, req.Upstream)
-	if !probeableNode(base.Config, leaf) {
-		httpx.Error(w, http.StatusConflict, fmt.Sprintf("上游「%s」此刻落在「%s」,不是可以测的节点", req.Upstream, leaf))
+	prof, _ := h.Profiles.Get(ctx)
+	leaf, upErr := resolveProbeUpstream(base.Config, chainProxyUpstreams(prof), req.Upstream)
+	if upErr != "" {
+		httpx.Error(w, http.StatusConflict, upErr)
 		return
 	}
 	ov, err := singbox.ChainOverride(chainProbeTag, req.Link, req.Upstream)
@@ -808,7 +985,7 @@ func (h *handlers) chain(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, "测速失败")
 		return
 	}
-	out := map[string]any{"via": ResolveVia(built.Config, req.Upstream), "ok": res[0].OK}
+	out := map[string]any{"via": leaf, "ok": res[0].OK}
 	if len(res) > 1 {
 		if res[1].OK {
 			out["ip"] = map[string]any{"ok": true, "url": res[1].URL, "body": res[1].Body}

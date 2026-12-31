@@ -25,7 +25,11 @@ func parseLink(line string) (*Node, *Skipped) {
 		}
 		return nil, &Skipped{Name: name, Type: typ, Reason: reason}
 	}
-	scheme := strings.ToLower(line[:i])
+	schemeRaw := line[:i]
+	if !validShareScheme(schemeRaw) {
+		return nil, &Skipped{Name: nameOf(line), Reason: ReasonInvalid}
+	}
+	scheme := strings.ToLower(schemeRaw)
 	var (
 		n   *Node
 		err error
@@ -45,6 +49,8 @@ func parseLink(line string) (*Node, *Skipped) {
 		n, err = parseTUIC(line)
 	case "anytls":
 		n, err = parseAnyTLS(line)
+	case "wireguard", "wg":
+		n, err = parseWireguard(line)
 	case "socks", "socks5", "socks5h":
 		n, err = parseSocks(line, "5")
 	case "socks4", "socks4a":
@@ -56,6 +62,8 @@ func parseLink(line string) (*Node, *Skipped) {
 	switch scheme {
 	case "hysteria2", "hy2":
 		skipType = "hysteria2"
+	case "wireguard", "wg":
+		skipType = "wireguard"
 	case "socks", "socks5", "socks5h", "socks4", "socks4a":
 		skipType = "socks"
 	}
@@ -92,6 +100,26 @@ func hasUpperASCII(s string) bool {
 		}
 	}
 	return false
+}
+
+// validShareScheme 对齐 526 engine.parseSubscription 的 scheme 校验:
+// ^[a-zA-Z][a-zA-Z0-9+.-]*$。不合法时按无效链接记录(空 type + invalid)。
+func validShareScheme(s string) bool {
+	if s == "" || !isASCIILetter(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if isASCIILetter(c) || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // nameOf 取链接末尾 #fragment 作为节点名,没有就退回协议名。

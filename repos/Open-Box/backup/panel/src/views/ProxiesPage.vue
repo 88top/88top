@@ -29,7 +29,7 @@
       <!-- 分列:设置里选的列数,组按 index % 列数 轮流落到各列(策略 / 节点两个页签) -->
       <template v-else-if="displayColumns > 1 && proxiesTabShow !== PROXY_TAB_TYPE.PROVIDER">
         <div
-          class="grid app-page-content app-card-gap"
+          class="app-page-content app-card-gap grid"
           :class="displayColumns === 3 ? 'grid-cols-3' : 'grid-cols-2'"
         >
           <div
@@ -53,31 +53,48 @@
            Clash 的 provider 概念在 Open-Box 里不存在)。分列和策略 / 节点页签同一个设置(GitHub #33) -->
       <div
         v-else-if="proxiesTabShow === PROXY_TAB_TYPE.PROVIDER"
-        class="grid app-page-content app-card-gap"
-        :class="displayColumns === 3 ? 'grid-cols-3' : displayColumns === 2 ? 'grid-cols-2' : 'grid-cols-1'"
+        class="app-page-content app-card-gap grid"
+        :class="
+          displayColumns === 3
+            ? 'grid-cols-3'
+            : displayColumns === 2
+              ? 'grid-cols-2'
+              : 'grid-cols-1'
+        "
       >
-        <p
-          v-if="!openboxSubscriptions.length"
-          class="text-base-content/60 py-10 text-center text-sm"
+        <EmptyState
+          v-if="!openboxSubscriptionsEnabled.length"
+          :icon="CircleStackIcon"
+          class="col-span-full"
         >
-          {{ $t('subscriptionEmptyHint') }}
-        </p>
+          <RouterLink
+            v-if="openboxSubscriptions.length"
+            :to="{ name: ROUTE_NAME.settings, query: { tab: SETTINGS_TAB.subscriptions } }"
+            class="btn btn-primary btn-sm"
+          >
+            {{ $t('subscriptionsManageTab') }}
+          </RouterLink>
+          <template v-else>
+            {{ $t('subscriptionEmptyHint') }}
+          </template>
+        </EmptyState>
         <div
           v-for="idx in displayColumns"
           :key="idx"
           class="app-card-gap flex flex-1 flex-col"
         >
           <SubscriptionCard
-            v-for="sub in filterContent(openboxSubscriptions, idx - 1)"
+            v-for="sub in filterContent(openboxSubscriptionsEnabled, idx - 1)"
             :key="sub.id"
             :subscription="sub"
             :refreshing="refreshingSubId === sub.id"
+            :max-total="maxTotal"
             @refresh="handleSubscriptionRefresh(sub.id)"
           />
         </div>
       </div>
       <div
-        class="grid grid-cols-1 app-page-content app-card-gap"
+        class="app-page-content app-card-gap grid grid-cols-1"
         v-else
       >
         <component
@@ -88,52 +105,54 @@
         />
       </div>
     </div>
-    <ProxyGroupRulePenetrationDialog />
-
   </div>
 </template>
 
 <script setup lang="ts">
+import { fetchServiceStatus, refreshSubscription } from '@/api/openbox'
+import EmptyState from '@/components/common/EmptyState.vue'
 import ProxyGroup from '@/components/proxies/ProxyGroup.vue'
-import ProxyGroupRulePenetrationDialog from '@/components/proxies/ProxyGroupRulePenetrationDialog.vue'
 import ProxyGroupForMobile from '@/components/proxies/ProxyGroupForMobile.vue'
 import ProxyProvider from '@/components/proxies/ProxyProvider.vue'
 import ProxiesCtrl from '@/components/sidebar/ProxiesCtrl.tsx'
-import { fetchServiceStatus } from '@/api/openbox'
-import { CpuChipIcon } from '@heroicons/vue/24/outline'
-import { RouterLink } from 'vue-router'
-import { isEmpty } from 'lodash'
 import SubscriptionCard from '@/components/subscription/SubscriptionCard.vue'
 import { usePaddingForViews } from '@/composables/paddingViews'
 import {
   disableProxiesPageScroll,
+  enabledSubscriptionNodeNames,
   isProxiesPageMounted,
   nodeGroups,
   renderGroups,
 } from '@/composables/proxies'
-import { refreshSubscription } from '@/api/openbox'
-import { loadOpenboxNodeGroups, loadOpenboxSiteSets, nodeProviders } from '@/store/openboxSiteSets'
+import { useProxySwipe } from '@/composables/swipe'
 import { PROXY_TAB_TYPE, ROUTE_NAME, SETTINGS_TAB } from '@/constant'
+import { showNotification } from '@/helper/notification'
+import { isMiddleScreen } from '@/helper/utils'
+import { pollLatencyHistoryVersion } from '@/store/latencyHistory'
+import { loadNodeScores } from '@/store/nodeScore'
+import { loadOpenboxNodeGroups, loadOpenboxSiteSets } from '@/store/openboxSiteSets'
 import {
   loadOpenboxSubscriptions,
   notifySubscriptionSaved,
   openboxSubscriptions,
+  openboxSubscriptionsEnabled,
   openboxSubscriptionsError,
   useSubscriptionUpdates,
 } from '@/store/openboxSubscriptions'
-import { isMiddleScreen } from '@/helper/utils'
 import {
-  proxyMap,
   fetchProxies,
   getDescendantProxyNames,
   getProxyAutoRefreshSchedule,
   proxiesTabShow,
+  proxyMap,
 } from '@/store/proxies'
 import { proxyGroupColumnsCurrent } from '@/store/settings'
+import { subscribeUnlockSchedule } from '@/store/unlockSchedule'
+import { CircleStackIcon, CpuChipIcon } from '@heroicons/vue/24/outline'
 import { useDocumentVisibility, useIntervalFn, useSessionStorage } from '@vueuse/core'
-import { pollLatencyHistoryVersion } from '@/store/latencyHistory'
-import { loadNodeScores } from '@/store/nodeScore'
+import { isEmpty } from 'lodash'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 
 const { padding } = usePaddingForViews({
   offsetTop: 0,
@@ -184,24 +203,46 @@ const handleSubscriptionRefresh = async (id: string) => {
   try {
     const res = await refreshSubscription(id)
     await loadOpenboxSubscriptions()
-    notifySubscriptionSaved(res.changed, 'refreshed', res.skipped, res.applied)
-  } catch {
-    // 失败原因在订阅设置页会逐条显示;这里是只读入口,不重复铺错误文案
+    await notifySubscriptionSaved(res.changed, 'refreshed', res.skipped, res.applied, res.warning)
+  } catch (e) {
+    showNotification({
+      content: 'subscriptionRefreshFailed',
+      type: 'alert-error',
+      params: { message: e instanceof Error ? e.message : String(e) },
+    })
   } finally {
     refreshingSubId.value = null
   }
 }
 
 const proxiesRef = ref()
+const maxTotal = computed(() =>
+  Math.max(
+    0,
+    ...openboxSubscriptionsEnabled.value.map((sub) =>
+      sub.usage?.total && sub.usage.total > 0 ? sub.usage.total : 0,
+    ),
+  ),
+)
 const documentVisible = useDocumentVisibility()
+useProxySwipe(proxiesRef, Object.values(PROXY_TAB_TYPE), proxiesTabShow, (type) => {
+  proxiesTabShow.value = type
+})
+
+// 516:卸载后不再接续刷新;轮询 / 自动刷新回来时发现隐藏、卸载或已被新的一轮顶掉就丢弃这次结果
+let disposed = false
+let pollSeq = 0
+let autoRefreshSeq = 0
 
 // 服务端按 interval 定时测速(latency-scheduler),结果什么时候落下来页面不知道:sing-box 每个节点
 // 只留最新一次,按历史间隔推算下次刷新那套在 sing-box 上根本推不出来。所以页面可见时每 15 秒问
 // 一次服务端历史的版本号(一个很小的 JSON),变了才重新拉节点数据(顺带拉整份历史)。
 useIntervalFn(async () => {
-  if (documentVisible.value !== 'visible') return
+  if (disposed || documentVisible.value !== 'visible') return
+  const seq = pollSeq
   if (await pollLatencyHistoryVersion()) {
-    void fetchProxies()
+    if (disposed || seq !== pollSeq || documentVisible.value !== 'visible') return
+    void fetchProxies({ force: true }).catch(() => {})
     void loadNodeScores(true)
   }
 }, 15_000)
@@ -248,18 +289,10 @@ const nextAutoRefreshSchedule = computed<AutoRefreshSchedule | null>(() => {
   const candidateNames = new Set<string>()
 
   if (proxiesTabShow.value === PROXY_TAB_TYPE.PROVIDER) {
-    const subscriptionNames = new Set(renderGroups.value)
-
-    nodeProviders.value.forEach((provider, tag) => {
-      if (subscriptionNames.has(provider)) {
-        candidateNames.add(tag)
-      }
-    })
+    enabledSubscriptionNodeNames.value.forEach((tag) => candidateNames.add(tag))
   } else {
     const rootNames =
-      proxiesTabShow.value === PROXY_TAB_TYPE.NODE
-        ? nodeGroups.value
-        : renderGroups.value
+      proxiesTabShow.value === PROXY_TAB_TYPE.NODE ? nodeGroups.value : renderGroups.value
 
     rootNames.forEach((name) => {
       candidateNames.add(name)
@@ -296,7 +329,7 @@ const clearAutoRefreshTimer = () => {
 const scheduleAutoRefresh = () => {
   clearAutoRefreshTimer()
 
-  if (documentVisible.value !== 'visible') {
+  if (disposed || documentVisible.value !== 'visible') {
     return
   }
 
@@ -316,8 +349,11 @@ const scheduleAutoRefresh = () => {
   }
 
   const delay = Math.max(1000, nextRefreshAt - now)
+  const run = ++autoRefreshSeq
 
   autoRefreshTimer.value = window.setTimeout(async () => {
+    if (disposed || run !== autoRefreshSeq) return
+
     if (documentVisible.value !== 'visible') {
       scheduleAutoRefresh()
       return
@@ -325,15 +361,19 @@ const scheduleAutoRefresh = () => {
 
     try {
       await fetchProxies()
+    } catch {
     } finally {
-      scheduleAutoRefresh()
+      if (!disposed && run === autoRefreshSeq) scheduleAutoRefresh()
     }
   }, delay)
 }
 
 isProxiesPageMounted.value = false
+let releaseUnlockSchedule: (() => void) | null = null
 
 onMounted(() => {
+  // 解锁筛选策略状态(代理卡片「已筛选/已拒绝」标记与策略穿透的前置上游):进页面订阅共享轮询
+  releaseUnlockSchedule = subscribeUnlockSchedule()
   // 上游 v0.1.494:节点标签显示「延迟 | 评分」,进页面时拉一次评分表(30 秒内不重复拉)
   void loadNodeScores()
   setTimeout(() => {
@@ -350,6 +390,11 @@ watch([nextAutoRefreshSchedule, documentVisible], () => {
 })
 
 onUnmounted(() => {
+  releaseUnlockSchedule?.()
+  releaseUnlockSchedule = null
+  disposed = true
+  pollSeq += 1
+  autoRefreshSeq += 1
   clearAutoRefreshTimer()
 })
 
@@ -369,7 +414,8 @@ const renderComponent = computed(() => {
 // 条目不够多也不硬拆。以前只有策略页签分列,节点页签选了双列也是单列(GitHub #33)
 const columnItemCount = computed(() => {
   if (proxiesTabShow.value === PROXY_TAB_TYPE.NODE) return nodeGroups.value.length
-  if (proxiesTabShow.value === PROXY_TAB_TYPE.PROVIDER) return openboxSubscriptions.value.length
+  if (proxiesTabShow.value === PROXY_TAB_TYPE.PROVIDER)
+    return openboxSubscriptionsEnabled.value.length
   return renderGroups.value.length
 })
 const displayColumns = computed(() => {

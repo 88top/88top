@@ -26,7 +26,8 @@ const (
 	atDola       = 10
 	atNetflixNF  = 11 // 70143836(非原创)
 	atNetflixOG  = 12 // 80018499(原创)
-	totalResults = 13
+	atChatGPTWeb = 13 // chatgpt.com 首页(524 起与 trace 并行探)
+	totalResults = 14
 )
 
 func ok(code int) probe.Result { return probe.Result{OK: code >= 200 && code <= 299, Status: code} }
@@ -48,10 +49,12 @@ func defaults() []probe.Result {
 	out[atPrime] = ok(200)
 	out[atNetflix] = redir(301, "https://www.netflix.com/tw-en/title/81280792")
 	out[atMax] = ok(200)
-	out[at4GTV] = ok(202)
+	out[at4GTV] = withBody(202, `{"success":true}`)
 	out[atChatGPT] = withBody(200, "fl=abc\nh=chatgpt.com\nip=1.2.3.4\nloc=TW\nwarp=off\n")
+	// 正常首页:有 ChatGPT 标题、带脚本里常见的 VPN 字样也不误判(524 正常页面误判修复点之一)。
+	out[atChatGPTWeb] = withBody(200, "<html><head><title>ChatGPT</title></head><body><script>const vpnTip='VPN'</script></body></html>")
 	out[atClaude] = withBody(200, "fl=abc\nh=claude.ai\nip=1.2.3.4\nloc=TW\nwarp=off\n")
-	out[atGemini] = ok(200)
+	out[atGemini] = withBody(200, `AF_initDataCallback(...,2,1,200,"TWN")`)
 	out[atCopilot] = withBody(200, `{"id":"x","regionCode":"TW","isPro":false}`)
 	out[atGrok] = withBody(200, "fl=abc\nh=grok.com\nip=1.2.3.4\nloc=JP\nwarp=off\n")
 	out[atDola] = ok(200)
@@ -80,7 +83,7 @@ func fakeProbes(results []probe.Result, calls *int) Probes {
 func query(t *testing.T, results []probe.Result) map[string]Item {
 	t.Helper()
 	svc := &Service{Probes: fakeProbes(results, nil)}
-	res, err := svc.Query(context.Background(), "n1", false)
+	res, err := svc.Query(context.Background(), "n1", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,15 +231,21 @@ func TestGeminiSorryPage(t *testing.T) {
 	if it := query(t, r)["gemini"]; it.Status != StatusFailed {
 		t.Fatalf("sorry 页应判 failed:%+v", it)
 	}
-	// 直接 200 → 可用
-	if it := query(t, defaults())["gemini"]; it.Status != StatusYes {
-		t.Fatalf("200 应判 yes:%+v", it)
+	// 直接 200 且正文地区是 Gemini 可用地区 → 可用
+	if it := query(t, defaults())["gemini"]; it.Status != StatusYes || it.Region != "TW" {
+		t.Fatalf("200 应判 yes/TW:%+v", it)
 	}
-	// 别的 302(不是 sorry)当可访问
+	// 跳 accounts.google.com → failed/login_redirect
 	r = defaults()
-	r[atGemini] = redir(302, "https://gemini.google.com/app")
-	if it := query(t, r)["gemini"]; it.Status != StatusYes {
-		t.Fatalf("普通跳转应判 yes:%+v", it)
+	r[atGemini] = redir(302, "https://accounts.google.com/ServiceLogin")
+	if it := query(t, r)["gemini"]; it.Status != StatusFailed || it.Detail != "login_redirect" {
+		t.Fatalf("登录跳转应判 login_redirect:%+v", it)
+	}
+	// 不支持的地区码(HKG → HK 不在可用表)→ no
+	r = defaults()
+	r[atGemini] = withBody(200, `...,2,1,200,"HKG"`)
+	if it := query(t, r)["gemini"]; it.Status != StatusNo || it.Region != "HK" {
+		t.Fatalf("HK 应判 no:%+v", it)
 	}
 }
 
@@ -258,35 +267,28 @@ func TestMaxStatus(t *testing.T) {
 }
 
 func Test4GTVByRegion(t *testing.T) {
-	// 接口在哪个地区都回 202 + Success:false,分地区只能看出口:TW 判 yes,其余判 no。
+	// 526 上游按响应 JSON 的 success 字段判,与出口地区无关。
 	if it := query(t, defaults())["4gtv"]; it.Status != StatusYes {
-		t.Fatalf("TW 应判 yes:%+v", it)
+		t.Fatalf("success:true 应判 yes:%+v", it)
 	}
-	// 出口是 KR(trace 报 KR)→ no
 	r := defaults()
-	r[atChatGPT] = withBody(200, "fl=abc\nloc=KR\n")
-	r[atClaude] = withBody(200, "loc=KR\n")
-	r[atGrok] = withBody(200, "loc=KR\n")
+	r[at4GTV] = withBody(202, `{"success":false}`)
 	if it := query(t, r)["4gtv"]; it.Status != StatusNo {
-		t.Fatalf("KR 应判 no:%+v", it)
+		t.Fatalf("success:false 应判 no:%+v", it)
 	}
-	// 出口地区拿不到(所有 trace 都失败)→ 退回「接口可达即 yes」
 	r = defaults()
-	for _, i := range []int{atChatGPT, atClaude, atGrok} {
-		r[i] = noResp("timeout")
-	}
-	if it := query(t, r)["4gtv"]; it.Status != StatusYes {
-		t.Fatalf("拿不到地区应退回 yes:%+v", it)
+	r[at4GTV] = withBody(202, `not-json`)
+	if it := query(t, r)["4gtv"]; it.Status != StatusFailed {
+		t.Fatalf("坏 JSON 应判 failed:%+v", it)
 	}
 	// 连不上 → failed
 	r = defaults()
-	r[at4GTV] = noResp("refused")
-	if it := query(t, r)["4gtv"]; it.Status != StatusFailed {
-		t.Fatalf("连不上应判 failed:%+v", it)
+	r[at4GTV] = noResp("timeout")
+	if it := query(t, r)["4gtv"]; it.Status != StatusFailed || it.Detail != DetailTimeout {
+		t.Fatalf("超时应判 failed/timeout:%+v", it)
 	}
 }
 
-// disneyProbes 按 URL 应答迪士尼三步流程;batch 里的任务统一给 zero(调用方不看)。
 func disneyProbes(batch []probe.Result, dev, tok, gq probe.Result) ProbesJobs {
 	return func(_ context.Context, _ string, jobs []probe.Job) ([]probe.Result, error) {
 		if len(jobs) == 1 {
@@ -309,7 +311,7 @@ func disneyProbes(batch []probe.Result, dev, tok, gq probe.Result) ProbesJobs {
 func disneyQuery(t *testing.T, dev, tok, gq probe.Result) Item {
 	t.Helper()
 	svc := &Service{ProbesJobs: disneyProbes(defaults(), dev, tok, gq)}
-	res, err := svc.Query(context.Background(), "n1", false)
+	res, err := svc.Query(context.Background(), "n1", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +359,7 @@ func TestDisney(t *testing.T) {
 
 func TestQueryShapeAndOrder(t *testing.T) {
 	svc := &Service{Probes: fakeProbes(defaults(), nil)}
-	res, err := svc.Query(context.Background(), "n1", false)
+	res, err := svc.Query(context.Background(), "n1", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,17 +388,27 @@ func TestQueryCacheAndRefresh(t *testing.T) {
 	calls := 0
 	svc := &Service{Probes: fakeProbes(nil, &calls), Now: func() time.Time { return now }}
 
+	// 526:没有缓存且不是刷新 → 立即回 12 个「未检测」占位,不发探测、不缓存。
 	first, err := svc.Query(context.Background(), "n1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Cached || calls != 1 || !first.AllFailed() {
-		t.Fatalf("第一次: cached=%v calls=%d allFailed=%v", first.Cached, calls, first.AllFailed())
+	if !first.OK || first.At != 0 || !first.Cached || calls != 0 || first.Streaming[0].Status != StatusUntested || first.AI[5].Status != StatusUntested {
+		t.Fatalf("第一次应为未检测占位: %+v calls=%d", first, calls)
+	}
+
+	// refresh:true 才真的探测;结果带检测时间,每一项也带同一时间。
+	got, err := svc.Query(context.Background(), "n1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Cached || calls != 1 || got.At == 0 || got.Streaming[0].Status == StatusUntested || got.Streaming[0].At != got.At {
+		t.Fatalf("首次刷新: cached=%v calls=%d %+v", got.Cached, calls, got.Streaming[0])
 	}
 
 	second, _ := svc.Query(context.Background(), "n1", false)
-	if !second.Cached || calls != 1 {
-		t.Fatalf("缓存命中: cached=%v calls=%d", second.Cached, calls)
+	if !second.Cached || calls != 1 || second.At != got.At {
+		t.Fatalf("缓存命中: cached=%v calls=%d at=%d", second.Cached, calls, second.At)
 	}
 
 	now = now.Add(5 * time.Second)
@@ -411,11 +423,16 @@ func TestQueryCacheAndRefresh(t *testing.T) {
 		t.Fatalf("超时后 refresh: cached=%v calls=%d", fourth.Cached, calls)
 	}
 
-	if _, err := svc.Query(context.Background(), "n2", false); err != nil {
+	// 另一个节点首次非刷新只拿占位;手动刷新才探。
+	other, err := svc.Query(context.Background(), "n2", false)
+	if err != nil || other.At != 0 || other.Streaming[0].Status != StatusUntested || calls != 2 {
+		t.Fatalf("新节点占位: %+v calls=%d err=%v", other, calls, err)
+	}
+	if _, err := svc.Query(context.Background(), "n2", true); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 3 {
-		t.Fatalf("另一个节点应重新探:calls=%d", calls)
+		t.Fatalf("另一个节点刷新应重新探:calls=%d", calls)
 	}
 }
 
@@ -423,7 +440,7 @@ func TestQueryNoOutbound(t *testing.T) {
 	svc := &Service{Probes: func(context.Context, string, []string) ([]probe.Result, error) {
 		return nil, ErrNoOutbound
 	}}
-	if _, err := svc.Query(context.Background(), "n1", false); !errors.Is(err, ErrNoOutbound) {
+	if _, err := svc.Query(context.Background(), "n1", true); !errors.Is(err, ErrNoOutbound) {
 		t.Fatalf("想要 ErrNoOutbound,got %v", err)
 	}
 	if _, err := svc.Query(context.Background(), "", false); !errors.Is(err, ErrNoOutbound) {
@@ -433,7 +450,7 @@ func TestQueryNoOutbound(t *testing.T) {
 
 func TestQueryShortResultsFillFailed(t *testing.T) {
 	svc := &Service{Probes: fakeProbes(defaults()[:2], nil)}
-	res, err := svc.Query(context.Background(), "n1", false)
+	res, err := svc.Query(context.Background(), "n1", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +510,7 @@ func TestProbeJobsCarryMethodAndUA(t *testing.T) {
 		batch = append([]probe.Job{}, jobs...)
 		return defaults(), nil
 	}}
-	if _, err := svc.Query(context.Background(), "n1", false); err != nil {
+	if _, err := svc.Query(context.Background(), "n1", true); err != nil {
 		t.Fatal(err)
 	}
 	if len(batch) != totalResults {
@@ -530,7 +547,7 @@ func TestDisneyFlowCarriesHeaders(t *testing.T) {
 		}
 		return []probe.Result{withBody(200, disneyOKGQ)}, nil
 	}}
-	if _, err := svc.Query(context.Background(), "n1", false); err != nil {
+	if _, err := svc.Query(context.Background(), "n1", true); err != nil {
 		t.Fatal(err)
 	}
 	if len(steps) != 3 {
@@ -553,7 +570,7 @@ func TestDisneyFlowCarriesHeaders(t *testing.T) {
 // detail 与 region 即使是空串也要出现(上游是空串,不是省略)。
 func TestItemJSONShape(t *testing.T) {
 	svc := &Service{Probes: fakeProbes(defaults(), nil)}
-	res, err := svc.Query(context.Background(), "n1", false)
+	res, err := svc.Query(context.Background(), "n1", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,8 +596,8 @@ func TestChatGPTRegionBlocked(t *testing.T) {
 	// OpenAI 不向 HK 提供服务:511 在 HK 判 banned,trace 仍是 200,只能按 loc 判
 	r := defaults()
 	r[atChatGPT] = withBody(200, "fl=abc\nh=chatgpt.com\nloc=HK\n")
-	if it := query(t, r)["chatgpt"]; it.Status != StatusBanned {
-		t.Fatalf("HK 应判 banned:%+v", it)
+	if it := query(t, r)["chatgpt"]; it.Status != StatusNo || it.Region != "HK" {
+		t.Fatalf("HK(无 VPN 文案的正常页)应判 no:%+v", it)
 	}
 	if it := query(t, defaults())["chatgpt"]; it.Status != StatusYes {
 		t.Fatalf("TW 应判 yes:%+v", it)

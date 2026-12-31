@@ -11,7 +11,7 @@
     </template>
     <ConnectionDetails />
     <ConnectionDeviceRenameDialog v-model="renameTarget" />
-    <ConnectionTargetRoutingDialog v-model="routingTarget" />
+    <ConnectionTargetRoutingDialog v-model="routingTarget" :port="routingPort" />
   </div>
 </template>
 
@@ -24,24 +24,25 @@ import ConnectionTargetRoutingDialog from '@/components/connections/ConnectionTa
 import { OPEN_TARGET_ROUTING } from '@/components/connections/targetRoutingKey'
 import { usePaddingForViews } from '@/composables/paddingViews'
 import type { DeviceRenameTarget } from '@/helper/sourceip'
-import type { ConnectionGroup } from '@/store/connectionGroups'
 import { useConnectionCard } from '@/store/settings'
 import { provide, ref } from 'vue'
 
 const renameTarget = ref<DeviceRenameTarget | null>(null)
 const routingTarget = ref('')
-provide(OPEN_TARGET_ROUTING, (target: string) => {
+const routingPort = ref<number>()
+provide(OPEN_TARGET_ROUTING, (target: string, port?: number) => {
+  routingPort.value = port
   routingTarget.value = target
 })
-const renameDevice = (group: ConnectionGroup) => {
-  if (group.deviceIP) renameTarget.value = { ip: group.deviceIP }
+const renameDevice = (ip: string) => {
+  if (ip) renameTarget.value = { ip }
 }
 
 // 表格外面已经包了一层 8px(ConnectionTable 的 app-card-padding),把公共逻辑给的
 // 8px 安全边距抵掉,表格离工具栏 / 底部导航正好 8px,和其它页面一致
 const { padding } = usePaddingForViews({
-  offsetTop: -8,
-  offsetBottom: -8,
+  offsetTop: -12,
+  offsetBottom: -12,
 })
 </script>
 

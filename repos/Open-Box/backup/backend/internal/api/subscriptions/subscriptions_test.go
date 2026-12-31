@@ -574,26 +574,33 @@ func TestDirectSwitchesStoredAndReportConfigChange(t *testing.T) {
 	e.pages["https://a/1"] = links("A")
 	id := e.create(t, "直连", "https://a/1", nil)
 	s := e.list(t)[0]
-	if s["directSubscription"] != true || s["directNodes"] != true {
-		t.Fatalf("511 列表应显式返回直连默认 true: %v", s)
+	if s["directSubscription"] != true || s["directWebsite"] != true {
+		t.Fatalf("列表应显式返回 directSubscription/directWebsite 默认 true: %v", s)
+	}
+	if _, has := s["directNodes"]; has {
+		t.Fatalf("512 新订阅不再默认输出 directNodes: %v", s)
 	}
 	n := e.calls.Load()
-	code, m := e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": false})
+	// 512:关闭订阅链接直连必须同时给代理出口
+	if code, m := e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": false}); code != 400 || m["error"] != "关闭官网直连或订阅链接直连时必须选择代理出口" {
+		t.Fatalf("关闭直连未选代理出口应 400: %d %v", code, m)
+	}
+	code, m := e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": false, "proxyOutbound": " 香港组 "})
 	if code != 200 || m["changed"] != true || e.calls.Load() != n {
 		t.Fatalf("改直连开关要标记配置变了、且不重新拉取: %d %v", code, m)
 	}
 	s = e.list(t)[0]
-	if s["directSubscription"] != false || s["directNodes"] != true {
-		t.Fatalf("511 列表应返回 false/true 三个布尔值: %v", s)
+	if s["directSubscription"] != false || s["proxyOutbound"] != "香港组" {
+		t.Fatalf("列表应返回直连开关与 trim 后的 proxyOutbound: %v", s)
 	}
 	// 同一个值再设一次 → 没变
-	if _, m = e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": false}); m["changed"] != false {
+	if _, m = e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": false, "proxyOutbound": "香港组"}); m["changed"] != false {
 		t.Fatalf("没变就不该标记: %v", m)
 	}
-	// 设回 true → 回到默认(不再写出)
-	e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": true})
-	if v := e.list(t)[0]["directSubscription"]; v != true {
-		t.Fatal("设回开后列表应返回 directSubscription:true")
+	// 设回 true 并清空代理出口 → 回到默认(不再写出)
+	e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directSubscription": true, "proxyOutbound": ""})
+	if v := e.list(t)[0]; v["directSubscription"] != true || v["proxyOutbound"] != nil {
+		t.Fatalf("设回开后列表应返回 directSubscription:true 且不带 proxyOutbound: %v", v)
 	}
 	if code, _ = e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directNodes": "no"}); code != 400 {
 		t.Fatal("必须是布尔值")
@@ -874,14 +881,22 @@ proxies:
 		t.Fatalf("detectedNodeDns = %v", m["detectedNodeDns"])
 	}
 
-	// 带着 auto 保存:记录里 nodeDnsAuto 为 true
+	// 带着 auto 保存:511 输出 nodeDnsManual(自动填为 false,省略该键)
 	e.create(t, "auto", "https://sub.example.com/x", map[string]any{"nodeDns": detected, "nodeDnsAuto": true})
 	recs := e.list(t)
-	if got := recs[0]["nodeDnsAuto"]; got != true {
-		t.Fatalf("nodeDnsAuto = %v, want true", got)
+	if _, has := recs[0]["nodeDnsManual"]; has {
+		t.Fatalf("auto 记录不应输出 nodeDnsManual: %v", recs[0]["nodeDnsManual"])
+	}
+	if _, has := recs[0]["nodeDnsAuto"]; has {
+		t.Fatalf("响应不应输出输入字段 nodeDnsAuto: %v", recs[0]["nodeDnsAuto"])
+	}
+	if v, has := recs[0]["kernelStale"]; !has {
+		t.Fatalf("列表响应应有 kernelStale(含 0): %v", recs[0])
+	} else if v != float64(0) {
+		t.Fatalf("kernelStale = %v, want 0", v)
 	}
 
-	// 手填(不带 nodeDnsAuto):false
+	// 手填(不带 nodeDnsAuto):manual=true
 	code, m = e.do("POST", "/api/openbox/subscriptions", map[string]any{
 		"name": "manual", "url": "https://sub.example.com/x",
 		"renameOptions": map[string]any{"enabled": false},
@@ -891,10 +906,46 @@ proxies:
 		t.Fatalf("create manual: %d %v", code, m)
 	}
 	recs = e.list(t)
+	var manualID string
 	for _, r := range recs {
 		if r["name"] == "manual" {
-			if got := r["nodeDnsAuto"]; got != false {
-				t.Fatalf("手填的 nodeDnsAuto = %v, want false", got)
+			manualID, _ = r["id"].(string)
+			if got := r["nodeDnsManual"]; got != true {
+				t.Fatalf("手填的 nodeDnsManual = %v, want true", got)
+			}
+		}
+	}
+	if manualID == "" {
+		t.Fatal("manual record not found")
+	}
+	// PATCH 带 nodeDnsAuto:true -> 转回自动(manual 键消失)
+	code, m = e.do("PATCH", "/api/openbox/subscriptions/"+manualID, map[string]any{
+		"nodeDns": map[string]any{"url": "https://1.1.1.1/dns-query"}, "nodeDnsAuto": true,
+	})
+	if code != 200 {
+		t.Fatalf("patch auto: %d %v", code, m)
+	}
+	recs = e.list(t)
+	for _, r := range recs {
+		if r["id"] == manualID {
+			if _, has := r["nodeDnsManual"]; has {
+				t.Fatalf("PATCH auto 后不应输出 nodeDnsManual: %v", r["nodeDnsManual"])
+			}
+		}
+	}
+	// PATCH 清空 nodeDns(不带 auto)对既往自动记录:仍自动(无 nodeDns/nodeDnsManual)
+	code, m = e.do("PATCH", "/api/openbox/subscriptions/"+manualID, map[string]any{"nodeDns": nil})
+	if code != 200 {
+		t.Fatalf("patch clear: %d %v", code, m)
+	}
+	recs = e.list(t)
+	for _, r := range recs {
+		if r["id"] == manualID {
+			if _, has := r["nodeDns"]; has {
+				t.Fatalf("清空后不应有 nodeDns: %v", r["nodeDns"])
+			}
+			if _, has := r["nodeDnsManual"]; has {
+				t.Fatalf("自动记录清空后仍不应有 nodeDnsManual: %v", r["nodeDnsManual"])
 			}
 		}
 	}
@@ -923,8 +974,8 @@ func TestDirectWebsiteSwitchStored(t *testing.T) {
 	if code != 200 || m["changed"] != true {
 		t.Fatalf("改官网直连要标记配置变了: %d %v", code, m)
 	}
-	if s := e.list(t)[0]; s["directWebsite"] != false || s["directSubscription"] != true || s["directNodes"] != true {
-		t.Fatalf("511 列表应显式返回三个直连布尔值: %v", s)
+	if s := e.list(t)[0]; s["directWebsite"] != false || s["directSubscription"] != true {
+		t.Fatalf("列表应显式返回直连布尔值: %v", s)
 	}
 	if _, m = e.do("PATCH", "/api/openbox/subscriptions/"+id, map[string]any{"directWebsite": false}); m["changed"] != false {
 		t.Fatalf("没变就不该标记: %v", m)

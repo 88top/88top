@@ -1,6 +1,6 @@
-// Package clientapp 实现 /api/openbox/client-app/* 和 /api/openbox/client-config* 里已做的部分:
-// GET client-app/info、POST client-app/egress-country,以及本地分流的同步状态(GET client-config、PUT client-config/enabled、POST client-config/rotate)。
-// 响应形状取自前端 api/clientApp.ts 的类型,没有参照上游。
+// Package clientapp 实现 /api/openbox/client-app/* 和 /api/openbox/client-config*:
+// 客户端信息与地区分流、共享网络配对码、内容过滤同步、导出文件与令牌配置等接口。
+// 响应形状与行为对齐上游 v0.1.511 的 panel 二进制及前端 api/clientApp.ts。
 package clientapp
 
 import (
@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/timeflysoon/Open-Box/backend/internal/apikeys"
 	"github.com/timeflysoon/Open-Box/backend/internal/clientapp"
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
 )
@@ -56,6 +57,7 @@ type PairService interface {
 // ShareService 是共享网络服务器的 App 码要用的功能(*clientapp.Service 满足)。
 type ShareService interface {
 	ShareCodes(ctx context.Context, links map[string]string) (map[string]clientapp.ShareSeal, error)
+	ShareCodesByServerIDs(ctx context.Context, ids []string) (map[string]clientapp.ShareSeal, error)
 	Share(ctx context.Context, sid, gen, ip string) (clientapp.ShareResult, error)
 	RotateShare(ctx context.Context, sid string) (clientapp.ShareRotated, error)
 	SharePairGet(ctx context.Context, routerID, serverID string) (nonce string, err error)
@@ -175,6 +177,14 @@ func (d Deps) configGet(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "读取客户端配置失败: "+err.Error())
 		return
 	}
+	if apikeys.IsAPIKeyRequest(r.Context()) {
+		// 配对码/nonce 是凭据,API Key 访问时脱敏(与上游 v0.1.526 实测一致)。
+		httpx.JSONSorted(w, http.StatusOK, map[string]any{
+			"enabled": is.Enabled, "lastSyncAt": is.LastSyncAt, "routerId": is.RouterID,
+			"routerName": is.RouterName, "lanAddresses": is.LanAddresses, "panelPort": is.PanelPort,
+		})
+		return
+	}
 	httpx.JSONSorted(w, http.StatusOK, is)
 }
 
@@ -266,17 +276,35 @@ func (d Deps) shareCodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Links map[string]string `json:"links"`
+		Links     map[string]string `json:"links"`
+		ServerIDs json.RawMessage   `json:"serverIds"`
 	}
 	// 实测 v0.1.509:空请求体、坏 JSON、links 不是对象、请求体超 64 KiB 一律 400 {"error":"links required"},
 	// 不区分原因、也不回 413。v0.1.462 在 links 是数组时反而回 200 {}、坏 JSON 回 express 的解析文案,
 	// 两版不一致,按口径对齐 509。
 	r.Body = http.MaxBytesReader(w, r.Body, maxShareCodesBody)
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Links == nil {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "links required")
 		return
 	}
-	out, err := d.Share.ShareCodes(r.Context(), body.Links)
+	var (
+		out map[string]clientapp.ShareSeal
+		err error
+	)
+	if len(body.ServerIDs) > 0 && string(body.ServerIDs) != "null" {
+		var ids []string
+		if json.Unmarshal(body.ServerIDs, &ids) != nil {
+			httpx.Error(w, http.StatusBadRequest, "links required")
+			return
+		}
+		out, err = d.Share.ShareCodesByServerIDs(r.Context(), ids)
+	} else {
+		if body.Links == nil {
+			httpx.Error(w, http.StatusBadRequest, "links required")
+			return
+		}
+		out, err = d.Share.ShareCodes(r.Context(), body.Links)
+	}
 	if err != nil {
 		var ie *clientapp.InputError
 		if errors.As(err, &ie) {
@@ -286,7 +314,7 @@ func (d Deps) shareCodes(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "生成共享服务器的配对码失败: "+err.Error())
 		return
 	}
-	httpx.JSON(w, http.StatusOK, out)
+	httpx.JSONSorted(w, http.StatusOK, out)
 }
 
 // shareRotate 对应前端 rotateShareCode:换这台服务器的配对码(代数加一,旧代数立刻失效),服务器密码一起换,并走部署让新密码生效。
@@ -314,7 +342,7 @@ func (d Deps) shareRotate(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	httpx.JSON(w, http.StatusOK, out)
+	httpx.JSONSorted(w, http.StatusOK, out)
 }
 
 // shareGet 是 App 取回共享服务器节点配置的公开接口:GET /client/v1/share?sid=<服务器 id>&g=<代数>(码里的 sid 和 g)。
@@ -425,7 +453,7 @@ func (d Deps) configByToken(w http.ResponseWriter, r *http.Request) {
 		writePairErr(w, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, out)
+	httpx.JSONSorted(w, http.StatusOK, out)
 }
 
 // ruleSetGet 给 App 一份规则集文件(.srs 二进制)。tag 可带 .srs 后缀;名字不合格、文件不存在都是 404 not found。
@@ -510,7 +538,7 @@ func (d Deps) contentFilterMeta(w http.ResponseWriter, r *http.Request) {
 		writePairErr(w, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, out)
+	httpx.JSONSorted(w, http.StatusOK, out)
 }
 
 func (d Deps) contentFilterDoc(w http.ResponseWriter, r *http.Request) {
@@ -524,7 +552,7 @@ func (d Deps) contentFilterDoc(w http.ResponseWriter, r *http.Request) {
 		writePairErr(w, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, out)
+	httpx.JSONSorted(w, http.StatusOK, out)
 }
 
 func (d Deps) sharePairGet(w http.ResponseWriter, r *http.Request) {
@@ -594,10 +622,15 @@ func (d Deps) regionsGet(w http.ResponseWriter, r *http.Request) {
 		writePairErr(w, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, out)
+	httpx.JSONSorted(w, http.StatusOK, out)
 }
 
 func (d Deps) publicBackgroundGet(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodHead {
+		// 511 实测 HEAD /client/v1/:id/background 是纯文本 404(其他 GET 接口兼容 HEAD)。
+		httpx.NotFound(w, r)
+		return
+	}
 	httpx.NoStore(w)
 	if d.Pair == nil {
 		httpx.Error(w, http.StatusServiceUnavailable, "客户端配置服务不可用")

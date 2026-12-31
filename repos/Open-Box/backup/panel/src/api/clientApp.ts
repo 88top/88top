@@ -61,11 +61,19 @@ export interface OpenboxShareRule {
   action: OpenboxShareAction
 }
 
-// 一条 DNS 上游。server 是 IP,或记号 'wan'(= 手机此刻所在网络的系统 DNS,固定 UDP 53)
+// DoH/DoT 解析 DNS:解析 DoT 域名用的 bootstrap(IP 或 'wan'=手机当前网络系统 DNS)
+export interface OpenboxShareDnsBootstrap {
+  server: string
+  protocol: string
+  port: number
+}
+
+// 一条 DNS 上游。server 是 IP、DoT 域名 / tls:// 地址(protocol=tls),或记号 'wan'(系统 DNS,固定 UDP 53)
 export interface OpenboxShareDnsUpstream {
   server: string
   protocol: string
   port: number
+  bootstrap?: OpenboxShareDnsBootstrap
 }
 
 // 直连 / 代理两侧各一条主上游 + 若干备用(并发查,谁先给出 NOERROR 用谁的);设计和路由器的「DNS 上游」一致
@@ -73,10 +81,12 @@ export interface OpenboxShareGroupDns {
   direct: string
   directProtocol: string
   directPort: number
+  directBootstrap?: OpenboxShareDnsBootstrap
   directExtras: OpenboxShareDnsUpstream[]
   proxy: string
   proxyProtocol: string
   proxyPort: number
+  proxyBootstrap?: OpenboxShareDnsBootstrap
   proxyExtras: OpenboxShareDnsUpstream[]
 }
 
@@ -156,7 +166,8 @@ export const detectEgressCountry = () =>
   requestJson<OpenboxEgressCountry>('/api/openbox/client-app/egress-country', { method: 'POST' })
 
 // 保存地区分流。整份覆盖;传 [] = 恢复默认三组。校验不过后端回 400,message 是英文原因(如 'region CN is in both cn and x')
-export const saveShareRegions = (shareRegions: OpenboxShareRegionGroup[]) => saveProfile({ shareRegions })
+export const saveShareRegions = (shareRegions: OpenboxShareRegionGroup[]) =>
+  saveProfile({ shareRegions })
 
 // 保存路由器标识。整份覆盖(没给的字段就是没有);传 {} = 全用默认
 export const saveServerInfo = (serverInfo: OpenboxServerInfo) => saveProfile({ serverInfo })
@@ -221,6 +232,13 @@ export const fetchShareCodeSeals = (links: Record<string, string>) =>
     body: JSON.stringify({ links }),
   })
 
+// v0.1.517:只交服务器 id,后端用档案里的凭据现拼分享码;明文密码不下发到浏览器
+export const fetchShareCodeSealsByServerIds = (serverIds: string[]) =>
+  requestJson<Record<string, OpenboxShareCodeSeal>>('/api/openbox/client-app/share-codes', {
+    method: 'POST',
+    body: JSON.stringify({ serverIds }),
+  })
+
 export interface OpenboxShareCodeRotated {
   pairCode: string
   gen: number | string
@@ -233,9 +251,12 @@ export interface OpenboxShareCodeRotated {
 
 // 更换一台服务器的配对码:这台服务器的密码一起换,并立即应用。服务器不存在回 404
 export const rotateShareCode = (id: string) =>
-  requestJson<OpenboxShareCodeRotated>(`/api/openbox/client-app/share-codes/${encodeURIComponent(id)}/rotate`, {
-    method: 'POST',
-  })
+  requestJson<OpenboxShareCodeRotated>(
+    `/api/openbox/client-app/share-codes/${encodeURIComponent(id)}/rotate`,
+    {
+      method: 'POST',
+    },
+  )
 
 // ---- 内容过滤(规则集和脚本快照存在路由器上,同步到 iOS 后在手机执行)----
 // 接口形态取自 v0.1.334 面板的调用。新增 / 启停 / 删除都返回整份最新列表。

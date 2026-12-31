@@ -1,10 +1,10 @@
 <template>
-  <div class="card bg-base-100 border-base-300/60 border">
-    <div class="card-body app-card-gap p-4">
+  <div class="app-card-inset app-card-gap flex flex-col">
       <div class="flex items-center gap-2">
         <h2 class="text-base font-semibold">{{ $t('bandwidthSettingsTitle') }}</h2>
         <HelpTrigger
-          :label="$t('bandwidthSettingsHelpLabel', { title: $t('bandwidthSettingsTitle') })"
+          aria-haspopup="dialog"
+          :aria-label="$t('bandwidthSettingsHelpLabel', { title: $t('bandwidthSettingsTitle') })"
           @click="openHelp($event, 'bandwidthSettingsTitle')"
         />
       </div>
@@ -24,7 +24,6 @@
             :min="1"
             :input-step="1"
             integer
-            :disabled="saving"
             @change="saveBandwidth"
           >
             <template #unit>
@@ -32,7 +31,6 @@
                 :value="unit"
                 :aria-label="$t('bandwidthPeriodUnit')"
                 class="select select-sm join-item w-auto pe-8"
-                :disabled="saving"
                 @change="changeUnit"
               >
                 <option value="hours">{{ $t('bandwidthHours') }}</option>
@@ -56,7 +54,6 @@
             v-model.number="startHour"
             :aria-label="$t('bandwidthStartHour')"
             class="select select-sm w-24 truncate pe-8 tabular-nums"
-            :disabled="saving"
             @change="saveBandwidth"
           >
             <option
@@ -83,7 +80,6 @@
             :min="MIN_MB"
             :max="MAX_MB"
             integer
-            :disabled="saving"
             @change="saveBandwidth"
           />
         </div>
@@ -102,7 +98,7 @@
             id="bandwidth-endpoint"
             :value="endpoint"
             :aria-label="$t('bandwidthEndpoint')"
-            class="select select-sm w-full truncate pe-9"
+            class="select select-sm w-full pe-9 truncate"
             @change="changeEndpoint"
           >
             <option value="cloudflare">{{ $t('bandwidthEndpointCloudflare') }}</option>
@@ -146,7 +142,7 @@
       <p class="text-base-content/60 text-xs leading-relaxed">{{ $t('bandwidthEndpointHint') }}</p>
 
       <p class="text-base-content/70 text-xs leading-relaxed">
-        {{ $t('bandwidthDaily', { count: nodeCount, times: timesPerDay, size: dailyText }) }}
+        {{ dailySummary }}
       </p>
 
       <form
@@ -156,7 +152,8 @@
         <div class="flex items-center gap-2">
           <h2 class="text-base font-semibold">{{ $t('nodeScoreWeights') }}</h2>
           <HelpTrigger
-            :label="$t('bandwidthSettingsHelpLabel', { title: $t('nodeScoreWeights') })"
+            aria-haspopup="dialog"
+            :aria-label="$t('bandwidthSettingsHelpLabel', { title: $t('nodeScoreWeights') })"
             @click="openHelp($event, 'nodeScoreWeights')"
           />
         </div>
@@ -174,7 +171,6 @@
           </button>
         </div>
       </form>
-    </div>
   </div>
 
   <BandwidthSettingsHelpDialog
@@ -189,12 +185,14 @@ import {
   fetchBandwidthStatus,
   type OpenboxBandwidthEndpoint,
   type OpenboxBandwidthSettings,
+  type OpenboxBandwidthStatus,
   type OpenboxNodeScoreWeights,
   type OpenboxProfile,
 } from '@/api/openbox'
 import HelpTrigger from '@/components/common/HelpTrigger.vue'
 import NumberStepper from '@/components/common/NumberStepper.vue'
 import { publicHttpsUrl } from '@/helper/bandwidthUrl'
+import { prettyBytesHelper } from '@/helper/utils'
 import { dismissNotification, showNotification } from '@/helper/notification'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -211,6 +209,11 @@ const DEFAULT_START_HOUR = 4
 // 自定义测速地址的提示共用一个 key:新结果顶掉旧提示
 const URL_NOTICE = 'bandwidth-custom-url'
 const DEFAULT_WEIGHTS: OpenboxNodeScoreWeights = { latency: 40, download: 30, jitter: 30 }
+const ENDPOINTS: OpenboxBandwidthEndpoint[] = ['cloudflare', 'apple', 'cachefly', 'custom']
+const endpointOf = (value: unknown): OpenboxBandwidthEndpoint =>
+  ENDPOINTS.includes(value as OpenboxBandwidthEndpoint) ? (value as OpenboxBandwidthEndpoint) : 'cloudflare'
+const startHourOf = (value: unknown) =>
+  Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 23 ? Number(value) : DEFAULT_START_HOUR
 
 const props = defineProps<{
   profile: OpenboxProfile
@@ -226,7 +229,7 @@ const toDisplay = (hours: number, unit: Unit) =>
   unit === 'days' ? Math.max(1, Math.round(hours / 24)) : hours
 
 // 当前档案里生效的值:档案没写过 bandwidth 时,以后端状态接口报的默认值为准,免得界面和后端各说各的
-const status = ref<{ nodes: number; settings?: OpenboxBandwidthSettings } | null>(null)
+const status = ref<OpenboxBandwidthStatus | null>(null)
 const effective = computed<OpenboxBandwidthSettings>(
   () =>
     props.profile.bandwidth ??
@@ -238,13 +241,11 @@ const effective = computed<OpenboxBandwidthSettings>(
     },
 )
 
-const unit = ref<Unit>(effective.value.intervalUnit ?? 'hours')
-const period = ref<number>(toDisplay(effective.value.intervalHours, unit.value))
-const maxDownloadMB = ref<number>(effective.value.maxDownloadMB)
-const startHour = ref<number>(effective.value.startHour ?? DEFAULT_START_HOUR)
-const savedEndpoint = computed<OpenboxBandwidthEndpoint>(
-  () => effective.value.endpoint || 'cloudflare',
-)
+const unit = ref<Unit>(effective.value.intervalUnit === 'days' ? 'days' : 'hours')
+const period = ref<number>(toDisplay(effective.value.intervalHours ?? DEFAULT_HOURS, unit.value))
+const maxDownloadMB = ref<number>(effective.value.maxDownloadMB ?? DEFAULT_MB)
+const startHour = ref<number>(startHourOf(effective.value.startHour))
+const savedEndpoint = computed<OpenboxBandwidthEndpoint>(() => endpointOf(effective.value.endpoint))
 const savedCustomUrl = computed(() => effective.value.customUrl ?? '')
 const endpoint = ref<OpenboxBandwidthEndpoint>(savedEndpoint.value)
 const customUrl = ref(savedCustomUrl.value)
@@ -254,10 +255,10 @@ const savingUrl = ref(false)
 const nodeCount = computed(() => status.value?.nodes ?? 0)
 
 const resetPeriodFields = () => {
-  unit.value = effective.value.intervalUnit ?? 'hours'
-  period.value = toDisplay(effective.value.intervalHours, unit.value)
-  maxDownloadMB.value = effective.value.maxDownloadMB
-  startHour.value = effective.value.startHour ?? DEFAULT_START_HOUR
+  unit.value = effective.value.intervalUnit === 'days' ? 'days' : 'hours'
+  period.value = toDisplay(effective.value.intervalHours ?? DEFAULT_HOURS, unit.value)
+  maxDownloadMB.value = effective.value.maxDownloadMB ?? DEFAULT_MB
+  startHour.value = startHourOf(effective.value.startHour)
 }
 const resetEndpointFields = () => {
   endpoint.value = savedEndpoint.value
@@ -271,10 +272,33 @@ const hoursNow = () => Math.round(Number(period.value) * (unit.value === 'days' 
 
 // 单个节点一天最多测几次:周期不到一天就是 24 / 周期 向上取整,一天以上最多 1 次;每日下载量上限 = 节点数 × 单次上限 × 次数
 const timesPerDay = computed(() => Math.ceil(24 / Math.max(1, hoursNow() || DEFAULT_HOURS)))
+const maxMB = computed(() => Math.max(MIN_MB, Number(maxDownloadMB.value) || DEFAULT_MB))
 const dailyText = computed(
-  () =>
-    `${((nodeCount.value * Math.max(MIN_MB, Number(maxDownloadMB.value) || DEFAULT_MB) * timesPerDay.value) / 1e3).toFixed(2)} GB`,
+  () => `${((nodeCount.value * maxMB.value * timesPerDay.value) / 1e3).toFixed(2)} GB`,
 )
+// v0.1.526:按天测试时每天一个周期,单节点一天里最多试 3 次(失败重试 2 次);
+// 文案给出「常规排程」与「含重试的最坏情况」两个上限。今日已测下载量 > 0 时追加在句尾。
+const daysCount = computed(() => Math.max(1, Math.round(Number(period.value) || 1)))
+const scheduledSize = computed(() => `${((nodeCount.value * maxMB.value) / 1e3).toFixed(2)} GB`)
+const maxRetrySize = computed(() => `${((nodeCount.value * maxMB.value * 3) / 1e3).toFixed(2)} GB`)
+const todayUsedText = computed(() => {
+  const bytes = status.value?.todayDownloadedBytes ?? 0
+  return bytes > 0 ? prettyBytesHelper(bytes) : ''
+})
+const dailySummary = computed(() => {
+  const base =
+    unit.value === 'days'
+      ? t('bandwidthDailyWithRetry', {
+          count: nodeCount.value,
+          days: daysCount.value,
+          scheduledSize: scheduledSize.value,
+          retries: 2,
+          maxTimes: 3,
+          maxSize: maxRetrySize.value,
+        })
+      : t('bandwidthDaily', { count: nodeCount.value, times: timesPerDay.value, size: dailyText.value })
+  return todayUsedText.value ? `${base} ${t('bandwidthTodayUsed', { used: todayUsedText.value })}` : base
+})
 
 const refreshStatus = () =>
   fetchBandwidthStatus()
@@ -288,14 +312,19 @@ onMounted(refreshStatus)
 // 周期 / 开始时刻 / 下载上限的当前值;周期填得不对时返回 null
 const periodSettings = () => {
   const hours = hoursNow()
-  if (!Number.isFinite(hours) || hours < 1) return null
+  if (!Number.isFinite(hours) || hours < 1 || !Number.isSafeInteger(hours * 3600000)) {
+    resetPeriodFields()
+    showNotification({ content: 'bandwidthPeriodInvalid', key: 'bandwidth-settings', type: 'alert-error' })
+    return null
+  }
   const cap = Math.round(Number(maxDownloadMB.value) || DEFAULT_MB)
   maxDownloadMB.value = Math.max(MIN_MB, Math.min(MAX_MB, cap))
   period.value = toDisplay(hours, unit.value)
+  startHour.value = startHourOf(startHour.value)
   return {
     intervalHours: hours,
     intervalUnit: unit.value,
-    startHour: Math.min(23, Math.max(0, Math.round(Number(startHour.value)) || 0)),
+    startHour: startHour.value,
     maxDownloadMB: maxDownloadMB.value,
   }
 }
@@ -311,7 +340,7 @@ const submit = (bandwidth: OpenboxBandwidthSettings) => {
     } catch (e) {
       resetPeriodFields()
       resetEndpointFields()
-      showNotification({ content: (e as Error).message, type: 'alert-error' })
+      showNotification({ content: (e as Error).message, key: 'bandwidth-settings', raw: true, type: 'alert-error' })
       return false
     }
   })
@@ -323,11 +352,7 @@ const submit = (bandwidth: OpenboxBandwidthSettings) => {
 
 const saveBandwidth = async () => {
   const next = periodSettings()
-  if (!next) {
-    showNotification({ content: t('bandwidthPeriodInvalid'), type: 'alert-error' })
-    resetPeriodFields()
-    return
-  }
+  if (!next) return
   // 自定义地址还没点保存时,这里沿用档案里原来的站点和地址
   const draft =
     endpoint.value === 'custom' &&
@@ -391,7 +416,7 @@ const saveCustomUrl = async () => {
 
 // 换单位:显示值按当前周期折算成整数(天)或小时,随即保存
 const changeUnit = async (e: Event) => {
-  const next = (e.target as HTMLSelectElement).value as Unit
+  const next: Unit = (e.target as HTMLSelectElement).value === 'days' ? 'days' : 'hours'
   if (next === unit.value) return
   const hours = hoursNow()
   unit.value = next
@@ -419,7 +444,7 @@ const saveWeights = async () => {
   try {
     await props.patchProfile({ nodeScoreWeights: { ...weights.value } })
   } catch (e) {
-    showNotification({ content: (e as Error).message, type: 'alert-error' })
+    showNotification({ content: (e as Error).message, raw: true, type: 'alert-error' })
   } finally {
     savingWeights.value = false
   }

@@ -88,6 +88,9 @@ func normalizeCIDR(s string) string {
 
 // MihomoTargetRules 的入参见上。
 func MihomoTargetRules(args any) (*MihomoRulesResult, error) {
+	if err := ValidatePolicyIPCIDR(jsx.Get(args, "routing")); err != nil {
+		return nil, err
+	}
 	conf := normalizeRouting(jsx.Get(args, "routing"))
 	lists := parseRuleLists(jsx.Get(args, "ruleLists"))
 	kinds, _ := jsx.Get(args, "providers").(map[string]any)
@@ -106,6 +109,19 @@ func MihomoTargetRules(args any) (*MihomoRulesResult, error) {
 			}
 		}
 		return out
+	}
+	policyDirectCIDRs := privatePolicyPunchCIDRs(conf, strs("localSubnets"))
+	type subProxyRoute struct {
+		Outbound string   `json:"outbound"`
+		Domains  []string `json:"domains"`
+		CIDRs    []string `json:"cidrs"`
+	}
+	var subProxyRoutes []subProxyRoute
+	if raw := jsx.Get(args, "subscriptionProxyRoutes"); !jsx.Nullish(raw) {
+		b, _ := json.Marshal(raw)
+		if err := json.Unmarshal(b, &subProxyRoutes); err != nil {
+			return nil, fmt.Errorf("subscriptionProxyRoutes: %w", err)
+		}
 	}
 	var terminals []terminalRoute
 	if raw := jsx.Get(args, "terminalRoutes"); !jsx.Nullish(raw) {
@@ -194,7 +210,15 @@ func MihomoTargetRules(args any) (*MihomoRulesResult, error) {
 		directTarget = "DIRECT"
 	}
 	dt := encodeTarget(directTarget)
-	direct = append(direct, "GEOIP,lan,"+dt+",no-resolve", "AND,((NETWORK,udp),(DST-PORT,123)),"+dt)
+	lanRule := "GEOIP,lan," + dt + ",no-resolve"
+	if len(policyDirectCIDRs) > 0 {
+		lanRule = "AND,((GEOIP,lan,no-resolve)"
+		for _, c := range policyDirectCIDRs {
+			lanRule += ",(NOT,((IP-CIDR," + normalizeCIDR(c) + ",no-resolve)))"
+		}
+		lanRule += ")," + dt
+	}
+	direct = append(direct, lanRule, "AND,((NETWORK,udp),(DST-PORT,123)),"+dt)
 	// 上游 v0.1.511 写死的三条订阅加速域名直连(462 没有,509 起新增)。
 	for _, d := range ghfastDirectDomains {
 		direct = append(direct, "DOMAIN,"+d+","+dt)
@@ -206,6 +230,20 @@ func MihomoTargetRules(args any) (*MihomoRulesResult, error) {
 		// 511 的 mihomo.yaml 对 v4/v6 一律写 IP-CIDR(含 /128),并把网段规整到网络地址;
 		// 462/自研此前对 v6 写 IP-CIDR6、保留 74.125.250.129/24 这样的主机位。
 		direct = append(direct, ipOnlyRule("IP-CIDR,"+normalizeCIDR(c)+",no-resolve", dt))
+	}
+	// 订阅代理出口(512):关闭官网直连或订阅链接直连的域名走订阅指定的 proxyOutbound。
+	for _, pr := range subProxyRoutes {
+		target, ok := targetOf(pr.Outbound)
+		if !ok || pr.Outbound == "direct" || pr.Outbound == "block" {
+			continue
+		}
+		t := encodeTarget(target)
+		for _, d := range pr.Domains {
+			direct = append(direct, "DOMAIN,"+d+","+t)
+		}
+		for _, c := range pr.CIDRs {
+			direct = append(direct, ipOnlyRule("IP-CIDR,"+normalizeCIDR(c)+",no-resolve", t))
+		}
 	}
 
 	// 终端分流:严格的排最前,其余跟在直连后面
@@ -225,11 +263,36 @@ func MihomoTargetRules(args any) (*MihomoRulesResult, error) {
 				rs = append(rs, "SRC-IP-CIDR,"+s+","+t)
 			}
 		}
-		if tr.Strict {
+		// 511 实测(.5):严格终端规则(出口是节点 / 组)与所有按 MAC 认的终端规则都排在自定义分流前面
+		// (严格段);只有非严格、按 IP 认的终端规则(直连 / 拒绝 / 不进内核)跟在直连主机后面。
+		if tr.Strict || tr.Match == "mac" {
 			strict = append(strict, rs...)
 		} else {
 			direct = append(direct, rs...)
 		}
+	}
+
+	// 目标覆写(511 增量):按列表顺序排在站点集规则之前;出口是该站点集(selector 名)
+	for _, ov := range conf.TargetOverrides {
+		policy, _, ok := activePolicyByID(conf.ActivePolicies, ov.PolicyID)
+		if !ok {
+			continue
+		}
+		target, ok := targetOf(policy.Name)
+		if !ok {
+			continue
+		}
+		var m map[string]any
+		if a, isIP := ov.IPAddr(); isIP {
+			m = map[string]any{"ip_cidr": []string{netip.PrefixFrom(a, a.BitLen()).String()}}
+		} else {
+			m = map[string]any{"domain": []string{ov.Target}}
+		}
+		rs, err := convert(m, target)
+		if err != nil {
+			return nil, err
+		}
+		policies = append(policies, rs...)
 	}
 
 	// 站点集:每个拆成「看域名」「看 IP」「看端口」三份,按用户排的顺序

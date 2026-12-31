@@ -1619,3 +1619,18 @@ detour 算法实测（改 `dns.proxy` → 部署 → 读 `config.json` → 恢�
 ## 2026-12-30 连接 → 路由快捷站点与快速切换对齐 526（追加）
 
 - 预检与结果：新增 `backend/docs/RECONCILE-526-ROUTE-SITES-STATIC.md`（9 行预检表 + 改动 + 真机证据）。前端 `RouteComparison.vue` watcher 取消防抖/旧响应并按 target/port/mode/method 快照校验，模式切换保留旧数据，三语 `aria-description`/`aria-label`/`v-tip` 对齐；`api/openbox.ts`、`penetration.go`、`dnsdiag.go` 补规则查询端口参数。后端终测 `connected` 事件并行取证、去掉响应体读取与固定等待、`lookupKernel` 提前命中/旁路早退、vterm 复用租约缓存、sing-box 配置摘要缓存；真机 `.5/.6` 快速轮点请求数与耗时、三语/双内核 DOM、内存占用均通过，详见文档。
+
+## 2026-12-30 连接与日志页签控件对齐 526（追加）
+
+- 预检与结果：新增 `backend/docs/RECONCILE-526-CONNECTIONS-LOGS-STATIC.md`（15 行预检表 + 改动 + 真机证据）。连接与日志清单其余项与 526 一致；修复 `store/logs.ts` 清空日志（取消耗时批次、清缓冲、序号归 1）、`initLogs` 取消旧节流/重置、Classical provider 提示过滤（不入库不占序号）；`LogsCtrl.tsx` 清空改用 `clearLogs`、卸载取消搜索防抖。
+- 验证：`.5/.6` × sing-box/mihomo × 三语 12 组真机对照通过（排序/隐藏/暂停/删除、日志级别 8/5 项、设置/布局/接收等级、下载、暂停冻结/恢复、清空后序号 1）；本地 type-check/build/verify-i18n 通过；两机恢复 sing-box running、pending=false，`.6` dist 基线清理。
+
+## 2026-12-30 代理页签（策略/节点/订阅）控件对齐 526（追加）
+
+- 预检与结果：新增 `backend/docs/RECONCILE-526-PROXY-CONTROLS-STATIC.md`（13 行预检表 + 改动 + 真机证据）。节点端口（例外 E）、策略设置、展开/折叠、测速、订阅刷新逐项核对；修复订阅刷新 `force:true`、折叠按钮订阅空态 `disabled`、节点端口移到刷新图标前、`PolicyDisplayOrder` 通知 key。
+- 验证：`.5/.6` × sing-box/mihomo × 三语 12 组 + 空态 4 组通过；本地 type-check/build/verify-i18n 通过；两机 sing-box running、pending=false，存储与基线一致。
+
+## 2026-12-30 概览页五项对齐 526（追加）
+
+- 预检与结果：新增 `backend/docs/RECONCILE-526-OVERVIEW-STATIC.md`。硬件负载与网络状态静态/真机（三语、双内核）一致；流量洞察对齐 526：三页签前 10 条＋其它折叠、行 key 前缀、月容器内容轻推、钻取按维度缓存/过期响应丢弃；节点评分共享强刷改为并发且只采纳最后响应（`loadNodeScores(true)`）。月视图后端对齐 526：整月每个自然日（无数据/未来补零），`avgDays` 截至今天当月天数（过去整月/未来 0），日均两位小数浮点。
+- 验证：`.6` 部署新 dist+backend，`.5/.6` × sing-box/mihomo × 三语 12 组、真实/模拟流量明细、月视图边界、评分展开与强刷均通过；两机恢复 sing-box、zh-CN、存储基线。本地 type-check/build/verify-i18n、Go 定向测试/vet 通过。

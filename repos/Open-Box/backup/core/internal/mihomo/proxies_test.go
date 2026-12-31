@@ -28,15 +28,17 @@ var vectors = []struct{ name, node, want string }{
 	{"vmess-http", `{"type":"vmess","tag":"h","server":"s","server_port":80,"fields":{"uuid":"u","transport":{"type":"http","host":"a.com,b.com","path":"/x","method":"GET"}}}`,
 		`{"name":"h","type":"vmess","server":"s","port":80,"uuid":"u","alterId":0,"cipher":"auto","udp":true,"network":"http","http-opts":{"method":"GET","path":["/x"],"headers":{"Host":["a.com","b.com"]}}}`},
 	{"trojan", `{"type":"trojan","tag":"t","server":"s","server_port":443,"fields":{"password":"pw","tls":{"enabled":true,"server_name":"s.com"}}}`,
-		`{"name":"t","type":"trojan","server":"s","port":443,"password":"pw","udp":true,"tls":true,"sni":"s.com","skip-cert-verify":true}`},
+		`{"name":"t","type":"trojan","server":"s","port":443,"password":"pw","udp":true,"sni":"s.com","skip-cert-verify":true}`},
 	{"anytls", `{"type":"anytls","tag":"x","server":"s","server_port":443,"fields":{"password":"pw","tls":{"enabled":true,"server_name":"s.com"}}}`,
-		`{"name":"x","type":"anytls","server":"s","port":443,"password":"pw","udp":true,"tls":true,"sni":"s.com","skip-cert-verify":true}`},
+		`{"name":"x","type":"anytls","server":"s","port":443,"password":"pw","udp":true,"sni":"s.com","skip-cert-verify":true}`},
 	{"hy2-hop", `{"type":"hysteria2","tag":"h","server":"s","server_port":443,"fields":{"password":"pw","tls":{"enabled":true,"server_name":"s.com"},"obfs":{"type":"salamander","password":"op"},"server_ports":"20000-30000","hop_interval":"30"}}`,
-		`{"name":"h","type":"hysteria2","server":"s","port":443,"password":"pw","tls":true,"sni":"s.com","skip-cert-verify":true,"obfs":"salamander","obfs-password":"op","ports":"20000-30000","hop-interval":30}`},
+		`{"name":"h","openbox-chrome-parrot":true,"openbox-hop-interval":"30s","type":"hysteria2","server":"s","port":443,"password":"pw","sni":"s.com","skip-cert-verify":true,"obfs":"salamander","obfs-password":"op","ports":"20000-30000","udp":true}`},
 	{"hy2-multi-ports", `{"type":"hysteria2","tag":"h","server":"s","server_port":443,"fields":{"password":"pw","server_ports":"20000-30000,40000-50000","hop_interval":"1m"}}`,
-		`{"name":"h","type":"hysteria2","server":"s","port":443,"password":"pw","ports":"20000-30000,40000-50000","hop-interval":60}`},
+		`{"name":"h","openbox-chrome-parrot":true,"openbox-hop-interval":"1m0s","type":"hysteria2","server":"s","port":443,"password":"pw","ports":"20000-30000,40000-50000","udp":true}`},
+	{"hy2-no-chrome-parrot", `{"type":"hysteria2","tag":"h","server":"s","server_port":443,"fields":{"password":"pw","disable_chrome_parrot":true}}`,
+		`{"name":"h","type":"hysteria2","server":"s","port":443,"password":"pw","udp":true}`},
 	{"tuic", `{"type":"tuic","tag":"t","server":"s","server_port":443,"fields":{"uuid":"u","password":"pw","congestion_control":"bbr","tls":{"enabled":true,"server_name":"s.com","alpn":["h3"]}}}`,
-		`{"name":"t","type":"tuic","server":"s","port":443,"uuid":"u","password":"pw","udp-relay-mode":"native","congestion-controller":"bbr","tls":true,"sni":"s.com","alpn":["h3"],"skip-cert-verify":true}`},
+		`{"name":"t","type":"tuic","server":"s","port":443,"uuid":"u","password":"pw","udp-relay-mode":"native","congestion-controller":"bbr","sni":"s.com","alpn":["h3"],"skip-cert-verify":true}`},
 	{"socks", `{"type":"socks","tag":"k","server":"s","server_port":1080,"fields":{"username":"u","password":"p"}}`,
 		`{"name":"k","type":"socks5","server":"s","port":1080,"udp":true,"username":"u","password":"p"}`},
 	{"http-tls", `{"type":"http","tag":"h","server":"s","server_port":443,"fields":{"username":"u","password":"p","tls":{"enabled":true,"server_name":"s.com"}}}`,
@@ -45,6 +47,8 @@ var vectors = []struct{ name, node, want string }{
 		`{"name":"t","type":"trojan","server":"s","port":443,"password":"pw","udp":true,"dialer-proxy":"up"}`},
 	{"wireguard", `{"type":"wireguard","tag":"w","server":"2.2.2.2","server_port":51820,"fields":{"private_key":"O5qhQv76RKq4OrHAkJ9pKf1TZWuJXsL8DkfUEupiulQ=","peer_public_key":"ABfep3cPfs/3qzwgUGVGEp6Wveui9US7jlQU63l4YSI=","pre_shared_key":"Iz7fpYyEhHcS6RFXJTOQfcRnccKvAizqB2a0ItRPMeU=","local_address":["10.0.0.2","fd00::2/128"]}}`,
 		`{"name":"w","type":"wireguard","udp":true,"server":"2.2.2.2","port":51820,"private-key":"O5qhQv76RKq4OrHAkJ9pKf1TZWuJXsL8DkfUEupiulQ=","public-key":"ABfep3cPfs/3qzwgUGVGEp6Wveui9US7jlQU63l4YSI=","pre-shared-key":"Iz7fpYyEhHcS6RFXJTOQfcRnccKvAizqB2a0ItRPMeU=","allowed-ips":["0.0.0.0/0","::/0"],"ip":"10.0.0.2","ipv6":"fd00::2"}`},
+	{"wireguard-mtu", `{"type":"wireguard","tag":"w","server":"2.2.2.2","server_port":51820,"fields":{"private_key":"priv","peer_public_key":"pub","local_address":["10.0.0.2/32"],"mtu":1420}}`,
+		`{"name":"w","type":"wireguard","udp":true,"server":"2.2.2.2","port":51820,"private-key":"priv","public-key":"pub","mtu":1420,"allowed-ips":["0.0.0.0/0","::/0"],"ip":"10.0.0.2"}`},
 }
 
 func norm(t *testing.T, s string) string {
@@ -98,17 +102,6 @@ func TestErrors(t *testing.T) {
 	}
 	if got, err := Proxies([]any{}); err != nil || len(got) != 0 {
 		t.Errorf("empty: %v %v", got, err)
-	}
-}
-
-func TestHopSeconds(t *testing.T) {
-	for in, want := range map[string]float64{"30s": 30, "2m": 120, "1h": 3600, "500ms": 1, "100ms": 1, "1500ms": 2} {
-		if got, ok := hopSeconds(in); !ok || got != want {
-			t.Errorf("%s: %v %v", in, got, ok)
-		}
-	}
-	if _, ok := hopSeconds("x"); ok {
-		t.Error("bad duration accepted")
 	}
 }
 

@@ -32,6 +32,8 @@ export const serverAccessPasswordEnabled = ref(false)
 export const serverAuthenticated = ref(true)
 export const serverPasswordSet = ref(true)
 export const serverAuthInitialized = ref(false)
+// 认证状态是否真的从后端读到过（离线/请求失败时为 false）；设置持久化据此决定先不同步，免得覆盖服务端快照。
+export const serverAuthVerified = ref(false)
 
 const defaultServerAuthStatus = (): ServerAuthStatus => ({
   enabled: false,
@@ -57,13 +59,19 @@ const normalizeServerAuthStatus = (value: unknown): ServerAuthStatus => {
   }
 }
 
-export const applyServerAuthStatus = (value: unknown) => {
+export const applyServerAuthStatus = (
+  value: unknown,
+  options: {
+    verified?: boolean
+  } = {},
+) => {
   const status = normalizeServerAuthStatus(value)
 
   serverAccessPasswordEnabled.value = status.enabled
   serverAuthenticated.value = status.authenticated
   serverPasswordSet.value = status.passwordSet
   serverAuthInitialized.value = true
+  serverAuthVerified.value = options.verified !== false
 
   return status
 }
@@ -234,7 +242,7 @@ export const initializeServerAuthState = async () => {
     return await fetchServerAuthStatus()
   } catch (error) {
     console.warn('Failed to initialize server auth state, falling back to open mode', error)
-    return applyServerAuthStatus(defaultServerAuthStatus())
+    return applyServerAuthStatus(defaultServerAuthStatus(), { verified: false })
   }
 }
 
@@ -338,14 +346,22 @@ export const setupPassword = async (password: string) => {
 
 // Requires the current password; re-issues the session cookie on success so
 // the caller's own session survives the change without a re-login.
-export const changePassword = async (currentPassword: string, newPassword: string) => {
+export const changePassword = async (
+  currentPassword: string,
+  newPassword: string,
+  options?: { disableAllApiKeys?: boolean },
+) => {
   const response = await fetch(AUTH_CHANGE_PASSWORD_API_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify({ currentPassword, newPassword }),
+    body: JSON.stringify({
+      currentPassword,
+      newPassword,
+      ...(options?.disableAllApiKeys ? { disableAllApiKeys: true } : {}),
+    }),
     credentials: 'same-origin',
   })
 
@@ -376,5 +392,6 @@ export const changePassword = async (currentPassword: string, newPassword: strin
 
   return {
     ok: true as const,
+    disabledApiKeys: Number((data as (ServerAuthResponse & { disabledApiKeys?: number }) | null)?.disabledApiKeys) || 0,
   }
 }

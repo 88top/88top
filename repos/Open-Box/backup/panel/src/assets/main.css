@@ -7,6 +7,9 @@
 }
 
 @theme {
+  /* 511 的全局缓动变量(与上游 dist 的 :root 一致) */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
   --font-MiSans-NotoEmoji: 'MiSans-VF', 'NotoEmoji', system-ui;
   --font-SarasaUI-NotoEmoji: 'SarasaUiSC-Regular', 'NotoEmoji', system-ui;
   --font-PingFang-NotoEmoji: 'PingFangSC-Regular', 'NotoEmoji', system-ui;
@@ -432,9 +435,16 @@ body:has(.sortable-chosen) * {
 }
 
 #app-content
-  .btn.btn-ghost:is(.btn-square, .btn-circle, .app-compact-action):not(:hover, :active, :focus-visible),
+  .btn.btn-ghost:is(.btn-square, .btn-circle, .app-compact-action):not(
+    :hover,
+    :active,
+    :focus-visible
+  ),
 #app-content
-  .btn.btn-ghost:is(.btn-square, .btn-circle, .app-compact-action):is(:disabled, [aria-disabled='true']),
+  .btn.btn-ghost:is(.btn-square, .btn-circle, .app-compact-action):is(
+    :disabled,
+    [aria-disabled='true']
+  ),
 #app-content .btn.btn-ghost.sidebar-toggle-btn:not(:hover, :active, :focus-visible) {
   background-color: #0000;
 }
@@ -489,7 +499,10 @@ body:has(.sortable-chosen) * {
 /* 表格行与行之间的分割线(上游 v0.1.500 同一条全局规则):tbody 里除最后一行外,每个单元格带 1px 底边。
    上面 @utility table 把 tr/th/td 的边框清零,这里再单独补回底边;颜色取 --app-table-divider。 */
 .table {
-  --app-table-divider: var(--app-divider-color, color-mix(in srgb, var(--color-base-content) 14%, transparent));
+  --app-table-divider: var(
+    --app-divider-color,
+    color-mix(in srgb, var(--color-base-content) 14%, transparent)
+  );
 }
 .table > tbody > tr:not(:last-child, .connection-table-spacer) > :is(th, td) {
   border-bottom: 1px solid var(--app-table-divider);
@@ -1027,7 +1040,11 @@ textarea::-webkit-scrollbar-thumb:hover {
 }
 @supports (color: color-mix(in lab, red, red)) {
   #app-content .card-inactive {
-    background-color: color-mix(in oklab, var(--color-base-100) var(--app-inactive-card-opacity, 55%), transparent);
+    background-color: color-mix(
+      in oklab,
+      var(--color-base-100) var(--app-inactive-card-opacity, 55%),
+      transparent
+    );
   }
 }
 #app-content .card-inactive .item-title {
@@ -1097,6 +1114,17 @@ textarea::-webkit-scrollbar-thumb:hover {
 [data-theme] {
   --app-traffic-in: var(--color-primary);
   --app-traffic-out: var(--color-secondary);
+  --app-traffic-in-selected: var(--app-traffic-in);
+  --app-traffic-out-selected: var(--app-traffic-out);
+  --app-traffic-in-ring: var(--color-base-100);
+  --app-traffic-out-ring: var(--color-base-100);
+}
+@supports (color: color-mix(in lab, red, red)) {
+  :root,
+  [data-theme] {
+    --app-traffic-in-selected: color-mix(in oklab, var(--app-traffic-in) 64%, #000);
+    --app-traffic-out-selected: color-mix(in oklab, var(--app-traffic-out) 62%, #000);
+  }
 }
 
 [data-theme='forest'] {
@@ -1164,19 +1192,12 @@ textarea::-webkit-scrollbar-thumb:hover {
 .modal .overflow-y-auto,
 .modal-box .overflow-y-auto,
 dialog .overflow-y-auto,
-[role="dialog"] .overflow-y-auto,
+[role='dialog'] .overflow-y-auto,
 .modal .overflow-y-scroll,
 .modal-box .overflow-y-scroll,
 dialog .overflow-y-scroll,
-[role="dialog"] .overflow-y-scroll {
+[role='dialog'] .overflow-y-scroll {
   overflow-y: auto !important;
-}
-
-/* 代理页选中的节点卡片:自定义背景下 .bg-primary 会被压成 60% 透明(上面 custom-background 那组),
-   v0.1.337 的选中卡片是实心主题色(滑动高亮块画的,卡片自身透明),这里直接把选中卡片钉成实心主题色,
-   悬停也不再变浅 */
-#app-content .proxy-node-card-active {
-  background-color: var(--color-primary) !important;
 }
 
 /* 延时 / 带宽三档配色(对齐上游 v0.1.399):绿 / 橙黄 / 红;text-orange-500、bg-orange-500 一并指向橙黄色 */
@@ -1190,11 +1211,18 @@ dialog .overflow-y-scroll,
      变成「无效的计算值」,浏览器把 border-style 回退成 none、宽度回退成 0,于是所有非 link 按钮都没有
      描边(比上游窄 2px),徽标用的还是 daisyUI 自己的浅灰描边。 */
   --app-card-border: #cbd2dc;
+  --app-interactive-hover: #f1ead6;
 }
 
 [data-theme='emerald'],
 [data-theme='forest'] {
   --app-card-border: color-mix(in srgb, var(--color-base-content) 14%, transparent);
+}
+
+/* 交互悬停底色(对齐上游 v0.1.526):只有暗色主题用深绿;亮色 emerald 保持 :root 的 #f1ead6,
+   订阅/节点卡片悬停与选中卡片滑动高亮都取值于它 */
+[data-theme='forest'] {
+  --app-interactive-hover: #264b3d;
 }
 
 /* 浅色主题(emerald)的 neutral 换成浅蓝灰,按钮 / 胶囊 / 页签 / 客户端顶栏文字更清楚(对齐上游 v0.1.396) */
@@ -1213,7 +1241,8 @@ dialog .overflow-y-scroll,
   color: var(--color-neutral-content) !important;
 }
 
-[data-theme='emerald'] .btn-neutral.btn-outline:not(:hover, :active, :disabled, .btn-disabled, [disabled]) {
+[data-theme='emerald']
+  .btn-neutral.btn-outline:not(:hover, :active, :disabled, .btn-disabled, [disabled]) {
   --btn-fg: var(--color-base-content);
 }
 
@@ -1221,6 +1250,15 @@ dialog .overflow-y-scroll,
 .app-overview-chart-card {
   min-block-size: calc(7rem + 3 * var(--app-card-space, 12px) + 2px);
   min-inline-size: 0;
+}
+.app-overview-chart-card-compact {
+  min-block-size: calc((7rem + 3 * var(--app-card-space, 12px)) / 2 + 2px);
+  min-inline-size: 0;
+}
+.app-overview-chart-card-compact .app-overview-chart-plot {
+  border-end-end-radius: min(var(--app-radius-card, 1.25rem), 1.25rem);
+  border-end-start-radius: min(var(--app-radius-card, 1.25rem), 1.25rem);
+  min-block-size: 2rem;
 }
 .app-overview-chart-plot {
   border-end-end-radius: var(--app-radius-panel, 1.25rem);
@@ -1372,9 +1410,7 @@ dialog .overflow-y-scroll,
   --mobile-nav-surface: color-mix(in srgb, var(--color-base-100) 76%, transparent);
   --mobile-nav-border: color-mix(in srgb, var(--color-base-content) 14%, transparent);
   --mobile-nav-idle: color-mix(in srgb, var(--color-base-content) 72%, transparent);
-  --mobile-nav-shadow:
-    0 8px 24px #00000021,
-    inset 0 1px 0 #ffffff8c;
+  --mobile-nav-shadow: 0 8px 24px #00000021, inset 0 1px 0 #ffffff8c;
   right: calc(20px + env(safe-area-inset-right, 0px));
   bottom: calc(var(--app-card-space, 12px) + env(safe-area-inset-bottom, 0px));
   left: calc(20px + env(safe-area-inset-left, 0px));
@@ -1400,9 +1436,7 @@ body[data-theme='forest'] #app-content .mobile-bottom-nav {
   --mobile-nav-surface: color-mix(in srgb, var(--color-base-100) 84%, transparent);
   --mobile-nav-border: #94a3b84d;
   --mobile-nav-idle: #cbd5e1;
-  --mobile-nav-shadow:
-    0 10px 28px #0000006b,
-    inset 0 1px 0 #ffffff1f;
+  --mobile-nav-shadow: 0 10px 28px #0000006b, inset 0 1px 0 #ffffff1f;
 }
 [data-theme='emerald'] #app-content .mobile-bottom-nav {
   border-color: var(--app-card-border);
@@ -1546,23 +1580,23 @@ body[data-theme='forest'] #app-content .mobile-bottom-nav {
   --app-alert-error-badge-fg: #fff;
 }
 :is(
-    [data-theme='dark'],
-    [data-theme='dark-legacy'],
-    [data-theme='synthwave'],
-    [data-theme='halloween'],
-    [data-theme='forest'],
-    [data-theme='aqua'],
-    [data-theme='black'],
-    [data-theme='luxury'],
-    [data-theme='dracula'],
-    [data-theme='business'],
-    [data-theme='night'],
-    [data-theme='coffee'],
-    [data-theme='dim'],
-    [data-theme='sunset'],
-    [data-theme='abyss'],
-    [data-theme='silk']
-  ) {
+  [data-theme='dark'],
+  [data-theme='dark-legacy'],
+  [data-theme='synthwave'],
+  [data-theme='halloween'],
+  [data-theme='forest'],
+  [data-theme='aqua'],
+  [data-theme='black'],
+  [data-theme='luxury'],
+  [data-theme='dracula'],
+  [data-theme='business'],
+  [data-theme='night'],
+  [data-theme='coffee'],
+  [data-theme='dim'],
+  [data-theme='sunset'],
+  [data-theme='abyss'],
+  [data-theme='silk']
+) {
   --app-alert-warning-fg: #fbbf24;
   --app-alert-warning-bg: #fbbf2429;
   --app-alert-warning-bg-hover: #fbbf243d;
@@ -1653,7 +1687,12 @@ body[data-theme='forest'] #app-content .mobile-bottom-nav {
   --color-primary: var(--app-light-green-control);
   --color-primary-content: oklch(33.387% 0.04 162.24);
 }
-[data-theme='emerald'] :is(.seg-card, .proxy-node-card-active, .btn-primary:not(.btn-outline, .btn-soft, .btn-ghost, .btn-link)) {
+[data-theme='emerald']
+  :is(
+    .seg-card,
+    .proxy-node-card-active,
+    .btn-primary:not(.btn-outline, .btn-soft, .btn-ghost, .btn-link)
+  ) {
   --color-primary: var(--app-light-green-control);
 }
 [data-theme='forest'] :is(.tabs, .btn-primary:not(.btn-outline, .btn-soft, .btn-ghost, .btn-link)) {
@@ -1661,11 +1700,20 @@ body[data-theme='forest'] #app-content .mobile-bottom-nav {
 }
 :is([data-theme='emerald'], [data-theme='forest'])
   #app-content
-  :is(.setting-item, hr, :is(.border-t, .border-b)[class*='border-base-'], :is(.divide-y, .divide-x)[class*='divide-base-'] > :not(:last-child)) {
+  :is(
+    .setting-item,
+    hr,
+    :is(.border-t, .border-b)[class*='border-base-'],
+    :is(.divide-y, .divide-x)[class*='divide-base-'] > :not(:last-child)
+  ) {
   border-color: var(--app-divider-color);
 }
-:is([data-theme='emerald'], [data-theme='forest']) #app-content .before\:border-t[class*='before:border-base-']::before,
-:is([data-theme='emerald'], [data-theme='forest']) #app-content .after\:border-b[class*='after:border-base-']::after {
+:is([data-theme='emerald'], [data-theme='forest'])
+  #app-content
+  .before\:border-t[class*='before:border-base-']::before,
+:is([data-theme='emerald'], [data-theme='forest'])
+  #app-content
+  .after\:border-b[class*='after:border-base-']::after {
   border-color: var(--app-divider-color);
 }
 
@@ -1675,9 +1723,96 @@ body[data-theme='forest'] #app-content .mobile-bottom-nav {
   background-color: var(--system-alert-bg);
   border-color: var(--system-alert-border);
 }
-#app-content .btn.btn-ghost.btn-circle.system-alert-trigger:is(:focus-visible, :active):not(:disabled, [aria-disabled='true']),
-body[data-theme] #app-content .btn.btn-ghost.btn-circle.system-alert-trigger:hover:not(:disabled, :active, [aria-disabled='true']) {
+#app-content
+  .btn.btn-ghost.btn-circle.system-alert-trigger:is(:focus-visible, :active):not(
+    :disabled,
+    [aria-disabled='true']
+  ),
+body[data-theme]
+  #app-content
+  .btn.btn-ghost.btn-circle.system-alert-trigger:hover:not(
+    :disabled,
+    :active,
+    [aria-disabled='true']
+  ) {
   color: var(--system-alert-fg);
   background-color: var(--system-alert-bg-hover) !important;
   border-color: var(--system-alert-border);
+}
+
+@keyframes ob-pop-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+/* 511 折叠卡片过渡与淡入(ProxyCollapseCard / CollapseCard):grid-template-rows 动画 + fade 模式关过渡 */
+#app-content .collapse {
+  transition: grid-template-rows 0.3s var(--ease-drawer, cubic-bezier(0.32, 0.72, 0, 1));
+  overflow-anchor: none;
+}
+#app-content .collapse.collapse-fade-content {
+  transition: none;
+}
+@keyframes ob-fade-in {
+  0% {
+    opacity: 0;
+  }
+}
+
+/* 连接 / 日志表格:展开的组与连接行连成一块(511 的 table-group-* 边框与悬停色) */
+#app-content .connection-table-shell tbody td {
+  border-radius: 0 !important;
+}
+#app-content
+  .connection-table-shell
+  tbody
+  tr:not(:last-child, .connection-table-spacer)
+  > :is(th, td) {
+  border-bottom: 1px solid
+    var(
+      --app-table-divider,
+      var(--app-divider-color, color-mix(in srgb, var(--color-base-content) 14%, transparent))
+    );
+}
+#app-content :is(.connection-table-shell .table-group-expanded, .card.card-group-expanded) {
+  background-color: var(--color-base-200);
+}
+.connection-table-shell tbody tr:not(.connection-table-spacer) > td {
+  box-shadow:
+    inset 0 var(--table-frame-top, 0px) var(--color-neutral),
+    inset var(--table-frame-left, 0px) 0 var(--color-neutral),
+    inset var(--table-frame-right, 0px) 0 var(--color-neutral),
+    inset 0 var(--table-frame-bottom, -1px) var(--table-bottom-color, var(--app-table-divider));
+  border-bottom: 0;
+}
+.connection-table-shell .table-group-frame > td:first-child {
+  --table-frame-left: 3px;
+}
+.connection-table-shell .table-group-frame > td:last-child {
+  --table-frame-right: -3px;
+}
+.connection-table-shell .table-group-start > td {
+  --table-frame-top: 1px;
+}
+.connection-table-shell .table-group-end > td {
+  --table-frame-bottom: -1px;
+  --table-bottom-color: var(--color-neutral);
+}
+@media (hover: hover) {
+  #app-content .connection-table-shell tbody tr.cursor-pointer:not(.table-group-expanded):hover {
+    background-color: var(--app-interactive-hover) !important;
+  }
+}
+/* 连接卡片列表 / 日志卡片列表:边框与圆角拼接(511) */
+#app-content :is(.connection-list-card, .log-list-card) {
+  border: 1px solid var(--app-card-border);
+}
+#app-content
+  :is(.connection-list-card, .log-list-card)[class~='rounded-t-none!']:not(.card-title-divider) {
+  border-top-width: 0;
+}
+#app-content :is(.connection-list-card, .log-list-card)[class~='rounded-b-none!'] {
+  border-bottom-width: 0;
 }

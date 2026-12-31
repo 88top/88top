@@ -194,16 +194,22 @@ func TestMonthAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Month != "2026-10" || m.Today != "2026-10-28" || len(m.Days) != 2 || m.Days[0].Day != "2026-10-27" || m.Days[1].Up != 160 || m.AvgDays != 2 ||
-		m.Total != (Total{Up: 161, Down: 1312, Conns: 7}) || m.Avg != (Sum{Up: 80, Down: 656}) {
+	// 526:整月每个自然日都列出(10 月 31 天)，日均分母是截至今天的当月天数 28。
+	if m.Month != "2026-10" || m.Today != "2026-10-28" || len(m.Days) != 31 || m.Days[26].Day != "2026-10-27" || m.Days[27].Up != 160 || m.AvgDays != 28 ||
+		m.Total != (Total{Up: 161, Down: 1312, Conns: 7}) || m.Avg != (Average{Up: 5.75, Down: 46.86}) {
 		t.Errorf("月视图: %+v", m)
 	}
 	m, _ = s.Month("2026-10", false) // 扣直连:28 日少 5 / 20 / 1
-	if m.Days[1].Up != 155 || m.Direct.Excluded != true {
+	if m.Days[27].Up != 155 || m.Direct.Excluded != true {
 		t.Errorf("月视图扣直连: %+v", m)
 	}
-	if m, _ = s.Month("2026-09", true); len(m.Days) != 0 || m.AvgDays != 0 || m.Avg != (Sum{}) || m.Days == nil {
-		t.Errorf("没有数据的月份: %+v", m)
+	// 过去月份整月为分母；没有数据也保留整月零值日。
+	if m, _ = s.Month("2026-09", true); len(m.Days) != 30 || m.AvgDays != 30 || m.Avg != (Average{}) || m.Days == nil || m.Days[0].Day != "2026-09-01" {
+		t.Errorf("没有数据的过去月份: %+v", m)
+	}
+	// 未来月份仍列出整月零值日，但日均分母为 0。
+	if m, _ = s.Month("2026-11", true); len(m.Days) != 30 || m.AvgDays != 0 || m.Avg != (Average{}) || m.Days[29].Day != "2026-11-30" {
+		t.Errorf("未来月份: %+v", m)
 	}
 
 	// 落盘后重开,数据一样;文件权限 0600
@@ -223,7 +229,7 @@ func TestMonthAndPersistence(t *testing.T) {
 	if hv, _ := s2.DayView("2026-10-28", 0, &h, true); hv.Total.Up != 130 || len(hv.Hosts) != 3 {
 		t.Errorf("小时明细没落盘: %+v", hv)
 	}
-	if m2, _ := s2.Month("2026-10", true); len(m2.Days) != 2 {
+	if m2, _ := s2.Month("2026-10", true); len(m2.Days) != 31 || m2.Days[27].Up != 160 {
 		t.Errorf("索引没落盘: %+v", m2)
 	}
 	// 重开后接着记当天(不覆盖已有的)
@@ -395,7 +401,7 @@ func TestCollector(t *testing.T) {
 				conn("a", "192.168.1.5", "a.com", 110, 990, "x", "其他"),
 				{ID: "b", Upload: 5, Download: 20, Chains: []string{"直连", "其他"}, Source: "192.168.1.6", DestIP: "9.9.9.9"},
 			}},
-			// 2:a 关了(消失),b 涨了 1 / 2;新连接 c 没有来源和出站链
+			// 2:a 关了(消失),b 涨了 1 / 2;新连接 c 没有出站链(516 边界:跳过不记入未知)
 			{UploadTotal: 1056, DownloadTotal: 9330, DirectTags: tags, Conns: []singbox.KernelConn{
 				{ID: "b", Upload: 6, Download: 22, Chains: []string{"直连", "其他"}, Source: "192.168.1.6", DestIP: "9.9.9.9"},
 				conn("c", "", "", 3, 3),
@@ -452,11 +458,21 @@ func TestCollector(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, _ = s.DayView("2026-10-28", 0, nil, true)
-	if r.Total.Up != 56 || r.Total.Conns != 2 {
-		t.Errorf("第 2 次: %+v", r.Total)
+	if r.Total.Up != 56 || r.Total.Conns != 1 {
+		t.Errorf("第 2 次(空 chains 连接不计数): %+v", r.Total)
 	}
-	if n, h, cl := byKey(r.Nodes), byKey(r.Hosts), byKey(r.Clients); n[unknown].Up != 3 || h[unknown].Up != 3 || cl[unknown].Up != 3 || n["直连"].Up != 6 {
-		t.Errorf("未知的归一: %+v %+v %+v", r.Nodes, r.Hosts, r.Clients)
+	n, h, cl := byKey(r.Nodes), byKey(r.Hosts), byKey(r.Clients)
+	if _, ok := n[unknown]; ok {
+		t.Errorf("空 chains 连接不应进节点未知行: %+v", r.Nodes)
+	}
+	if _, ok := h[unknown]; ok {
+		t.Errorf("空 chains 连接不应进目标未知行: %+v", r.Hosts)
+	}
+	if _, ok := cl[unknown]; ok {
+		t.Errorf("空 chains 连接不应进终端未知行: %+v", r.Clients)
+	}
+	if n["直连"].Up != 6 || n["直连"].Down != 22 {
+		t.Errorf("有效连接统计不对: %+v", r.Nodes)
 	}
 
 	if err := step(3); err == nil {
@@ -473,7 +489,7 @@ func TestCollector(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, _ = s.DayView("2026-10-28", 0, nil, true)
-	if r.Total.Up != 56+2 || r.Total.Down != 330+3 || r.Total.Conns != 3 {
+	if r.Total.Up != 56+2 || r.Total.Down != 330+3 || r.Total.Conns != 2 {
 		t.Errorf("内核重启: %+v", r.Total)
 	}
 	if err := step(6); err != nil {
@@ -484,6 +500,46 @@ func TestCollector(t *testing.T) {
 	}
 	if len(errs) != 0 {
 		t.Errorf("OnError: %v", errs)
+	}
+}
+
+// 516 连接采集边界:空 chains / 空首项连接跳过;有效链但缺来源/域名仍归一为「未知」。
+func TestCollectorSkipsConnectionsWithoutChains(t *testing.T) {
+	s, ck, _ := newStore(t, at("2026-10-28", 10, 0))
+	src := &fakeSource{errs: []error{nil, nil}, snaps: []singbox.KernelSnapshot{
+		{UploadTotal: 0, DownloadTotal: 0},
+		{UploadTotal: 12, DownloadTotal: 34, Conns: []singbox.KernelConn{
+			{ID: "no-chain", Upload: 1, Download: 2, Chains: nil, Source: "192.168.1.5", Host: "a.com"},
+			{ID: "blank-chain", Upload: 2, Download: 3, Chains: []string{""}, Source: "192.168.1.5", Host: "a.com"},
+			{ID: "valid", Upload: 9, Download: 29, Chains: []string{"node", "grp"}},
+		}},
+	}}
+	c := &Collector{Source: src.get, Store: s, Now: ck.Now}
+	ctx := context.Background()
+	if err := c.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ck.t = at("2026-10-28", 10, 1)
+	if err := c.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := s.DayView("2026-10-28", 0, nil, true)
+	if r.Total.Up != 12 || r.Total.Down != 34 || r.Total.Conns != 1 {
+		t.Fatalf("总量应保留、连接数只计有效连接: %+v", r.Total)
+	}
+	byKey := func(rows []Row) map[string]Row {
+		m := map[string]Row{}
+		for _, x := range rows {
+			m[x.Key] = x
+		}
+		return m
+	}
+	n, h, cl := byKey(r.Nodes), byKey(r.Hosts), byKey(r.Clients)
+	if len(n) != 1 || n["node"].Up != 9 || n["node"].Down != 29 {
+		t.Fatalf("节点统计不对: %+v", r.Nodes)
+	}
+	if len(h) != 1 || h[unknown].Up != 9 || len(cl) != 1 || cl[unknown].Up != 9 {
+		t.Fatalf("缺来源/域名应归一未知: hosts=%+v clients=%+v", r.Hosts, r.Clients)
 	}
 }
 
@@ -507,5 +563,65 @@ func TestCollectorRun(t *testing.T) {
 	s2, _ := Open(dir, ck.Now)
 	if r, _ := s2.DayView("2026-10-28", 0, nil, true); r.Total.Up < 10 {
 		t.Errorf("退出时没落盘: %+v", r.Total)
+	}
+}
+
+// 511 的流量视图不区分内核内置直连 / 拒绝与配置里的直连出站名:
+// mihomo 的 DIRECT、sing-box 的 dnsmasq 都并到主直连出站「直连」这一行,下钻也按归并后的键查得到。
+func TestDirectAliasesNormalized(t *testing.T) {
+	s, _, _ := newStore(t, at("2026-10-28", 12, 0))
+	must := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// mihomo 时期留下的 DIRECT 行与 sing-box 时期的 直连 行合并
+	must(s.Record(at("2026-10-28", 10, 5), Delta{Up: 30, Down: 60, Conns: 3, DirectTags: []string{"DIRECT"}, Items: []Item{
+		item("192.168.1.5", "DIRECT", "a.com", 10, 20, 1, true),
+		item("192.168.1.5", "直连", "b.com", 5, 10, 1, true),
+		item("192.168.1.6", "x", "c.com", 15, 30, 1, false),
+	}}))
+	r, err := s.DayView("2026-10-28", 0, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Nodes) != 2 {
+		t.Fatalf("DIRECT 应与直连合并: %+v", r.Nodes)
+	}
+	var directRow *Row
+	for i := range r.Nodes {
+		if r.Nodes[i].Key == "直连" {
+			directRow = &r.Nodes[i]
+		}
+	}
+	if directRow == nil || directRow.Up != 15 || directRow.Down != 30 || directRow.Conns != 2 {
+		t.Fatalf("DIRECT 应与直连合并: %+v", r.Nodes)
+	}
+	if r.Direct.Tag != "直连" {
+		t.Fatalf("direct tag: %+v", r.Direct)
+	}
+	d, err := s.Drill("2026-10-28", nil, dimNode, "直连", dimClient, 200, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Count != 1 || len(d.Rows) != 1 || d.Rows[0].Key != "192.168.1.5" || d.Rows[0].Up != 15 || d.Rows[0].Down != 30 {
+		t.Fatalf("按直连下钻应命中 DIRECT/直连 两行: %+v", d)
+	}
+	// sing-box:直连与 dnsmasq 两个 direct 出站也归到主直连名下
+	must(s.Record(at("2026-10-28", 11, 0), Delta{Up: 7, Down: 9, Conns: 2, DirectTags: []string{"直连", "dnsmasq"}, Items: []Item{
+		item("192.168.1.7", "dnsmasq", "d.com", 3, 4, 1, true),
+		item("192.168.1.7", "直连", "e.com", 4, 5, 1, true),
+	}}))
+	h := 11
+	r, err = s.DayView("2026-10-28", 0, &h, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Nodes) != 0 || r.Total.Up != 0 || r.Total.Down != 0 {
+		t.Fatalf("不统计直连时应扣掉 dnsmasq/直连: %+v", r)
+	}
+	r, _ = s.DayView("2026-10-28", 0, &h, true)
+	if len(r.Nodes) != 1 || r.Nodes[0].Key != "直连" || r.Nodes[0].Up != 7 || r.Nodes[0].Down != 9 {
+		t.Fatalf("dnsmasq 应并入直连: %+v", r.Nodes)
 	}
 }

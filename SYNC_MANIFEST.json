@@ -6,7 +6,7 @@
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "a5679cd11aa712714755f56cb501edcdd1e6c3e8"
+      "remote_sha": "bd2afcadb0af8bd55f852d09ce573a7f595d2587"
     }
   },
   "timeflysoon/Are-u-ok": {
@@ -82,20 +82,20 @@
   },
   "timeflysoon/ImmortalWrt-ImageBuilder": {
     "dev": {
-      "remote_sha": "c2744d72aa173b47b5945eb799684f13148f5f21"
+      "remote_sha": "42c2187050ea3f4690f496c0ce3fa30705180081"
     },
     "master": {
-      "remote_sha": "af92971d6513dc7884f88187a37094b5a9544c9f"
+      "remote_sha": "42c2187050ea3f4690f496c0ce3fa30705180081"
     }
   },
   "timeflysoon/ImmortalWrt-ImageBuilder_x86-64": {
     "master": {
-      "remote_sha": "0fe210d1461084dbcc1ec5d8fb424b2c28a5042e"
+      "remote_sha": "05b9826366a07ab50d6def45576d266c214b0dba"
     }
   },
   "timeflysoon/LAVFilters": {
     "master": {
-      "remote_sha": "fb89b32fd5f05e2bf3ac658449200d5e1af5f2a9"
+      "remote_sha": "6d169c215d95225ce6b424541ec89b8d1245b979"
     }
   },
   "timeflysoon/Microsoft-Activation-Scripts": {
@@ -185,7 +185,7 @@
   },
   "timeflysoon/apk": {
     "master": {
-      "remote_sha": "72b9fb9344ada14e892668e10a8e1972939a3ffe"
+      "remote_sha": "20793a42440eca202709939becaa2cb8f009e853"
     }
   },
   "timeflysoon/apk-extra": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "6fe722d527f15a0e7225dab3504137b700a3063e"
+      "remote_sha": "e037fdc72cfd89fe1ca0459f50972047af5357d7"
     }
   },
   "timeflysoon/dae": {
@@ -223,7 +223,7 @@
   },
   "timeflysoon/gopeed": {
     "main": {
-      "remote_sha": "ea1f301f3d577d46e8ee652cb151c4bcd1a216dd"
+      "remote_sha": "c1b7e2518621cb69e239406a2a82d05c23f9bc39"
     }
   },
   "timeflysoon/img-installer": {
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "ac5711d3b6adf3f818b9e01d07facbfbf55a0eff"
+      "remote_sha": "a25cca45a72032d94e922b9d08d3f2a01befd6de"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -304,13 +304,13 @@
       "remote_sha": "1c2632157e3aa3e80c66d0ac74a9bc620a61e18d"
     },
     "meta": {
-      "remote_sha": "c3dbd7350b5bb4ec507cd13aa0e1d6f0811014e4"
+      "remote_sha": "27b4681be210b4c2fcda963c48c5e8e1dfdead32"
     },
     "release": {
-      "remote_sha": "041e1cb664ed8df4f91f9c329d07face2565a1ec"
+      "remote_sha": "7f362b4db618e9dc94229d68b685e116ca8da380"
     },
     "sing": {
-      "remote_sha": "dea562c6dce7f434e47d711b836a31a182daab65"
+      "remote_sha": "3140c6bc98c1192555cb273c0428c3f53b6bd7b7"
     }
   },
   "timeflysoon/quickstart": {
@@ -318,7 +318,7 @@
       "remote_sha": "65d0d1be41b70afb4467b63e5e3674a6874f38da"
     },
     "main": {
-      "remote_sha": "a0efce5b8d416be8665f2086286c724379f46cae"
+      "remote_sha": "781572030be479e1b23d6201177428c96db2a6bc"
     }
   },
   "timeflysoon/realtek-r8125-dkms": {
@@ -353,12 +353,12 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "48e55b316317b454d72cc69e9652ef2c72e6cb5f"
+      "remote_sha": "d80af1815371df8448efd7bd492a1635cc464abd"
     }
   },
   "timeflysoon/store": {
     "master": {
-      "remote_sha": "70e037e05308839ed1ab75c605f2aa002b49c70f"
+      "remote_sha": "5a36e6fdea640045c61c2cdf002ec8314500e575"
     }
   },
   "timeflysoon/store-extra": {
@@ -368,7 +368,7 @@
   },
   "timeflysoon/stratumauth_app": {
     "master": {
-      "remote_sha": "86c4e7c520ce30a21fa2887f1ae484442f06225d"
+      "remote_sha": "a2d800f708bb5842b3d35b6eac748bb5e1fa9f3e"
     }
   },
   "timeflysoon/temp": {
@@ -376,10 +376,10 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "c3dbd7350b5bb4ec507cd13aa0e1d6f0811014e4"
+      "remote_sha": "27b4681be210b4c2fcda963c48c5e8e1dfdead32"
     },
     "release": {
-      "remote_sha": "041e1cb664ed8df4f91f9c329d07face2565a1ec"
+      "remote_sha": "7f362b4db618e9dc94229d68b685e116ca8da380"
     }
   },
   "timeflysoon/turboacc": {
@@ -408,12 +408,12 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "e456b440238fe6b0652dd3d95f5db0f02f1a5820"
+      "remote_sha": "f95ea5c22caf3aa9f4ae7c5d945564c2ffaf04bf"
     }
   },
   "timeflysoon/weasel": {
     "master": {
-      "remote_sha": "397bd7fe709e1a8a0f412d39fe307f6491e28529"
+      "remote_sha": "2fa60f0a20b60eb8b06ccee9db8bf3da6dc40ea8"
     }
   },
   "timeflysoon/x-ui": {
@@ -436,7 +436,7 @@
   },
   "timeflysoon/Prism-Browser-Community": {
     "main": {
-      "remote_sha": "db21ebc59dc4b4066863320d06e2a987a5f5aeda"
+      "remote_sha": "986a3fceea6f578b67fe4af13d717ef59c76fc1e"
     },
     "patch-1": {
       "remote_sha": "bef834fc74008086ab3ba65d98af115314fc8781"
@@ -467,10 +467,10 @@
       "remote_sha": "6a7183b85bf228cc4de2e1f4cb16ed5ff45e1bf3"
     },
     "main": {
-      "remote_sha": "a1590bf3c0247ac4988610087d50ff68143d509a"
+      "remote_sha": "328de84033b496454293e353a2263011d1fc6ef8"
     },
     "backup": {
-      "remote_sha": "75eaa877c975575a25d11f7e297042036ff63c57"
+      "remote_sha": "699577548d4d69c7104bb7e824574bd34c504a8b"
     },
     "v0.1.511": {
       "remote_sha": "737dbc4cee53c5cd1cf734a5bb8f3c539d7cf7ba"
@@ -483,7 +483,7 @@
   },
   "timeflysoon/honk": {
     "main": {
-      "remote_sha": "b4002098dc38b700c2a1056f6a07ff944bb8e56b"
+      "remote_sha": "a723c14aa8452e24a717449af4b6ba317a803156"
     }
   },
   "timeflysoon/RunFilesBuilder": {
@@ -498,7 +498,7 @@
   },
   "timeflysoon/magpie": {
     "main": {
-      "remote_sha": "c733729fff1a6a9fceb69490bbd0050f3b7317de"
+      "remote_sha": "bb0a6e4eb08df2d03f7ea55e0f3abce4b6f7d105"
     }
   },
   "timeflysoon/mu300-linux": {

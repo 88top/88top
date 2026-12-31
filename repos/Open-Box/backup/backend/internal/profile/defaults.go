@@ -67,27 +67,10 @@ func DefaultDNS(region string) map[string]any {
 		// 上游 2026-09-24 起默认开(OpenWrt / Debian 一样):这里以前写的是 false,
 		// 全新安装拿到的就是「本地解析」,和上游默认行为相反。
 		"fakeIpForProxy": true,
-		// FakeIP 的 v4 地址池:空 = 内核默认(sing-box 198.19.0.0/16 / Mihomo 198.18.0.0/16)
-		"fakeIpRange": "",
-		// 域名指定上游(面板 DNS 页「域名分流上游」):关着、没有规则
-		"domainUpstreams": map[string]any{"enabled": false, "rules": []any{}},
-		"rewrite":         map[string]any{"enabled": false, "initialized": float64(0), "rules": []any{}},
-		// 不进 FakeIP 的域名(mihomo 的 fake-ip-filter,rule 模式写法,一行一条原样写入):关着、没有条目。
-		// 模式不存档案:rule 模式在渲染时写死,面板上的「rule(与分流联动)」只是文案。
-		"fakeIpFilter": map[string]any{
-			"enabled": false,
-			"mode":    "rule",
-			// 三种模式各存各的名单:语法互不通用,共享一份会让切模式时整片报错。
-			"entriesByMode": map[string]any{"blacklist": []any{}, "whitelist": []any{}, "rule": []any{}},
-		},
-		"filter": map[string]any{
-			"enabled": false,
-			"lists": []any{map[string]any{
-				"id": "anti-ad", "name": "anti-AD", "url": "https://anti-ad.net/easylist.txt", "enabled": true,
-			}},
-			"allowDomains": []any{},
-			"autoUpdate":   map[string]any{"enabled": false, "days": float64(1), "hour": float64(4)},
-		},
+		// 511 新档案的 rewrite 默认已种入两条规则(initialized=1);可选字段
+		// fakeIpRange / domainUpstreams / fakeIpFilter / filter 未设置时不预置,
+		// 只有显式写入才出现。
+		"rewrite": defaultDNSRewriteValue(),
 	}
 }
 
@@ -171,8 +154,7 @@ func SeedRouting() map[string]any {
 	return out
 }
 
-// DefaultDNSRewrite 是「DNS 重写」的默认项。目前为空:没有可靠依据的规则不预置
-// (见 docs/DESIGN.md「待维护者确认」)。
+// DefaultDNSRewrite 是「DNS 重写」的默认项:511 全新档案会种入这两条规则。
 func DefaultDNSRewrite() []any {
 	return []any{
 		map[string]any{
@@ -186,6 +168,10 @@ func DefaultDNSRewrite() []any {
 			"addresses": []any{}, "note": "",
 		},
 	}
+}
+
+func defaultDNSRewriteValue() map[string]any {
+	return map[string]any{"initialized": float64(1), "rules": DefaultDNSRewrite()}
 }
 
 // DefaultGroupsInput 是默认节点组的原始输入(交给 core 的 normalizeGroups 补全并带上内置直连 / 拒绝)。
@@ -228,8 +214,10 @@ func Default() map[string]any {
 		// 462/511 默认档案包含 bandwidth 与 nodeScoreWeights（业务优选 businessPreference 属例外 C 不加）。
 		"bandwidth":        map[string]any{"intervalHours": float64(12), "maxDownloadMB": float64(64), "endpoint": "cloudflare", "customUrl": ""},
 		"nodeScoreWeights": map[string]any{"latency": float64(40), "download": float64(30), "jitter": float64(30)},
-		"dns":              DefaultDNS(RegionCN),
-		"routing":          DefaultRouting(),
+		// 514:目标分流解锁定时复测(intervalDays 1/3/7,startHour 0..23)。
+		"unlockSchedule": map[string]any{"intervalDays": float64(3), "startHour": float64(4)},
+		"dns":            DefaultDNS(RegionCN),
+		"routing":        DefaultRouting(),
 		// 测速地址与上游 engine/test-url.mjs 的两条常量一字不差:默认 HTTP(内核侧原样保留协议)。
 		// 以前这里写的是 https 版本,和上游默认不一致,自动择优组与内置直连出站一开始就多一跳 TLS。
 		"testUrl":            DefaultTestURL,
@@ -237,10 +225,10 @@ func Default() map[string]any {
 		"testExpectedStatus": "",
 		// 上游 DEFAULT_PROFILE.traffic.keepMonths 是 3 个月(正式路由器实测一天约 0.75MB,3 个月 ≈ 70MB)。
 		"traffic":      map[string]any{"keepMonths": float64(3)},
-		"updates":      map[string]any{"openbox": map[string]any{"auto": false, "hour": float64(4), "days": float64(1), "channel": "auto"}},
+		"updates":      map[string]any{"openbox": map[string]any{"auto": false, "hour": float64(4)}},
+		"autoRestart":  map[string]any{"enabled": false, "hour": float64(4), "days": float64(1)},
 		"servers":      []any{},
 		"clientRoutes": []any{},
-		"chainProxies": []any{},
 	}
 	// 读档案时的 effective() 会把种子里的策略默认出口 proxy 规整成具体组「所有-手动」；
 	// Default() 必须返回同一形态，否则全新档案 Get 与 Default 不一致。

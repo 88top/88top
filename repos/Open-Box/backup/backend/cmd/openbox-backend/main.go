@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -49,6 +51,7 @@ import (
 	nodequalityapi "github.com/timeflysoon/Open-Box/backend/internal/api/nodequality"
 	penetrationapi "github.com/timeflysoon/Open-Box/backend/internal/api/penetration"
 	policiesapi "github.com/timeflysoon/Open-Box/backend/internal/api/policies"
+	probeurlapi "github.com/timeflysoon/Open-Box/backend/internal/api/probeurl"
 	profileapi "github.com/timeflysoon/Open-Box/backend/internal/api/profile"
 	rollbackapi "github.com/timeflysoon/Open-Box/backend/internal/api/rollback"
 	routetestapi "github.com/timeflysoon/Open-Box/backend/internal/api/routetest"
@@ -65,8 +68,11 @@ import (
 	terminaltestapi "github.com/timeflysoon/Open-Box/backend/internal/api/terminaltest"
 	timezoneapi "github.com/timeflysoon/Open-Box/backend/internal/api/timezone"
 	trafficapi "github.com/timeflysoon/Open-Box/backend/internal/api/traffic"
+	unlockscheduleapi "github.com/timeflysoon/Open-Box/backend/internal/api/unlockschedule"
 	updateapi "github.com/timeflysoon/Open-Box/backend/internal/api/update"
+	"github.com/timeflysoon/Open-Box/backend/internal/apikeys"
 	"github.com/timeflysoon/Open-Box/backend/internal/auth"
+	"github.com/timeflysoon/Open-Box/backend/internal/autorestart"
 	"github.com/timeflysoon/Open-Box/backend/internal/backup"
 	"github.com/timeflysoon/Open-Box/backend/internal/bandwidth"
 	"github.com/timeflysoon/Open-Box/backend/internal/cleanup"
@@ -89,6 +95,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/dnsrewrite"
 	"github.com/timeflysoon/Open-Box/backend/internal/dnssync"
 	"github.com/timeflysoon/Open-Box/backend/internal/dnstest"
+	"github.com/timeflysoon/Open-Box/backend/internal/egresscoord"
 	"github.com/timeflysoon/Open-Box/backend/internal/egresscountry"
 	"github.com/timeflysoon/Open-Box/backend/internal/factoryreset"
 	"github.com/timeflysoon/Open-Box/backend/internal/failover"
@@ -110,6 +117,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/nodesharing"
 	"github.com/timeflysoon/Open-Box/backend/internal/nodeunlock"
 	"github.com/timeflysoon/Open-Box/backend/internal/nsprobe"
+	"github.com/timeflysoon/Open-Box/backend/internal/outboundproxy"
 	"github.com/timeflysoon/Open-Box/backend/internal/panelseed"
 	"github.com/timeflysoon/Open-Box/backend/internal/penetration"
 	"github.com/timeflysoon/Open-Box/backend/internal/policyentries"
@@ -123,6 +131,7 @@ import (
 	"github.com/timeflysoon/Open-Box/backend/internal/routetest"
 	"github.com/timeflysoon/Open-Box/backend/internal/rulelist"
 	"github.com/timeflysoon/Open-Box/backend/internal/scoreweights"
+	"github.com/timeflysoon/Open-Box/backend/internal/selectors"
 	"github.com/timeflysoon/Open-Box/backend/internal/server"
 	"github.com/timeflysoon/Open-Box/backend/internal/singbox"
 	"github.com/timeflysoon/Open-Box/backend/internal/sitelatency"
@@ -130,12 +139,16 @@ import (
 	subpkg "github.com/timeflysoon/Open-Box/backend/internal/sub"
 	"github.com/timeflysoon/Open-Box/backend/internal/subs"
 	"github.com/timeflysoon/Open-Box/backend/internal/subshare"
+	"github.com/timeflysoon/Open-Box/backend/internal/sysctx"
 	"github.com/timeflysoon/Open-Box/backend/internal/sysres"
 	"github.com/timeflysoon/Open-Box/backend/internal/system"
 	"github.com/timeflysoon/Open-Box/backend/internal/targetrouting"
+	"github.com/timeflysoon/Open-Box/backend/internal/taskmetrics"
 	"github.com/timeflysoon/Open-Box/backend/internal/timezone"
 	"github.com/timeflysoon/Open-Box/backend/internal/traffic"
 	"github.com/timeflysoon/Open-Box/backend/internal/update"
+	"github.com/timeflysoon/Open-Box/backend/internal/urlprobe"
+	coreengine "github.com/timeflysoon/Open-Box/core/engine"
 )
 
 // version 由编译时 -ldflags "-X main.version=..." 注入。
@@ -143,6 +156,10 @@ import (
 // 用包级变量而不是改 newApp 的返回值:那条签名已被多处调用,为一个只在
 // CLI 子命令里用一次的句柄去动它,风险大于收益。
 var appDeploySvc *deploystate.Service
+
+// deployUnlockSnapshotMode 只在 runDeploy 装配本次部署进程时置 true:newApp 会把解锁 token
+// 回调包成只读一次快照(对齐上游 524 的 DeploymentUnlockSnapshot + sync.OnceValues)。
+var deployUnlockSnapshotMode bool
 
 var version = "dev"
 
@@ -188,6 +205,10 @@ func run(args []string) int {
 	// 有意例外(ALIGNMENT.md 的例外 F):上游没有虚拟终端网络,netns/veth 只能靠这一步拆。
 	if len(args) >= 1 && args[0] == "cleanup" {
 		return runCleanup(args[1:])
+	}
+	// CLI 紧急控制:停用全部 API Key(上游 `open-box api-key disable-all` 同一契约)。
+	if len(args) >= 2 && args[0] == "api-key" && args[1] == "disable-all" {
+		return runAPIKeyDisableAll(args[2:])
 	}
 	// serve:与上游面板同一个启动契约(/etc/init.d/openbox-panel 里是 `openbox-panel serve`)。
 	// 上游那份脚本用 PORT / HOST / OPENBOX_ROOT 三个环境变量传参,这里把它们翻成本程序自己的参数,
@@ -238,6 +259,9 @@ func run(args []string) int {
 	if len(args) >= 1 && args[0] == "sweep-iprules" {
 		return runSweepIPRules()
 	}
+	// serve(以及不带子命令的服务循环)入口:与 526 的 runServe 一样,先按本机内存设好自适应
+	// GOMEMLIMIT 与 GOGC(见 memlimit.go),再读配置、装配服务。
+	applyAdaptiveMemoryLimit()
 	cfg, err := system.LoadConfig(args, os.Getenv, os.Stderr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "参数错误:", err)
@@ -256,7 +280,7 @@ func run(args []string) int {
 		return 1
 	}
 
-	checkCore(cfg.Core, log)
+	checkCore(log)
 
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -276,6 +300,10 @@ func run(args []string) int {
 	// procd 里可能还留着以前调试 / 隔离验证注册的旧服务(init 脚本删了,procd 还按旧参数无限 respawn):
 	// 面板每次启动顺手注销一次,免得日志被刷满、白烧 CPU。只动 procd 注册,不删任何文件,见 internal/system/procd.go。
 	go reapProcdLeftovers(ctx, cfg, log)
+	// 兼容 OpenWrt 25.12 的 apk-tools：给 LuCI 本地上传 .apk 的 stock
+	// package-manager-call 套一个薄包装（只拦截本地文件安装，自带原脚本备份）；
+	// 面板通过任何方式升级后都会在新进程启动时补上，幂等、非 apk 系统不动作。
+	go applyLuciAPKCompat(cfg, log)
 	// 内核被强杀时可能留下悬空的策略路由(goto 的目标优先级已经不存在)。OpenWrt 的 init 脚本在
 	// 启动前 / 停止后各清一次;systemd、容器这些没有那段脚本的部署靠这里补上。
 	// 注意:内核正在跑时不能扫。随包 sing-box 自己就会装一条 `fwmark 0x2000000 goto 9010`(9010 有时
@@ -394,7 +422,7 @@ func recoverUpdate(ctx context.Context, cfg system.Config, ln net.Listener, log 
 			return nil
 		},
 		CoreHello: func(ctx context.Context) error {
-			_, err := core.New(cfg.Core).Hello(ctx)
+			_, err := core.New("", core.WithInProcess(coreengine.Invoke)).Hello(ctx)
 			return err
 		},
 		Exit: os.Exit,
@@ -490,6 +518,8 @@ func runSweepIPRules() int {
 //   - stdout 最后一行打印一个 JSON 对象(openwrt/bin/open-box 从里面抠 message / warning);
 //   - 其余日志照旧走 stderr,不污染最后一行。
 func runDeploy(getenv func(string) string, rest []string) int {
+	// 与 526 的 runDeploy 一样在入口设自适应 GOMEMLIMIT / GOGC(部署进程同样是 Go 程序,内存更紧)。
+	applyAdaptiveMemoryLimit()
 	// 允许内核名在前面(deploy mihomo),其余(理论上不会有)交给参数解析
 	target := ""
 	if len(rest) >= 1 {
@@ -518,7 +548,9 @@ func runDeploy(getenv func(string) string, rest []string) int {
 		}
 	}
 
+	deployUnlockSnapshotMode = true
 	warn, derr := deployOnce(cfg)
+	deployUnlockSnapshotMode = false
 	if derr != nil {
 		fmt.Println(deployJSON(false, derr.Error(), warn))
 		return 1
@@ -629,6 +661,37 @@ func serveArgs(getenv func(string) string) []string {
 	return out
 }
 
+// runAPIKeyDisableAll 是 `openbox-panel api-key disable-all` 的实现:停用库里全部 API Key。
+// 成功时 stdout 输出 disabled=N signaled=0(退出码 0),失败原因写 stderr(退出码 1)。
+func runAPIKeyDisableAll(args []string) int {
+	// 上游 CLI 由 `open-box api-key disable-all` 调起,环境里只有 OPENBOX_ROOT(与 serve 一致);
+	// 没显式给 -data-dir / OPENBOX_DATA_DIR 时按 <OPENBOX_ROOT>/data 找库。
+	hasDataFlag := false
+	for _, a := range args {
+		if a == "-data-dir" || a == "--data-dir" || strings.HasPrefix(a, "-data-dir=") || strings.HasPrefix(a, "--data-dir=") {
+			hasDataFlag = true
+			break
+		}
+	}
+	if !hasDataFlag && strings.TrimSpace(os.Getenv(system.EnvDataDir)) == "" {
+		if root := strings.TrimSpace(os.Getenv("OPENBOX_ROOT")); root != "" {
+			args = append(append([]string{}, args...), "-data-dir", filepath.Join(root, "data"))
+		}
+	}
+	cfg, err := system.LoadConfig(args, os.Getenv, io.Discard)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "openbox-panel api-key disable-all: %v\n", err)
+		return 1
+	}
+	disabled, err := apikeys.DisableAllInDataDir(cfg.DataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "openbox-panel api-key disable-all: %v\n", err)
+		return 1
+	}
+	fmt.Printf("disabled=%d signaled=%d\n", disabled, apikeys.NotifyRunningPanel())
+	return 0
+}
+
 // runCleanup 是 `openbox-panel cleanup` 的实现。成功时往 stdout 打一行结果,失败时原因在 stderr 与日志里。
 //
 // ctx 跟着 SIGTERM / SIGINT 取消:卸载脚本是 `timeout 90`,面板退出时 procd 也发 SIGTERM。
@@ -670,6 +733,8 @@ func runCleanup(args []string) int {
 		VTerm:       vterm,
 		Log:         log,
 	}).Run(ctx)
+	// 卸载时把 LuCI 的 package-manager-call 还原为原脚本（幂等；没装过不动作）。
+	restoreLuciAPKCompat(cfg, log)
 	if err != nil {
 		log.Error("卸载前清理失败", "err", err)
 		fmt.Fprintln(os.Stderr, "清理失败:", err)
@@ -756,28 +821,54 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		log.Warn("尚未设置访问密码:任何能访问本端口的人都可以设置,请尽快在面板里设置")
 	}
 
+	apiKeySvc := apikeys.New(st, cfg.DataDir)
+	apiKeySvc.PasswordSet = authMgr.PasswordSet
+	apiKeySvc.PasswordEnabled = authMgr.AccessPasswordEnabled
+	apikeys.InstallRevokeSignal(apiKeySvc)
+
 	srv := server.New(server.Options{
 		Logger:     log,
 		Version:    appVersion,
 		DBPath:     filepath.Join(cfg.DataDir, "openbox.sqlite"),
-		Middleware: []server.Middleware{authapi.Require(authMgr)},
+		Middleware: []server.Middleware{apikeys.Require(apiKeySvc), authapi.Require(authMgr)},
 	})
-	authapi.Register(srv.Mux(), authapi.Deps{Auth: authMgr, Log: log})
+	authapi.Register(srv.Mux(), authapi.Deps{Auth: authMgr, Log: log, DisableAPIKeys: func() (int, int, error) {
+		disabled, revoked, err := apiKeySvc.DisableAll()
+		if err == nil && disabled > 0 {
+			apiKeySvc.RecordAudit(apikeys.AuditEntry{Event: "key_disable_all", Method: "POST", Path: "/api/auth/change-password",
+				Status: 200, Detail: fmt.Sprintf("disabled=%d revokedStreams=%d", disabled, revoked)})
+		}
+		return disabled, revoked, err
+	}})
+	apikeys.Register(srv.Mux(), apiKeySvc)
+	apikeys.RegisterOpen(srv.Mux(), apikeys.OpenDeps{
+		Version: appVersion,
+		RouterKernel: func() string {
+			if k, err := kernelOf(); err == nil && k == system.KernelMihomo {
+				return "mihomo"
+			}
+			return "sing-box"
+		},
+	})
 	storageapi.Register(srv.Mux(), storageapi.Deps{Store: st})
 	// 图标库(igoutu / iconify 搜索、下载到本地、本地图标增删查):对齐上游 v0.1.509
 	iconsapi.Register(srv.Mux(), iconsapi.Deps{Store: st, Log: log})
 
+	// core 随面板进程内链接(core/engine,对齐 526 的单进程形态):配置生成、指纹、DNS 计划都在本进程里算,
+	// 不再起 openbox-core 子进程。全进程共用一个客户端,保留纯方法结果缓存(状态轮询的待重启判断、
+	// 部署前后的 DNS 计划、翻面闸会反复问同样的 routingFingerprint / normalizeRouting / builtinTags / forwardPlan)。
+	coreClient := core.New(cfg.Core, core.WithMemo(), core.WithInProcess(coreengine.Invoke))
 	// 核心不可用时档案接口照常工作,只是旧版分流迁移和默认节点组不可用
 	var coreAPI profile.Core
 	var groupsCore nodegroups.Core
-	if core.Available(cfg.Core) {
-		cc := core.New(cfg.Core)
-		coreAPI = profile.CoreAdapter{C: cc}
-		groupsCore = nodegroups.CoreAdapter{C: cc}
+	if coreClient != nil {
+		coreAPI = profile.CoreAdapter{C: coreClient}
+		groupsCore = nodegroups.CoreAdapter{C: coreClient}
 	}
 	profileSvc := profile.New(st, coreAPI, log)
 	subsSvc := subs.New(st, nil)
 	groupsSvc := nodegroups.New(st, groupsCore, subsSvc, nodegroups.ChainsFromProfile(profileSvc))
+	groupsSvc.SetNameInfo(nodegroups.NameInfoFromProfile(profileSvc))
 	profileSvc.SetNameGuard(func(ctx context.Context, next map[string]any) error {
 		nodes, err := subsSvc.PoolNodes(ctx)
 		if err != nil {
@@ -791,7 +882,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		return nameguard.Check(next, tags, groups)
 	})
 	profileSvc.SetReservedNames(func(ctx context.Context) ([]string, error) {
-		groups, err := groupsSvc.Groups(ctx)
+		groups, err := groupsSvc.GroupsForReserve(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -822,13 +913,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	// 备份:导出(档案 + 节点组,可选订阅和节点,外加面板设置和背景图)和导入;两者共用一个服务(导入同一时刻只做一次)
 	backupSvc := &backup.Service{
-		Profiles: profileSvc, Groups: groupsSvc, Subs: subsSvc, Shares: subShareSvc, Panel: storageapi.Panel{Store: st}, Version: appVersion,
+		Profiles: profileSvc, Groups: groupsSvc, Subs: subsSvc, Shares: subShareSvc, Panel: storageapi.Panel{Store: st}, Store: st, Version: appVersion,
 	}
 	backupapi.Register(srv.Mux(), backupapi.Deps{Exporter: backupSvc, Importer: backupSvc})
 	var genCore singbox.Caller
-	var coreClient *core.Client
-	if core.Available(cfg.Core) {
-		coreClient = core.New(cfg.Core)
+	if coreClient != nil {
 		genCore = coreClient
 	}
 	if coreClient != nil && cfg.SingBox != "" {
@@ -887,6 +976,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		})
 	}
 	var resolveDirectCIDRs func(context.Context, []any, []any) []string
+	// 目标分流解锁账本(v0.1.514):启动时从 app_storage(openbox/unlock-schedule-state)恢复。
+	unlockLedger := nodeunlock.NewLedger(st)
+	unlockW := &unlockWiring{ledger: unlockLedger, subs: subsSvc, profiles: profileSvc}
 	gen := singbox.NewGenerator(genCore, st, profileSvc, groupsSvc, subsSvc,
 		singbox.System{
 			Resolvers: func() []string { return system.ReadWANDNS(system.WANResolverFiles) },
@@ -904,7 +996,18 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				_, err := os.Stat(filepath.Join(cfg.DataDir, "flip", "direct-answer.on"))
 				return err == nil
 			},
-			EntryNft: mihomo.BuildEntryNftFromProfile,
+			EntryNft:      mihomo.BuildEntryNftFromProfile,
+			ResolveBypass: (singbox.Files{SingBox: cfg.SingBox, GeoDir: cfg.GeoDir}).ResolveBypass,
+			RoutingFingerprint: func(ctx context.Context, routing any) (string, error) {
+				if genCore == nil {
+					return "", nil
+				}
+				var out string
+				if err := genCore.CallInto(ctx, "routingFingerprint", []any{routing}, &out); err != nil {
+					return "", err
+				}
+				return out, nil
+			},
 		},
 		singbox.Options{
 			RulesetDir: filepath.Join(cfg.DataDir, "rulesets"),
@@ -912,9 +1015,17 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			CertPath:   filepath.Join(cfg.ConfigDir, "certs", "server.crt"),
 			KeyPath:    filepath.Join(cfg.ConfigDir, "certs", "server.key"),
 		})
+	unlockTokensFn := unlockW.tokens
+	if deployUnlockSnapshotMode {
+		unlockTokensFn = cachedUnlockTokens(unlockW.tokens)
+	}
+	gen.WithUnlockTokens(unlockTokensFn)
 	configpreviewapi.Register(srv.Mux(), configpreviewapi.Deps{Gen: gen})
 	// 「上次成功部署用的输入指纹」:部署成功时记,服务状态的 pendingRestart 用它判断配置改了、内核还没用上
-	applied := &singbox.Applied{Store: st, Source: gen}
+	applied := &singbox.Applied{Store: st, Source: gen, SingBoxActive: func() bool {
+		k, err := kernelOf()
+		return err != nil || k != system.KernelMihomo
+	}}
 	// 启动时对一次基线:官方面板(或手动)部署过而自研后端没记过指纹时,接管现状当基线,
 	// 免得一启动就报一堆「有改动要重启内核」(真机现象见 pending.go 的 AdoptBaseline 注释)。
 	// 按当前内核选已部署的配置文件;读不到就不猜,保持原行为。
@@ -935,6 +1046,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 算运行时长,侧边栏「运行时长」才有值。CoreComm 读当前内核名(sing-box / mihomo)当进程名。
 	svcCtl := &system.Services{Kind: initKind, Run: system.ExecRunner, RunLog: system.ExecRunnerCap(1 << 20), ProcUptime: system.ReadProcUptime,
 		CoreComm: func() string { k, _ := kernelOf(); return k }}
+	// service/status 整体响应缓存(对齐 526 的 5s 缓存):store 写入(档案/节点/订阅/部署记录等)后失效;
+	// 服务动作与内核切换另在各自入口显式失效。
+	serviceStatusCache := serviceapi.NewStatusCache()
+	st.AddOnChange(func(string) { serviceStatusCache.Invalidate() })
 	// 冲突名单与判定和上游 system/conflicts.mjs 同一份:六个代理插件的 init 脚本 + 运行目录。
 	// 自己的内核服务不在名单里,不用排除。
 	conflictDetector := &system.ConflictDetector{
@@ -979,12 +1094,61 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		m, ok := system.ReadForwardMeta(cfg.ConfigDir)
 		return m.Planned, ok
 	}
+	dnsmasqModeNow := func(ctx context.Context) bool {
+		if initKind != system.InitOpenWrt {
+			return false
+		}
+		p, err := profileSvc.Get(ctx)
+		if err != nil {
+			return false
+		}
+		dns, _ := p["dns"].(map[string]any)
+		m, _ := dns["mode"].(string)
+		return m == "dnsmasq"
+	}
+	// 热切换/翻面用的 DNS 快照:除了接管文件/uci,连 config.meta.json 一起恢复,
+	// 避免 DNS 已回滚但元数据里的 dnsForward/firstLayer 还停在新形态。
+	snapshotDNSWithMeta := func(ctx context.Context) (func(context.Context) error, error) {
+		restoreDNS, err := dnsSync.Snapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		metaSnap := store.CaptureFile(filepath.Join(cfg.ConfigDir, "config.meta.json"))
+		return func(rctx context.Context) error {
+			var problems []string
+			if err := restoreDNS(rctx); err != nil {
+				problems = append(problems, err.Error())
+			}
+			if err := metaSnap.Restore(); err != nil {
+				problems = append(problems, err.Error())
+			}
+			if len(problems) > 0 {
+				return fmt.Errorf("%s", strings.Join(problems, "; "))
+			}
+			return nil
+		}, nil
+	}
+	// 热切换/翻面在线换入口旁路:写 nft 表(OpenWrt 上)并原子落盘,失败由调用方用旧正文回滚。
+	applyEntryHook := func(path string) func(context.Context, string) error {
+		return func(ctx context.Context, entry string) error {
+			var runner system.Runner
+			if initKind == system.InitOpenWrt {
+				runner = svcCtl.Run
+			}
+			return system.ApplyEntryBypassWithText(ctx, runner, cfg.ConfigDir, path, entry, system.EntryBypassText(path), dnsmasqModeNow(ctx))
+		}
+	}
 	// 启动 / 重启要走真正的部署(生成配置并应用),deploySvc 在下面才建好,先用 holder 占位
 	coreDeploy := &deployHolder{}
 	// 在线换出站(不重启内核):档案 / 节点 / 节点组 / 订阅一改就在后台重算一份配置,只有出站 / endpoint
 	// 变了才换(见 backend/internal/hotapply;口径对齐上游 v0.1.462 的 api/hot-apply.mjs)。
 	// 只有出站能这样换,DNS / 分流 / 入站 / 系统设置仍然由「待重启」提示,用户自己挑时间重启。
 	hotDeploying := func() bool { return false }
+	// 节点测速、DNS 上游测试与订阅代理出口共用的临时目录:临时配置放在数据目录下的 tmp(0700),用完即删
+	probeDir := filepath.Join(cfg.DataDir, "tmp")
+	if err := os.MkdirAll(probeDir, 0o700); err != nil {
+		log.Warn("创建测速临时目录失败,节点测速、DNS 上游测试不可用", "dir", probeDir, "error", err)
+	}
 	hotSvc := &hotapply.Service{
 		Kernel: kernelOf,
 		Running: func(ctx context.Context) (bool, error) {
@@ -997,7 +1161,19 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Deploying: func() bool { return hotDeploying() },
 		SignBox: &hotapply.SingBoxSwap{
 			ConfigFile: filepath.Join(cfg.ConfigDir, "config.json"),
-			Build:      gen.Build,
+			Build: func(ctx context.Context) (*singbox.Built, error) {
+				built, err := gen.Build(ctx)
+				if err != nil || built == nil || built.Config == nil {
+					return built, err
+				}
+				// 与正式部署同一份后处理:按目标分流修正 dns-proxy 的 detour,热更新比较的 fresh
+				// 才和已部署 config.json 一致(否则永远误判 dns 基础段变化,规则无法热换代)。
+				sets := (&dnsdecide.FileSets{SingBox: cfg.SingBox, TmpDir: probeDir}).Bind(dnsdecide.SetDefsFromConfig(built.Config))
+				for _, w := range singbox.FixProxyDetour(ctx, built.Config, sets) {
+					log.Warn(w)
+				}
+				return built, nil
+			},
 			Check: func(ctx context.Context, data []byte) error {
 				return singbox.Check(ctx, cfg.SingBox, cfg.ConfigDir, data)
 			},
@@ -1010,6 +1186,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			Controller: func() (string, string, error) {
 				return singbox.ControllerFromFile(filepath.Join(cfg.ConfigDir, "config.json"))
 			},
+			EntryFile:  cfg.EntryBypassFile(),
+			ApplyEntry: applyEntryHook(cfg.EntryBypassFile()),
+			DNSForward: func(ctx context.Context) error {
+				_, err := dnsSync.Reflow(ctx)
+				return err
+			},
+			SnapshotDNS: func(ctx context.Context) (func(context.Context) error, error) {
+				return snapshotDNSWithMeta(ctx)
+			},
 		},
 		Track: applied,
 		Log:   log,
@@ -1018,12 +1203,31 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 服务状态与订阅保存的返回都用这一份:在线更新排着 / 正在跑的一两秒里先把 nodes 按住,
 	// 别让右上角闪一下「要重启内核」(上游 createRestartPending 的 hotApplier.busy())。
 	pendingWatch := hotapply.PendingWatch{Base: applied, Busy: hotSvc.Busy}
+	// 511:基础设施类改动(dns.mode / DNS 基础设置 / TUN、监听或系统入口)不做在线热更新,
+	// 回 ok:false + reason + message(如「DNS 接管方式变化需要重新部署」),等用户重新部署。
+	infraGate := func(ctx context.Context) (string, string) {
+		p, err := pendingWatch.Pending(ctx)
+		if err != nil || !p.Pending {
+			return "", ""
+		}
+		return singbox.InfraChange(p.Details)
+	}
+	hotSvc.Infra = infraGate
+	// 511 只有 dns.mode 接管方式变化压过坏链 generate 失败;其余基础设施类排在 generate 之后。
+	hotSvc.InfraEarly = func(ctx context.Context) (string, string) {
+		p, err := pendingWatch.Pending(ctx)
+		if err != nil || !p.Pending {
+			return "", ""
+		}
+		return singbox.InfraChangeEarly(p.Details)
+	}
 	serviceapi.Register(srv.Mux(), serviceapi.Deps{
 		Services:    svcCtl,
 		Conflicts:   conflictDetector,
 		Pending:     pendingWatch,
 		DNS:         dnsSync,
 		Deploy:      coreDeploy,
+		StatusCache: serviceStatusCache,
 		Kind:        initKind,
 		CoreService: cfg.CoreService, PanelName: cfg.PanelService, SingBox: cfg.SingBox,
 		Mihomo: cfg.Mihomo, KernelFile: cfg.RouterKernelFile(),
@@ -1057,14 +1261,40 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		_, statErr := os.Stat(cfg.KernelConfigFile())
 		return running, statErr == nil
 	}
-	// 档案 PUT 触及 chainProxies / testUrl / testExpectedStatus / routing 时同步热更新并回带 applied(462/511)。
+	// 档案 PUT 的 applied 要带 pendingRestart.details(511):与 pendingRestart 同一判断,只是不丢明细。
+	pendingRestartDetails := func(ctx context.Context) (bool, []string, []string) {
+		if initKind == system.InitNone {
+			return false, nil, nil
+		}
+		if core, err := svcCtl.Status(ctx, cfg.CoreService); err != nil || !core.Running {
+			return false, nil, nil
+		}
+		if p, err := pendingWatch.Pending(ctx); err == nil && p.Pending {
+			return true, p.Reasons, p.Details
+		}
+		return false, nil, nil
+	}
+	var autoRestartReset func()
+	// 511:档案 PUT 非空且触及会影响配置的键时,保存后带 applied(基础设施类回 ok:false + reason + message)。
 	profileapi.Register(srv.Mux(), profileapi.Deps{
 		Profile: profileSvc,
+		OnAutoRestartPlanChanged: func(context.Context) {
+			if autoRestartReset != nil {
+				autoRestartReset()
+			}
+		},
 		Apply: func(ctx context.Context) profileapi.ApplyResult {
 			r := hotSvc.RunNow(ctx)
-			return profileapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+			return profileapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message, Reason: r.Reason, ChainInvalid: r.ChainInvalid}
 		},
-		Pending: pendingRestart,
+		Pending: pendingRestartDetails,
+		// 511:基础设施类待重启时坏链 generate 失败排在 dns.mode 之后、其余基础设施类之前。
+		ChainInvalid: func(ctx context.Context) bool {
+			if k, err := kernelOf(); err != nil || k != system.KernelMihomo {
+				return false
+			}
+			return hotSvc.Mihomo.ChainInvalid(ctx)
+		},
 	})
 	// 列表接口要算「本订阅有多少节点还没进内核」:直接从**已部署的配置文件**解析出站 tag。
 	// 不用 KernelProxies(那个要问正在运行的内核的 Clash API,内核没在跑就读不到,而
@@ -1101,11 +1331,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		return out, nil
 	}
 	subsapi.Register(srv.Mux(), subsapi.Deps{
-		Subs: subsSvc, Pending: pendingRestart, Runtime: subsRuntime,
+		Subs: subsSvc, Pending: pendingRestart, PendingDetails: pendingRestartDetails, Runtime: subsRuntime,
 		// 462 applyIfChanged → applyNow:订阅动作改到节点池时,返回前同步做一轮在线换出站(不重启内核)。
 		Apply: func(ctx context.Context) subsapi.ApplyResult {
 			r := hotSvc.RunNow(ctx)
-			return subsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+			return subsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message, Reason: r.Reason}
 		},
 		DeployedNodes: deployedNodes,
 	})
@@ -1122,17 +1352,97 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		// 462 groups PUT:存完节点组同步做一轮在线换出站,响应带 applied(以及 dangling/renamed)。
 		Apply: func(ctx context.Context) groupsapi.ApplyResult {
 			r := hotSvc.RunNow(ctx)
-			return groupsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+			return groupsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message, Reason: r.Reason, ChainInvalid: r.ChainInvalid}
 		},
-		Pending: pendingRestart,
+		Pending: pendingRestartDetails,
 	})
 
-	// 节点测速和 DNS 上游测试共用的临时目录:临时配置放在数据目录下的 tmp(0700),用完即删
-	probeDir := filepath.Join(cfg.DataDir, "tmp")
-	if err := os.MkdirAll(probeDir, 0o700); err != nil {
-		log.Warn("创建测速临时目录失败,节点测速、DNS 上游测试不可用", "dir", probeDir, "error", err)
-	}
 	probeRunner := &probe.Runner{Bin: cfg.SingBox, Dir: probeDir}
+	// sing-box 临时代理/探测用的当前配置:sing-box 在跑读已部署 config.json;mihomo 下优先按当前档案生成。
+	singBoxConfigForProbe := func(ctx context.Context) (map[string]any, error) {
+		if k, err := kernelOf(); err == nil && k == system.KernelMihomo {
+			if built, berr := gen.Build(ctx); berr == nil && built != nil && len(built.Config) > 0 {
+				return built.Config, nil
+			}
+		}
+		if raw, err := os.ReadFile(filepath.Join(cfg.ConfigDir, "config.json")); err == nil {
+			var m map[string]any
+			if json.Unmarshal(raw, &m) == nil && len(m) > 0 {
+				return m, nil
+			}
+		}
+		built, err := gen.Build(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return built.Config, nil
+	}
+	proxyURLResolver := controllerproxy.KernelResolver(cfg.ConfigDir, kernelOf)
+	proxySvc := outboundproxy.New(outboundproxy.Deps{
+		Controller: func() (string, string, error) {
+			t, err := proxyURLResolver()
+			return t.Addr, t.Secret, err
+		},
+		SingBox: cfg.SingBox, TmpDir: probeDir, SingBoxConfig: singBoxConfigForProbe,
+	})
+	subsSvc.SetProxySupport(subs.ProxySupport{
+		Validate: func(ctx context.Context, name string) error {
+			payload, err := groupsSvc.Get(ctx)
+			if err != nil {
+				return fmt.Errorf("读取代理出口列表失败: %w", err)
+			}
+			name = strings.TrimSpace(name)
+			for _, g := range payload.AvailableGroups {
+				if g == name {
+					return nil
+				}
+			}
+			for _, n := range payload.AvailableNodes {
+				if n.Name == name {
+					return nil
+				}
+			}
+			return fmt.Errorf("代理出口「%s」不存在或已停用", name)
+		},
+		Resolve: func(ctx context.Context, name string) (*url.URL, func(), error) {
+			return proxySvc.Resolve(ctx, name)
+		},
+	})
+	// 解锁检测服务与调度器(v0.1.514):手动解锁(node-info)与定时复测共用同一份账本。
+	// v0.1.522:与手动/后台带宽测速共用同一个出口协调器。
+	egressTracker := egresscoord.NewTracker()
+	var bandwidthSvc *bandwidth.Service
+	unlockSvc := &nodeunlock.Service{
+		ProbesJobs:  nodeunlock.ProbesJobsVia(gen, probeRunner, 8*time.Second),
+		Ledger:      unlockLedger,
+		Fingerprint: unlockW.fingerprintByTag,
+		Tracker:     egressTracker,
+	}
+	unlockLedger.SetLegacyNodeResults(unlockSvc.ExportCache())
+	var unlockSched *nodeunlock.Scheduler
+	unlockSched = nodeunlock.NewScheduler(nodeunlock.SchedulerOptions{
+		Ledger:  unlockLedger,
+		Service: unlockSvc,
+		Catalog: unlockW.catalog,
+		Profile: profileSvc.Get,
+		Groups:  groupsSvc.Groups,
+		Tracker: egressTracker,
+		ForegroundPending: func() bool {
+			return bandwidthSvc != nil && bandwidthSvc.HasPendingManual()
+		},
+		OnHotApply: func(ctx context.Context, policies []nodeunlock.UnlockPolicy) error {
+			r := hotSvc.RunNow(ctx)
+			if r.OK || r.Skipped != "" {
+				return nil
+			}
+			if r.Message != "" {
+				return fmt.Errorf("%s", r.Message)
+			}
+			return fmt.Errorf("解锁策略热应用失败")
+		},
+	})
+	unlockSvc.OnRecorded = func(tag string) { unlockSched.OnNodeRecovered(tag) }
+	unlockscheduleapi.Register(srv.Mux(), unlockscheduleapi.Deps{Scheduler: unlockSched})
 	// 随包规则库(只读):按分类名查条目时交给 sing-box 解码;临时文件放在上面建好的 tmp 里。
 	// 出口 IP 的国家判定(egresscountry)也用这一份,所以先建好
 	geoLib := geodata.New(cfg.GeoDir, cfg.SingBox, probeDir)
@@ -1195,13 +1505,55 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		First:     shareCountries,
 	}
 
-	// 清 DNS 缓存:内核(读正式配置里的控制接口)、dnsmasq(给进程发 SIGHUP)、systemd-resolved
+	// DNS 重写服务(127.0.0.1:7854):flush 时要能同步让它丢掉规则缓存(上游 v0.1.521)。
+	kernelDNS := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp", system.DefaultKernelDNSAddr)
+	}}
+	dnsRewriteSrv := &dnsrewrite.Server{
+		Log: log,
+		Rules: func(ctx context.Context) ([]dnsrewrite.Rule, error) {
+			p, err := profileSvc.Get(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return dnsrewrite.RulesFromProfile(p), nil
+		},
+		Resolve: func(ctx context.Context, host string, ipv6 bool) ([]netip.Addr, error) {
+			network := "ip4"
+			if ipv6 {
+				network = "ip6"
+			}
+			return kernelDNS.LookupNetIP(ctx, network, host)
+		},
+	}
+	var refreshNodeDirectForFlush func(context.Context) bool
+	// 清 DNS 缓存顺序对齐上游 v0.1.521:节点直连 IP → 内核 → 7854 重写 → dnsmasq → systemd-resolved。
 	dnsFlushLayers := dnscache.Layers{
+		NodeDirect: func(ctx context.Context) bool {
+			if refreshNodeDirectForFlush != nil {
+				return refreshNodeDirectForFlush(ctx)
+			}
+			return false
+		},
 		Kernel: func(ctx context.Context) error {
 			return kctl.FlushDNS(ctx)
 		},
+		Rewrite: func(context.Context) bool {
+			dnsRewriteSrv.Invalidate()
+			return true
+		},
 		Dnsmasq:  func(context.Context) bool { return system.FlushDnsmasq("/proc", system.SignalHUP) },
 		Resolved: func(ctx context.Context) bool { return system.FlushResolved(ctx, system.ExecRunner) },
+		Log:      log,
+	}
+	// 526 的 FlushFullDNSCache:只清内核、7854 重写、dnsmasq/resolved,不刷新节点直连 IP。
+	// 路由页的规则推算/真实访问/模拟终端只用这一层;dnsFlushLayers 里的 NodeDirect 会做整份
+	// gen.Build(解析所有节点地址),每次点击都多算一遍配置,明显拖慢响应并抬高 CPU。
+	probeDNSFlush := dnscache.Layers{
+		Kernel:   dnsFlushLayers.Kernel,
+		Rewrite:  dnsFlushLayers.Rewrite,
+		Dnsmasq:  dnsFlushLayers.Dnsmasq,
+		Resolved: dnsFlushLayers.Resolved,
 		Log:      log,
 	}
 	// 现算「此刻分流设置」的指纹(core 的 routingFingerprint,与上游 system/deploy.mjs 第 329 行同一个调用):
@@ -1249,28 +1601,29 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			_, err := dnsSync.Reflow(ctx)
 			return err
 		},
+		EntryFile:  cfg.EntryBypassFile(),
+		EntryApply: applyEntryHook(cfg.EntryBypassFile()),
+		SnapshotDNS: func(ctx context.Context) (func(context.Context) error, error) {
+			return snapshotDNSWithMeta(ctx)
+		},
 		Log: log,
 	}
 
+	// 上游测试:写临时配置跑 `sing-box tools fetch`,按 462/511 的 fetch 失败文案与耗时返回;
+	// 代理侧的目标分流与节点出站在下面 penetration / generator 建好后接到同一个 Tester 上。
+	dnsTester := &dnstest.Tester{
+		WAN:     wanDNS,
+		Region:  dnsRegion,
+		Profile: profileSvc.Get,
+		Bin:     cfg.SingBox,
+		Dir:     probeDir,
+	}
 	// 上游 DNS(只读):从 netifd / systemd-resolved 记录的文件里读,不碰任何系统设置
 	dnsapi.Register(srv.Mux(), dnsapi.Deps{
 		WAN:      wanDNS,
 		Region:   dnsRegion,
 		Detector: egressDetector,
-		// 上游测试:临时 sing-box 让内核真查一次;代理侧经生成配置里的兜底出站
-		Test: (&dnstest.Tester{
-			Query:   probeRunner,
-			WAN:     wanDNS,
-			Region:  dnsRegion,
-			Profile: profileSvc.Get,
-			Config: func(ctx context.Context) (map[string]any, error) {
-				b, err := gen.Build(ctx)
-				if err != nil {
-					return nil, err
-				}
-				return b.Config, nil
-			},
-		}).Test,
+		Test:     dnsTester.Test,
 		// 清 DNS 缓存:内核(读正式配置里的控制接口)、dnsmasq(给进程发 SIGHUP)、systemd-resolved
 		Flush: dnsFlushLayers.Flush,
 	})
@@ -1296,9 +1649,24 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		}
 		return "", ""
 	}
-	bandwidthSvc := &bandwidth.Service{
-		Store:   st,
-		Profile: func(ctx context.Context) (map[string]any, error) { return profileSvc.Get(ctx) },
+	// 511 的节点样本带当前全局测速地址 / 期望状态(自动组在 GroupTest 里按组覆盖)。
+	nodeHistory.NodeTest = func(string) (string, string) {
+		p, err := profileSvc.Get(context.Background())
+		if err != nil {
+			return profile.DefaultTestURL, ""
+		}
+		u, _ := p["testUrl"].(string)
+		if strings.TrimSpace(u) == "" {
+			u = profile.DefaultTestURL
+		}
+		exp, _ := p["testExpectedStatus"].(string)
+		return strings.TrimSpace(u), strings.TrimSpace(exp)
+	}
+	bandwidthSvc = &bandwidth.Service{
+		Store:       st,
+		Tracker:     egressTracker,
+		Fingerprint: unlockW.fingerprintByTag,
+		Profile:     func(ctx context.Context) (map[string]any, error) { return profileSvc.Get(ctx) },
 		Nodes: func(ctx context.Context) ([]bandwidth.NodeRef, error) {
 			_, cat, err := subsSvc.Catalog(ctx)
 			if err != nil {
@@ -1433,6 +1801,14 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	nodeHistory.Observe = nqSvc.ObserveLatency
 	nodequalityapi.Register(srv.Mux(), nodequalityapi.Deps{Service: nqSvc})
+	// v0.1.522:节点/订阅/档案(评分权重、测速周期等)变化后清空订阅评分复用缓存，
+	// 对齐上游 526 Store.OnChange 对 nodes/subscriptions/profile 的 clearCurveCache。
+	st.AddOnChange(func(name string) {
+		switch name {
+		case "nodes", "subscriptions", "profile":
+			nqSvc.ClearCurveCache()
+		}
+	})
 
 	// 自动组后台延迟探测:对齐 462/511 的 latency-scheduler + probeCoordinator。
 	// 定时按 urltest / url-test 组的 interval 探测到期节点,结果写延迟历史并联动节点质量;
@@ -1489,7 +1865,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Country:  entryDetector.LookupCountry,
 		IsPublic: regiondetect.Public,
 	}, Exit: &nodeexit.Service{Probe: nodeexit.ProbeVia(gen, probeRunner, 8*time.Second)},
-		Unlock:  &nodeunlock.Service{ProbesJobs: nodeunlock.ProbesJobsVia(gen, probeRunner, 8*time.Second)},
+		Unlock:  unlockSvc,
 		Sharing: &nodesharing.Service{IsPublic: regiondetect.Public}})
 
 	// 规则集链接服务共用一份(含 60 秒内存缓存):规则集预览和「域名穿透」都会拉同一批链接
@@ -1511,24 +1887,19 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 
 	// 双内核切换(第 4、5 步):预检 + 目标内核配置的生成与自检。生成层与切换共用同一套依赖。
 	var mihomoCall mihomo.Call
-	if core.Available(cfg.Core) {
-		mc := core.New(cfg.Core)
+	if coreClient != nil {
 		mihomoCall = func(ctx context.Context, method string, args ...any) (json.RawMessage, error) {
-			return mc.Call(ctx, method, args)
+			return coreClient.Call(ctx, method, args)
 		}
 	}
 	var mihomoCompiler *mihomo.Compiler
 	if mihomoCall != nil {
 		mihomoCompiler = mihomo.NewCompiler(mihomoCall)
 	}
-	// 面板里各节点组的选中项:切换成功时存快照;装配时先问正在运行的 Mihomo,读不到再用快照。
+	// 面板里各节点组的选中项:切换成功时存快照;用户在面板切 selector 先记待生效选择,
+	// 下一次热更新 / 部署成功时在事务里合并提交。装配时先问正在运行的内核,读不到再用有效选择(快照 + 待生效)。
 	selectionsStore := mihomo.SelectionsStore{Store: st}
-	// 装配 sing-box 配置时带上内核此刻的节点选择(DNS 解析方向和热切换开关要和连接方向一致)。
-	// 内核没在跑(刚升级 / 部署一开始就停着)时退回保存的选择快照,并把 mihomo 时代的内置名
-	// (DIRECT / REJECT)换成当前配置里的内置组名(直连 / 拒绝)。以前这里直接返回空,快照里的
-	// Microsoft:"DIRECT" 会按档案默认(proxy)算成「走代理」——geosite-microsoft 含域名关键词,
-	// 整台机器的 dnsmasq 转发就被降成全量转发(真机 2026-12-11 复现,.7 的 462 同口径:live 否则快照)。
-	gen.WithSelections(func(ctx context.Context) map[string]any {
+	builtinTagsNow := func(ctx context.Context) mihomo.BuiltinNames {
 		builtin := mihomo.BuiltinNames{}
 		if mihomoCompiler != nil {
 			if groups, err := groupsSvc.Groups(ctx); err == nil {
@@ -1537,13 +1908,112 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				}
 			}
 		}
-		if k, err := kernelOf(); err == nil && (k == "" || k == "sing-box") {
-			if sel, err := singbox.KernelSelections(ctx, filepath.Join(cfg.ConfigDir, "config.json")); err == nil && len(sel) > 0 {
-				return mihomo.SelectionsAnyToTags(sel, builtin)
+		return builtin
+	}
+	overlayPending := func(live map[string]string) map[string]string {
+		out := make(map[string]string, len(live))
+		for k, v := range live {
+			out[k] = v
+		}
+		for k, v := range selectionsStore.GetPending() {
+			if name, ok := v.(string); ok && k != "" && name != "" {
+				out[k] = name
 			}
 		}
-		return mihomo.SelectionsAnyToTags(selectionsStore.Get(), builtin)
+		return out
+	}
+	// 热更新 / 部署 / 切换成功后的统一提交入口:快照与待生效选择在一个事务里合并,
+	// 并发写入不被旧结果覆盖;再把选择写回档案的「选择即默认」。
+	snapshotSelections := func() (map[string]any, map[string]any, error) {
+		return selectionsStore.SnapshotForHotApply()
+	}
+	commitSelections := func(ctx context.Context, base, applied map[string]any) error {
+		base = withoutInternalSelections(base)
+		applied = withoutInternalSelections(applied)
+		res, err := selectionsStore.CommitHotApply(mihomo.HotApplyCommit{Base: base, Applied: applied})
+		if err != nil {
+			return err
+		}
+		// 写回默认出口要用事务提交后的最终有效选择(待生效覆盖快照),不能拿可能已被并发
+		// 切选择淘汰的旧 applied 回写——否则旧热更新完成时会把档案默认出口改回旧值。
+		final := withoutInternalSelections(mihomo.MergeSelections(res.Snapshot, res.Pending))
+		toPersist := map[string]any{}
+		for k := range applied {
+			if v, ok := final[k].(string); ok && v != "" {
+				toPersist[k] = v
+			}
+		}
+		if len(toPersist) > 0 {
+			builtin := builtinTagsNow(ctx)
+			if _, err := profileSvc.PersistSelectionDefaults(ctx, toPersist, builtin.Direct, builtin.Block); err != nil {
+				log.Warn("把选择写回档案默认出口失败", "error", err)
+			}
+		}
+		return nil
+	}
+	// 装配 sing-box 配置时带上内核此刻的节点选择(DNS 解析方向和热切换开关要和连接方向一致)。
+	// 内核没在跑(刚升级 / 部署一开始就停着)时退回保存的选择快照,并把 mihomo 时代的内置名
+	// (DIRECT / REJECT)换成当前配置里的内置组名(直连 / 拒绝)。以前这里直接返回空,快照里的
+	// Microsoft:"DIRECT" 会按档案默认(proxy)算成「走代理」——geosite-microsoft 含域名关键词,
+	// 整台机器的 dnsmasq 转发就被降成全量转发(真机 2026-12-11 复现,.7 的 462 同口径:live 否则快照)。
+	gen.WithSelections(func(ctx context.Context) map[string]any {
+		builtin := builtinTagsNow(ctx)
+		pending := selectionsStore.GetPending()
+		if k, err := kernelOf(); err == nil && (k == "" || k == "sing-box") {
+			if sel, err := singbox.KernelSelections(ctx, filepath.Join(cfg.ConfigDir, "config.json")); err == nil && len(sel) > 0 {
+				return withoutInternalSelections(mihomo.SelectionsAnyToTags(mihomo.MergeSelections(sel, pending), builtin))
+			}
+		}
+		return withoutInternalSelections(mihomo.SelectionsAnyToTags(mihomo.MergeSelections(selectionsStore.Get(), pending), builtin))
 	})
+	selectionResolver := controllerproxy.KernelResolver(cfg.ConfigDir, kernelOf)
+	migrateSelectionsFor := func(kind string) func(ctx context.Context, config map[string]any, base, applied map[string]any) (map[string]any, error) {
+		return func(ctx context.Context, config map[string]any, base, applied map[string]any) (map[string]any, error) {
+			snap, pend, err := selectionsStore.SnapshotForHotApply()
+			if err != nil {
+				return nil, err
+			}
+			// 实时 / 本次生成的实际选择(applied)优先于旧快照,待生效选择(pend)优先级最高:
+			// 这样故障转移或外部控制器刚切换的选择不会在部署迁移时被旧快照改回去。
+			desired := withoutInternalSelections(mihomo.MergeSelections(snap, applied, pend))
+			builtin := builtinTagsNow(ctx)
+			var groups map[string][]string
+			if kind == "mihomo" {
+				// mihomo 配置里的内置成员名是 DIRECT / REJECT;把档案里的内置组名 / 占位符
+				// 统一换成 mihomo 侧写法后再按成员表迁移。
+				for k, v := range desired {
+					name, _ := v.(string)
+					switch name {
+					case builtin.Direct, "直连", "direct", "DIRECT":
+						desired[k] = "DIRECT"
+					case builtin.Block, "拒绝", "block", "REJECT":
+						desired[k] = "REJECT"
+					}
+				}
+				groups = selectors.ParseMihomo(config)
+			} else {
+				desired = mihomo.SelectionsAnyToTags(desired, builtin)
+				groups = selectors.ParseSingBox(config)
+			}
+			if len(groups) == 0 {
+				return map[string]any{}, nil
+			}
+			target, err := selectionResolver()
+			if err != nil {
+				return nil, err
+			}
+			doer := hotapply.DoHTTP(target.Addr, target.Secret)
+			migrated, merr := selectors.Migrate(ctx, groups, desired, func(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+				return doer(ctx, method, path, body, target.Secret)
+			})
+			return withoutInternalSelections(migrated), merr
+		}
+	}
+	if hotSvc.SignBox != nil {
+		hotSvc.SignBox.SnapshotSelections = snapshotSelections
+		hotSvc.SignBox.CommitSelections = commitSelections
+		hotSvc.SignBox.MigrateSelections = migrateSelectionsFor("sing-box")
+	}
 
 	// DNS 转发计划(上游 system/deploy.mjs 的 applyDnsForwardNow):计划(core 的 forwardPlan)→ 展开
 	// (把走代理的规则集解码成域名,展不开就降成 all)→ 交给 DNSTakeover 应用。
@@ -1561,6 +2031,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		RuleSetPath: mihomo.RuleSetPathFunc(cfg.GeoDir, rulesDirForPlan),
 		Decompile:   dnsplan.SingBoxDecompiler(cfg.SingBox),
 	}
+	// 展开结果按「计划 + 规则集文件状态」记一份:部署里 BeforeRestart 与 AfterKernelStart 各算一次
+	// DNS 计划,输入没变就不再重复起 `sing-box rule-set decompile`。
+	expandMemoised := &expandMemo{inner: dnsForwardExpander}
 	// deployedPolicyMembers 取兜底 selector 的成员:sing-box 读 config.json 的 outbounds,mihomo 读
 	// mihomo.yaml 的 proxy-groups(上游 system/deploy.mjs:fallbackSelector.outbounds)。
 	deployedPolicyMembers := func(fallback string) ([]string, error) {
@@ -1655,13 +2128,14 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			// 它的规则集含域名关键词 → 整台机器的 dnsmasq 转发降成 all(真机 2026-12-11 复现,
 			// .7 的 462 在同样情况下用快照,得到 domains)。
 			var selections map[string]any
+			pending := selectionsStore.GetPending()
 			if k, kerr := kernelOf(); kerr == nil && k == system.KernelMihomo {
-				selections = selectionsStore.Get()
+				selections = selectionsStore.Effective()
 			} else if sel, serr := singbox.KernelSelections(ctx, filepath.Join(cfg.ConfigDir, "config.json")); serr == nil && len(sel) > 0 {
-				selections = sel
+				selections = mihomo.MergeSelections(sel, pending)
 			}
 			if len(selections) == 0 {
-				selections = selectionsStore.Get()
+				selections = selectionsStore.Effective()
 			}
 			var builtinNames mihomo.BuiltinNames
 			if err := json.Unmarshal(rawBuiltin, &builtinNames); err != nil {
@@ -1693,7 +2167,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			plan = dnsplan.Filter(prof, plan)
 			// 元数据要分开记「计划阶段」与「展开之后」两种形态(上游 dnsForwardMeta 的 dnsPlanned / dnsForward)
 			out.Planned = plan
-			expanded := dnsForwardExpander.Expand(ctx, plan)
+			expanded := expandMemoised.Expand(ctx, plan)
 			out.Input.Forward = &expanded
 			out.Input.RewriteSources = rwSources
 			return out, nil
@@ -1706,89 +2180,24 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		if len(renamed) == 0 {
 			return
 		}
-		cur := selectionsStore.Get()
-		if len(cur) == 0 {
-			return
-		}
 		pairs := make([][2]string, 0, len(renamed))
 		for _, r := range renamed {
 			pairs = append(pairs, [2]string{r.From, r.To})
 		}
-		next := mihomo.RenameSelections(cur, pairs)
-		if next == nil {
-			return
-		}
-		if err := selectionsStore.Set(next); err != nil {
-			log.Warn("组改名后同步选中项快照失败", "error", err)
+		// 快照与待生效选择在同一个事务里迁移,避免并发热更新提交把旧组名写回来。
+		if _, err := selectionsStore.RenameGroups(pairs); err != nil {
+			log.Warn("组改名后同步选中项选择失败", "error", err)
 		}
 		// 462 api/groups.mjs:组名一改,站点集默认出口、终端分流按组名引用的地方一起迁移。
 		ren := map[string]string{}
 		for _, r := range renamed {
 			ren[r.From] = r.To
 		}
-		ctx := context.Background()
-		prof, err := profileSvc.Get(ctx)
-		if err != nil {
-			return
+		if _, err := profileSvc.RenameGroupReferences(context.Background(), ren); err != nil {
+			log.Warn("组改名后同步档案引用失败", "error", err)
 		}
-		patch := map[string]any{}
-		if routing, ok := prof["routing"].(map[string]any); ok {
-			rpatch := map[string]any{}
-			if policies, ok := routing["policies"].([]any); ok {
-				changed := false
-				np := make([]any, len(policies))
-				for i, p := range policies {
-					if m, ok := p.(map[string]any); ok {
-						if def, isStr := m["default"].(string); isStr && ren[def] != "" {
-							cp := make(map[string]any, len(m))
-							for k, v := range m {
-								cp[k] = v
-							}
-							cp["default"] = ren[def]
-							np[i] = cp
-							changed = true
-							continue
-						}
-					}
-					np[i] = p
-				}
-				if changed {
-					rpatch["policies"] = np
-				}
-			}
-			if fb, ok := routing["fallbackDefault"].(string); ok && ren[fb] != "" {
-				rpatch["fallbackDefault"] = ren[fb]
-			}
-			if len(rpatch) > 0 {
-				patch["routing"] = rpatch
-			}
-		}
-		if routes, ok := prof["clientRoutes"].([]any); ok {
-			changed := false
-			nr := make([]any, len(routes))
-			for i, rv := range routes {
-				if m, ok := rv.(map[string]any); ok {
-					if ob, isStr := m["outbound"].(string); isStr && ren[ob] != "" {
-						cp := make(map[string]any, len(m))
-						for k, v := range m {
-							cp[k] = v
-						}
-						cp["outbound"] = ren[ob]
-						nr[i] = cp
-						changed = true
-						continue
-					}
-				}
-				nr[i] = rv
-			}
-			if changed {
-				patch["clientRoutes"] = nr
-			}
-		}
-		if len(patch) > 0 {
-			if _, err := profileSvc.Patch(ctx, patch); err != nil {
-				log.Warn("组改名后同步档案引用失败", "error", err)
-			}
+		if _, err := subsSvc.RenameOutboundReferences(context.Background(), ren); err != nil {
+			log.Warn("组改名后同步订阅代理出口引用失败", "error", err)
 		}
 	})
 	kg := kernelgen.New(kernelgen.Deps{
@@ -1797,20 +2206,35 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Compiler: mihomoCompiler,
 		Platform: platformName(initKind), DataDir: cfg.DataDir, GeoDir: cfg.GeoDir,
 		RulesetDir: filepath.Join(cfg.DataDir, "rulesets"), SingBox: cfg.SingBox, Mihomo: cfg.Mihomo, ConfigDir: cfg.ConfigDir,
-		SystemDNS: func() []string { return system.ReadWANDNS(system.WANResolverFiles) },
-		LANIfaces: func() ([]string, error) { return system.LANDeviceNames(), nil },
+		SystemDNS:    func() []string { return system.ReadWANDNS(system.WANResolverFiles) },
+		LANIfaces:    func() ([]string, error) { return system.LANDeviceNames(), nil },
+		LocalSubnets: system.LocalSubnets,
 		Selections: func(context.Context) map[string]any {
-			return selectionsStore.Get()
+			return selectionsStore.Effective()
 		},
+		UnlockTokens: unlockTokensFn,
 		LiveSelections: func(ctx context.Context) (map[string]string, error) {
 			secret, err := gen.ClashSecret()
 			if err != nil {
 				return nil, err
 			}
-			return mihomo.ControllerSelections(ctx, mihomo.MihomoControllerAddr, secret)
+			now, err := mihomo.ControllerSelections(ctx, mihomo.MihomoControllerAddr, secret)
+			if err != nil {
+				return nil, err
+			}
+			return overlayPending(now), nil
 		},
 	})
 	resolveDirectCIDRs = kg.ResolveDirectHostCIDRs
+	dnsTransitionGuard := &system.DNSTransitionGuard{
+		Exec:      svcCtl.Run,
+		Profile:   profileSvc.Get,
+		LANIfaces: func() ([]string, error) { return system.LANDeviceNames(), nil },
+		Dir:       cfg.ConfigDir,
+		Logf: func(format string, args ...any) {
+			log.Warn(fmt.Sprintf(format, args...))
+		},
+	}
 	kernelSwitch := kernelswitch.New(kernelswitch.Deps{
 		KernelFile: cfg.RouterKernelFile(), SingBox: cfg.SingBox, Mihomo: cfg.Mihomo,
 		InitdCore: initdPath(initKind, cfg.CoreService), DataDir: cfg.DataDir,
@@ -1838,6 +2262,12 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				// 511 实测:dnsmasq 接管模式下 dnsGuard 预检返回 notApplicable。
 				return false, nil, nil
 			}
+			if mode != "" && mode != "hijack" {
+				return false, nil, nil
+			}
+			if err := dnsTransitionGuard.Check(ctx); err != nil {
+				return true, nil, err
+			}
 			return true, []string{"切换时先撤销 dnsmasq 接管,新内核起来后按 dns.mode 重新对齐"}, nil
 		},
 	})
@@ -1848,6 +2278,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			if switchMetaHook != nil {
 				switchMetaHook(ctx, kernel, sb, mh)
 			}
+			// 切内核后新配置里已经带上当前的 __uf: 派生组,清除热应用待重试状态。
+			unlockSched.ConfirmAppliedUnlockSnapshot()
 		},
 		Services: svcCtl, ServiceName: cfg.CoreService, DNS: dnsSync,
 		KernelFile: cfg.RouterKernelFile(), SingBoxConfig: filepath.Join(cfg.ConfigDir, "config.json"),
@@ -1858,11 +2290,30 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			DNSMasq: cfg.MihomoDnsmasqFile(),
 		},
 		Platform: platformName(initKind), GeoDir: cfg.GeoDir,
-		SaveSelections: selectionsStore.Set,
+		SnapshotSelections: snapshotSelections,
+		CommitSelections:   commitSelections,
 	}
 	kernelapi.Register(srv.Mux(), kernelapi.Deps{
 		Engine: kernelSwitch,
-		Switch: switcher.Switch,
+		Switch: func(ctx context.Context, kernel string) kernelswitch.Result {
+			defer serviceStatusCache.Invalidate()
+			var res kernelswitch.Result
+			gerr := dnsTransitionGuard.Run(ctx, func(gctx context.Context) error {
+				res = switcher.Switch(gctx, kernel)
+				return nil
+			})
+			if gerr != nil {
+				if res.Code == 0 && res.Stderr == "" {
+					return kernelswitch.Result{Code: 1, Stderr: gerr.Error()}
+				}
+				if res.Stderr == "" {
+					res.Stderr = gerr.Error()
+				} else {
+					res.Stderr = res.Stderr + "；" + gerr.Error()
+				}
+			}
+			return res
+		},
 		Compatible: func(ctx context.Context) []string {
 			problems, err := kg.MihomoCompat(ctx)
 			if err != nil {
@@ -1874,22 +2325,74 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 
 	// 域名穿透:站点集命中哪些域名 / IP。核心不可用时接口返回 503,其它接口不受影响
 	var peCore policyentries.Core
-	if core.Available(cfg.Core) {
-		peCore = policyentries.CoreAdapter{C: core.New(cfg.Core)}
+	if coreClient != nil {
+		peCore = policyentries.CoreAdapter{C: coreClient}
 	}
 	peSvc := policyentries.New(profileSvc, peCore, lists).WithGeo(geoLib)
 	policiesapi.Register(srv.Mux(), policiesapi.Deps{Entries: peSvc})
-	// 连接页「改分流」:按目标查命中的目标分流、在站点集里增删手写规则。只改档案,不自动重启内核(applied 用同一个待重启判断)
-	targetroutingapi.Register(srv.Mux(), targetroutingapi.Deps{Service: targetrouting.New(peSvc, profileSvc), Pending: pendingRestart})
+	// 连接页「改分流」:按目标查命中的目标分流、在站点集里增删手写规则。增删后同步跑一轮在线热更新(511:响应带 changed),
+	// 不自动重启内核;applied 用同一个待重启判断。
+	targetroutingapi.Register(srv.Mux(), targetroutingapi.Deps{
+		Service: targetrouting.New(peSvc, profileSvc), Pending: pendingRestart,
+		Apply: func(ctx context.Context) targetroutingapi.ApplyResult {
+			r := hotSvc.RunNow(ctx)
+			return targetroutingapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message}
+		},
+	})
+	// 连接页「改分流」目标连通性探测(POST /api/open/probe/url,526):
+	// fast 用当前内核 Clash API 延迟接口;full 直连走本进程直连,代理出口走只含解析出叶子的临时 sing-box 代理。
+	probeURLResolver := controllerproxy.KernelResolver(cfg.ConfigDir, kernelOf)
+	probeurlapi.Register(srv.Mux(), probeurlapi.Deps{Service: urlprobe.New(urlprobe.Deps{
+		Controller: func() (string, string, error) {
+			t, err := probeURLResolver()
+			return t.Addr, t.Secret, err
+		},
+		SingBox: cfg.SingBox, TmpDir: probeDir,
+		SingBoxConfig: singBoxConfigForProbe,
+	})})
 
 	// DNS 域名过滤:设置读写、名单预览、下载名单并应用(应用 = 编规则集 + 走一次完整部署:校验 → 原子替换 → 重启 → 健康检查 → 失败回滚)。
 	// 内核没在运行时只更新名单、不部署,不会为了应用名单把代理启动起来。
 	rulesDir := filepath.Join(cfg.DataDir, "rulesets")
-	fetchList := func(ctx context.Context, u string) ([]byte, error) { return rulelist.Fetch(ctx, nil, u) }
+	fetchList := func(ctx context.Context, u string) ([]byte, error) {
+		return rulelist.FetchForSys(ctx, nil, u, sysctx.Env{})
+	}
 	failoverPlanPath := filepath.Join(cfg.ConfigDir, failover.PlanFileName)
 	// 故障转移检测管理器:按已部署的计划定时测各页签、确认后切换主备。对内核的动作经控制接口(内核没在运行就读不到,
 	// 管理器据此不测不切、稍后重试);启动时先载入已存的计划,每次部署成功后换上新计划
-	failoverMgr := failover.NewManager(failover.Options{Kernel: failover.ClashKernel{ConfigFile: filepath.Join(cfg.ConfigDir, "config.json")}})
+	failoverMgr := failover.NewManager(failover.Options{
+		Kernel: failover.ClashKernel{Control: func() (string, string, error) {
+			t, err := selectionResolver()
+			return t.Addr, t.Secret, err
+		}},
+		Store: st,
+		Logf:  func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...)) },
+		IsMihomo: func() bool {
+			k, err := kernelOf()
+			return err == nil && k == system.KernelMihomo
+		},
+		PersistMihomo: func(ctx context.Context, group, target string) error {
+			updates, err := mihomo.PersistFailoverSelection(cfg.MihomoConfigFile(), group, target)
+			if err != nil {
+				return err
+			}
+			return selectionsStore.MergeSnapshot(updates)
+		},
+		PersistSelection: func(ctx context.Context, group, target string) error {
+			return selectionsStore.MergeSnapshot(map[string]any{group: target})
+		},
+		CloseFailedConnections: func(ctx context.Context, req failover.FailedConnectionsRequest) error {
+			t, err := selectionResolver()
+			if err != nil {
+				return err
+			}
+			return failover.CloseFailedConnectionsHTTP(ctx, t.Addr, t.Secret, req)
+		},
+		// 513:自动切换成功后失效旧延迟缓存，下一次自动组探测不再复用切换前的旧结果。
+		OnSwitched: func(_ context.Context, tags []string) {
+			latencyScheduler.InvalidateTags(tags)
+		},
+	})
 	if p, err := failover.LoadPlan(failoverPlanPath); err != nil {
 		log.Warn("读不到故障转移计划,检测管理器先不管任何组", "error", err)
 	} else {
@@ -2006,6 +2509,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Conflicts:        runningConflicts,
 		// 起内核失败时读它的 FATAL、认得出「再起一次就好」的两类错误(见 Deployer.KernelLog)
 		KernelLog: func(ctx context.Context) []string { return svcCtl.KernelLogLines(ctx, "sing-box") },
+		// 选择快照在生成前取基线,部署成功后原子提交;失败 / 取消不提交。
+		SnapshotSelections: snapshotSelections,
+		CommitSelections:   commitSelections,
+		MigrateSelections:  migrateSelectionsFor("sing-box"),
 		// 当前选中的内核不是 sing-box 时拒绝部署这份 sing-box 配置(见 Deployer.RouterKernel 的说明)
 		RouterKernel: func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) },
 	}
@@ -2022,11 +2529,35 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		return m
 	}
 	// 同一份生成器:正常部署用它 BuildMihomo(与 sing-box 那条的 Build 同形)。
-	mihomoBuilder := kernelgen.MihomoBuilder{Gen: kg}
+	mihomoBuilder := recordingMihomoBuilder{inner: kernelgen.MihomoBuilder{Gen: kg}}
+	// v0.1.521:清 DNS 缓存前刷新节点直连 IP。sing-box 的 obnode-direct / obnode-direct-ip
+	// 是 source 规则集,内核 fswatch 自动重载,只需按当前档案重新解析并写回(内容变了才算 updated)。
+	// mihomo 的直连 IP 内联在 yaml 规则中,不能只改 meta 冒充已生效。
+	refreshNodeDirectForFlush = func(ctx context.Context) bool {
+		if k, err := kernelOf(); err == nil && k == system.KernelMihomo {
+			return false
+		}
+		built, err := gen.Build(ctx)
+		if err != nil || built == nil || built.Config == nil || built.DirectHosts == nil {
+			return false
+		}
+		raw, err := os.ReadFile(filepath.Join(cfg.ConfigDir, "config.json"))
+		if err != nil {
+			return false
+		}
+		var deployed map[string]any
+		if json.Unmarshal(raw, &deployed) != nil {
+			return false
+		}
+		written, err := (singbox.Files{SingBox: cfg.SingBox, GeoDir: cfg.GeoDir}).WriteNodeDirectSets(ctx, deployed, built.DirectHosts)
+		return err == nil && len(written) > 0
+	}
 	// mihomo 的在线更新:只在差异限于 proxies / proxy-groups(只有节点变了)时重载,别的段落一变就
 	// 交给重启(见 hotapply.MihomoSwap 的说明)。
 	hotSvc.Mihomo = &hotapply.MihomoSwap{
 		ConfigFile: cfg.MihomoConfigFile(),
+		Profile:    profileSvc.Get,
+		Infra:      infraGate,
 		// mihomo 只允许加载 -d 工作目录(/data/mihomo)或 SAFE_PATHS 内的文件;放在 etc/ 会被它的
 		// 路径校验直接拒绝(HTTP 400 path is not subpath ...),刷新订阅就永远留下「待重启」。
 		HotFile: filepath.Join(cfg.MihomoHome(), "mihomo.hot.yaml"),
@@ -2039,8 +2570,23 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		WriteHot: func(data []byte) error {
 			return store.WriteFileAtomic(filepath.Join(cfg.MihomoHome(), "mihomo.hot.yaml"), data, 0o600)
 		},
+		WriteInputs: func(data []byte) error {
+			return store.WriteFileAtomic(cfg.MihomoInputsFile(), data, 0o600)
+		},
 		Controller: func() (string, string, error) {
 			return mihomo.ControllerFromFile(cfg.MihomoConfigFile())
+		},
+		SnapshotSelections: snapshotSelections,
+		CommitSelections:   commitSelections,
+		MigrateSelections:  migrateSelectionsFor("mihomo"),
+		EntryFile:          cfg.MihomoEntryBypassFile(),
+		ApplyEntry:         applyEntryHook(cfg.MihomoEntryBypassFile()),
+		DNSForward: func(ctx context.Context) error {
+			_, err := dnsSync.Reflow(ctx)
+			return err
+		},
+		SnapshotDNS: func(ctx context.Context) (func(context.Context) error, error) {
+			return snapshotDNSWithMeta(ctx)
 		},
 	}
 	hotSvc.Mihomo.SyncPlan = syncFailoverPlan
@@ -2063,11 +2609,19 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			_, err := dnsSync.BeforeRestart(ctx)
 			return err
 		},
-		Firewall:       applyFirewall,
-		Precheck:       func(ctx context.Context) error { return svcCtl.EnsureTunDevice(ctx) },
-		Rollback:       rollbackToDirect.RunSummary,
-		Conflicts:      runningConflicts,
-		SaveSelections: selectionsStore.Set,
+		SnapshotDNS: func(ctx context.Context) (func(context.Context) error, error) {
+			return dnsSync.Snapshot(ctx)
+		},
+		ExtraFiles: []string{
+			filepath.Join(cfg.ConfigDir, "config.meta.json"),
+			filepath.Join(cfg.DataDir, "firewall-startup.conf"),
+		},
+		Firewall:           applyFirewall,
+		Precheck:           func(ctx context.Context) error { return svcCtl.EnsureTunDevice(ctx) },
+		Rollback:           rollbackToDirect.RunSummary,
+		Conflicts:          runningConflicts,
+		SnapshotSelections: snapshotSelections,
+		CommitSelections:   commitSelections,
 		// mihomo 的 auto_redirect 降级(上游 462 index.mjs:105 的 $):入口 nft 预检失败 / 启动期 TUN 报
 		// auto-redirect 起不来时,关掉 tun.autoRedirect 重新装配再试;门槛是有绕过端口 / 启用的终端分流
 		// 就不降级(只看 bypassPorts* 与 clientRoutes,不读 nodePorts)。
@@ -2121,7 +2675,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		// 没验证过的配置把内核拉起来。
 		Service: svcCtl, ServiceName: cfg.CoreService,
 	}
-	var markDNSFilterApplied func(enabled bool, key string)
+	var markDNSFilterApplied func(enabled bool, key string) error
 	// 511 config.meta.json 的顶层字段：部署 / 内核切换成功后按当前档案/服务状态整体重写
 	// (上游写的是新文件:切到 sing-box 后只剩 sing-box 那组键,mihomo 只剩 mihomo 那组键)。
 	// sbBuilt / mhRes 是这次构建的产物(切换路径直接传;部署路径 sb 取最近一次 Build 的缓存,
@@ -2186,6 +2740,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				sbMeta["firstLayer"] = mergedFL
 			}
 			if built != nil {
+				if len(built.UnlockDerived) > 0 {
+					sbMeta["unlockDerived"] = built.UnlockDerived
+				}
+				if len(built.PolicyUnlockBindings) > 0 {
+					sbMeta["policyUnlockBindings"] = built.PolicyUnlockBindings
+				}
+				if built.UnlockEffectiveHash != "" {
+					sbMeta["unlockEffectiveHash"] = built.UnlockEffectiveHash
+				}
 				owners := built.DNSRuleOwners
 				if owners == nil {
 					owners = []any{}
@@ -2209,7 +2772,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				log.Warn("写 sing-box 部署元数据失败", "error", err)
 			}
 			if markDNSFilterApplied != nil {
-				markDNSFilterApplied(filter.Enabled, dnsfilter.SettingsKey511(filter))
+				if err := markDNSFilterApplied(filter.Enabled, dnsfilter.SettingsKey511(filter)); err != nil {
+					log.Warn("同步 DNS 过滤已应用状态失败", "error", err)
+				}
 			}
 			return
 		}
@@ -2224,8 +2789,20 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			"restartSnapshot": snapshot,
 			"routingHash":     routingHash,
 		}
+		if mhRes == nil {
+			mhRes = getLastMihomoBuilt()
+		}
 		var mhFL map[string]any
 		if mhRes != nil {
+			if len(mhRes.UnlockDerived) > 0 {
+				meta["unlockDerived"] = mhRes.UnlockDerived
+			}
+			if len(mhRes.PolicyUnlockBindings) > 0 {
+				meta["policyUnlockBindings"] = mhRes.PolicyUnlockBindings
+			}
+			if mhRes.UnlockEffectiveHash != "" {
+				meta["unlockEffectiveHash"] = mhRes.UnlockEffectiveHash
+			}
 			mhFL = mhRes.FirstLayer
 			if mhRes.NodeDirectResolution != nil {
 				meta["nodeDirectResolution"] = mhRes.NodeDirectResolution
@@ -2251,7 +2828,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			log.Warn("写部署元数据顶层字段失败", "error", err)
 		}
 		if markDNSFilterApplied != nil {
-			markDNSFilterApplied(filter.Enabled, dnsfilter.SettingsKey511(filter))
+			if err := markDNSFilterApplied(filter.Enabled, dnsfilter.SettingsKey511(filter)); err != nil {
+				log.Warn("同步 DNS 过滤已应用状态失败", "error", err)
+			}
 		}
 	}
 	// 内核切换成功后同样重写 config.meta.json(上游切换内核会写一份新元数据,generatedAt 也刷新)。
@@ -2278,7 +2857,24 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				hash = h
 			}
 		}
-		res := kernelDeployer.Deploy(ctx)
+		var res singbox.DeployResult
+		if gerr := dnsTransitionGuard.Run(ctx, func(gctx context.Context) error {
+			res = kernelDeployer.Deploy(gctx)
+			return nil
+		}); gerr != nil {
+			switch {
+			case res.Stage == "":
+				res = singbox.DeployResult{Stage: singbox.StageError, Message: gerr.Error(), BadTags: []string{}}
+			case res.OK:
+				if res.Warning == "" {
+					res.Warning = gerr.Error()
+				} else {
+					res.Warning += "\n" + gerr.Error()
+				}
+			default:
+				res.Message += "," + gerr.Error()
+			}
+		}
 		// 部署成功才记:回滚 / 校验失败时内核跑的还是旧配置,记录也必须是旧的。
 		// 记不成只记日志,不影响部署结果(系统已经变了,调用方必须拿到真实结果)。
 		if res.OK && hash != "" {
@@ -2288,6 +2884,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		}
 		if res.OK {
 			writeDeployMeta(ctx, hash, nil, nil)
+			// 部署成功时配置已按最新账本生成(含 __uf: 派生组),解锁策略热应用待重试状态可以清掉。
+			unlockSched.ConfirmAppliedUnlockSnapshot()
 		}
 		return res
 	},
@@ -2330,10 +2928,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	filterFiles := singbox.FilterFiles{SingBox: cfg.SingBox}
 	filterSvc := &dnsfilter.Service{
 		Profiles: profileSvc, Store: st,
-		CacheDir: filepath.Join(cfg.DataDir, "dns-filter"), RulesDir: rulesDir,
-		Fetch: fetchList,
-		Write: filterFiles.Sync,
-		Prune: func(dir string, groups []dnsfilter.Group) { filterFiles.Prune(dir, groups) },
+		CacheDir: filepath.Join(cfg.DataDir, "dns-filter"), RulesDir: filepath.Join(cfg.DataDir, "dns-filter"),
+		MihomoDir: filepath.Join(cfg.DataDir, "mihomo"),
+		Fetch:     fetchList,
+		Write:     filterFiles.Sync,
+		Prune:     func(dir string, groups []dnsfilter.Group) { filterFiles.Prune(dir, groups) },
 		Running: func(ctx context.Context) (bool, error) {
 			info, err := svcCtl.Status(ctx, cfg.CoreService)
 			return info.Running, err
@@ -2344,12 +2943,18 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			}
 			return nil
 		},
+		Core: func() string {
+			if k, err := kernelOf(); err == nil && k == system.KernelMihomo {
+				return "mihomo"
+			}
+			return "sing-box"
+		},
 	}
 	gen.WithFilter(filterSvc)
 	// 查询记录与统计:读 dnsmasq 的查询日志(路径由 -dns-query-log / OPENBOX_DNS_QUERY_LOG 给,默认在内存盘,写 off 就不读);
 	// 应答是 NXDOMAIN 的域名拿已应用的名单对一遍,对上了才标「被拦截」
 	qlog := dnsqlog.New()
-	qlog.Classify = filterSvc.Classify
+	qlog.Classify = filterSvc.ClassifyQuery
 	// 日志文件放内存盘,写得多:读完超过上限就清空,但只清我们让 dnsmasq 写的那个文件,用户自己指定的日志不碰
 	qlog.TrimAbove = dnsqlog.DefaultTrimAbove
 	qlog.Owned = func() bool { return takeover.LogOwned(cfg.DNSQueryLog) }
@@ -2365,7 +2970,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		if df, ok := curMeta["dnsFilter"].(map[string]any); ok {
 			enabled, _ := df["enabled"].(bool)
 			key, _ := df["key"].(string)
-			filterSvc.MarkApplied(enabled, key)
+			if err := filterSvc.MarkApplied(enabled, key); err != nil {
+				log.Warn("启动时同步 DNS 过滤已应用状态失败", "error", err)
+			}
 		}
 	}
 	dnsfilterapi.Register(srv.Mux(), dnsfilterapi.Deps{
@@ -2374,7 +2981,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Preview: dnsfilter.NewPreviewer(func(ctx context.Context, u string) ([]byte, error) {
 			return dnsfilter.PreviewFetchURL(ctx, nil, u)
 		}).Preview,
-		Log: qlog,
+		Preflight: filterSvc.PreflightSave,
+		Log:       qlog,
 	})
 
 	// 延迟历史:每个节点 / 组最近 10 次测速,后端记、各浏览器共享;sync 读一次内核的 /proxies 把成功的结果记下来
@@ -2500,9 +3108,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 站点延迟(概览页):请求经内核的面板入站走一遍路由,从内核连接列表认出线路;历史单独存 site-latency-history,不和节点历史混
 	// GET 用面板设置里的「测试站点」;clientAppSvc 在下面才建,所以这里通过闭包取(建好之前为空,用上游默认四个)
 	var clientTestSites func(ctx context.Context) []clientapp.TestSite
+	siteHistory := &latencyhistory.Service{Store: st, File: "site-latency-history"}
 	sitelatencyapi.Register(srv.Mux(), sitelatencyapi.Deps{
 		Service: &sitelatency.Service{
-			Hist: &latencyhistory.Service{Store: st, File: "site-latency-history"},
+			Hist: siteHistory,
 			Snapshot: func(ctx context.Context) (singbox.KernelSnapshot, error) {
 				return kctl.Connections(ctx)
 			},
@@ -2545,7 +3154,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			return kctl.Connections(ctx)
 		},
 		FlushDNS: func(ctx context.Context) error {
-			return kctl.FlushDNS(ctx)
+			if r := probeDNSFlush.Flush(ctx); !r.Any() {
+				return errors.New("内核和本机的 DNS 缓存都没清掉")
+			}
+			return nil
 		},
 		// 域名目标先经内核的 DNS 入站真问一次(档案开了 IPv6 才再问 AAAA)
 		IPv6: func(ctx context.Context) bool {
@@ -2559,6 +3171,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		Kernel: func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) },
 		// 链路里的 DIRECT / REJECT 换成配置里的「直连」「拒绝」(界面只该出现后者)
 		Builtin: builtinNames,
+		UnlockMeta: func(context.Context) map[string]any {
+			return system.ReadUnlockMeta(cfg.ConfigDir)
+		},
 		// 连接表里没认到时用内核记的最近拨号记录补规则与线路(只有 Open-Box 的 mihomo 补丁有这接口;
 		// 上游 v0.1.511 的「真实路由」就是这么拿到被拒绝 / 解析失败那两类连接的结果的)
 		RecentRoutes: func(ctx context.Context) ([]singbox.RecentRoute, error) {
@@ -2614,7 +3229,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		// 探测前清 DNS 缓存:内核的答案按线路缓存,不清会拿上一条线路问出来的;dnsmasq 命中缓存时内核连这次
 		// 查询都收不到(占位地址可能已经不在内核的映射表里,连上去就是超时)。上游 terminal-test 同样先清这两层。
 		FlushDNS: func(ctx context.Context) error {
-			if r := dnsFlushLayers.Flush(ctx); !r.Any() {
+			if r := probeDNSFlush.Flush(ctx); !r.Any() {
 				return errors.New("内核和本机的 DNS 缓存都没清掉")
 			}
 			return nil
@@ -2697,10 +3312,12 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	// 第一层:原样回传部署时写进 config.meta.json 的 firstLayer(上游 v0.1.511 的口径),不再自己推算。
 	penetrationFirstLayer := penetration.MetaFirstLayer(cfg.ConfigDir)
-	penetrationapi.Register(srv.Mux(), penetrationapi.Deps{Service: &penetration.Service{
-		Config: penetrationConfig,
-		Sets:   func(c map[string]any) routedecide.Sets { return penetrationSets.Bind(dnsdecide.SetDefsFromConfig(c)) },
-		DNS:    dnsPredictor,
+	penetrationUnlockMeta := func(context.Context) map[string]any { return system.ReadUnlockMeta(cfg.ConfigDir) }
+	penetrationSvc := &penetration.Service{
+		Config:     penetrationConfig,
+		Sets:       func(c map[string]any) routedecide.Sets { return penetrationSets.Bind(dnsdecide.SetDefsFromConfig(c)) },
+		DNS:        dnsPredictor,
+		UnlockMeta: penetrationUnlockMeta,
 		// 命中前置自定义分流时要它的名字:取档案的路由交给核心规范化(和 policies/entries 同一条路径);核心不可用就不给 owner
 		CustomName: func(ctx context.Context) string {
 			if peCore == nil {
@@ -2749,33 +3366,149 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		// 入口预判:按已部署配置里「首包预判放行」规则的取反条件判这次连接在入口放不放行
 		// (上游 preMatchVerdict)。有没有这类规则由 Service.Query 先看一遍,没有就不调。
 		PreMatch: penetration.PreMatchVerdict,
-	}})
+	}
+	penetrationapi.Register(srv.Mux(), penetrationapi.Deps{Service: penetrationSvc})
+	// DNS 上游测试的代理侧(462 api/dns-upstream-route.mjs routeForUpstream / node-latency.mjs upstreamOutbounds):
+	// 候选上游按目标分流(带协议与端口)判线路;命中节点/代理时把该线路的节点出站与节点 DNS 解析器放进临时配置。
+	dnsTester.RouteFor = func(ctx context.Context, server string, port int, network string) dnstest.RouteResult {
+		res, err := penetrationSvc.QueryWithOptions(ctx, server, port, network)
+		if err != nil {
+			return dnstest.RouteResult{Error: err.Error(), RuleIndex: -1}
+		}
+		if res.MatchError != "" {
+			return dnstest.RouteResult{Error: res.MatchError, RuleIndex: -1}
+		}
+		directTag, blockTag := builtinNames(ctx)
+		rr := dnstest.RouteResult{DirectTag: directTag, BlockTag: blockTag, RuleIndex: -1, Chain: append([]string(nil), res.Chain...)}
+		if res.Matched != nil {
+			rr.RuleIndex = res.Matched.Index
+			rr.Outbound = res.Matched.Outbound
+			rr.Action = res.Matched.Action
+		}
+		if res.FinalOutbound != nil {
+			rr.Outbound = *res.FinalOutbound
+		}
+		if res.Owner != nil {
+			rr.OwnerKind, rr.OwnerName = res.Owner.Kind, res.Owner.Name
+		}
+		// 462 routeForUpstream:命中动作 reject,或出口正好是内置拒绝出站,都算拒绝。
+		if res.Matched != nil && res.Matched.Action == "reject" {
+			rr.Reject = true
+		}
+		if blockTag != "" && rr.Outbound == blockTag {
+			rr.Reject = true
+		}
+		return rr
+	}
+	dnsTester.OutboundsFor = func(ctx context.Context, upstream string) (dnstest.ProxySet, error) {
+		built, err := gen.Build(ctx)
+		if err != nil {
+			return dnstest.ProxySet{}, err
+		}
+		selections := map[string]string{}
+		if proxies, perr := kctl.Proxies(ctx); perr == nil {
+			for _, p := range proxies {
+				if p.Now != "" {
+					selections[p.Name] = p.Now
+				}
+			}
+		}
+		return upstreamOutbounds(built.Config, upstream, selections)
+	}
 
 	// 每日流量:后台每 10 秒读一次内核的连接快照(/connections),按天、按小时、按终端 / 节点 / 访问目标
 	// 记进 data/openbox.sqlite 的 traffic_daily(官方同一张表,两边互相能读);
 	// 这里只读。终端名取 DHCP 租约;保留月数取档案的 traffic.keepMonths
 	var background func(ctx context.Context) func()
+	tzSvc := &timezone.Service{Init: initKind}
+
 	// 自动升级调度(档案里的 profile.updates.openbox):每分钟看一眼,到点才动手。
+	// 自动重启挂在它同一轮 Tick 之后:先跑自动更新,再跑自动重启,同小时可避让。
+	updateSched := &update.Scheduler{
+		Service: updateSvc,
+		Schedule: func(ctx context.Context) update.Schedule {
+			p, err := profileSvc.Get(ctx)
+			if err != nil {
+				return update.Schedule{}
+			}
+			return update.ParseSchedule(p)
+		},
+		StatePath: filepath.Join(cfg.DataDir, "update", "auto.json"),
+		Log:       log,
+	}
+	autoRestartSched := &autorestart.Scheduler{
+		StatePath: filepath.Join(cfg.DataDir, "schedule-state.json"),
+		Profile:   profileSvc.Get,
+		Now:       time.Now,
+		Location: func(ctx context.Context) *time.Location {
+			if st, err := tzSvc.Get(ctx); err == nil && st.Zone != "" {
+				if loc, err := time.LoadLocation(st.Zone); err == nil {
+					return loc
+				}
+			}
+			return time.Local
+		},
+		UpdateRunning:     func(ctx context.Context) bool { return updateSvc.Status(ctx).Status.Running },
+		UpdateJustStarted: updateSched.JustStarted,
+		RunAutoRestartCore: func(ctx context.Context) (string, bool, error) {
+			if updateSvc.Status(ctx).Status.Running {
+				return "busy:update-running", false, nil
+			}
+			core, err := svcCtl.Status(ctx, cfg.CoreService)
+			if err != nil || !core.Running {
+				return "core stopped, skipped core deploy", true, nil
+			}
+			res := deploySvc.Run(ctx)
+			if res.OK {
+				if w := strings.TrimSpace(res.Warning); w != "" {
+					return "core restarted (warning: " + w + ")", true, nil
+				}
+				return "core restarted", true, nil
+			}
+			msg := strings.TrimSpace(res.Message)
+			if msg == "" {
+				msg = fmt.Sprintf("deploy failed at stage: %s", res.Stage)
+			}
+			// 526 的部署在运行 sing-box 校验时才发现二进制不存在，返回的是 exec 的
+			// "fork/exec <bin>: no such file or directory"；main 自己的校验会先返回
+			// ErrNoSingBox 文案，这里在自动重启的状态文案上对齐 526。
+			if msg == "找不到 sing-box 可执行文件" && filepath.IsAbs(cfg.SingBox) {
+				if _, statErr := os.Stat(cfg.SingBox); errors.Is(statErr, os.ErrNotExist) {
+					msg = fmt.Sprintf("fork/exec %s: no such file or directory", cfg.SingBox)
+				}
+			}
+			return "", true, errors.New(msg)
+		},
+		RestartPanel: func(ctx context.Context) error {
+			platform := "openwrt"
+			if system.InContainer() {
+				platform = "container"
+			} else if initKind == system.InitSystemd {
+				platform = "systemd"
+			}
+			service := "/etc/init.d/" + cfg.PanelService
+			if platform == "container" {
+				root := cfg.InstallRoot
+				if root == "" {
+					root = "/opt/open-box"
+				}
+				service = filepath.Join(root, "docker", "bin", "openbox-panel-ctl")
+			}
+			return autorestart.RestartPanelDetached(ctx, platform, service)
+		},
+		Log: log,
+	}
+	autoRestartReset = autoRestartSched.Reset
+	updateSched.AfterTick = func(ctx context.Context) { autoRestartSched.Tick(ctx) }
 	// 放在这里是因为 background 是在这之后一路被包起来的,先挂上就能一起被调用。
 	background = func(ctx context.Context) func() {
-		sched := &update.Scheduler{
-			Service: updateSvc,
-			Schedule: func(ctx context.Context) update.Schedule {
-				p, err := profileSvc.Get(ctx)
-				if err != nil {
-					return update.Schedule{}
-				}
-				return update.ParseSchedule(p)
-			},
-			StatePath: filepath.Join(cfg.DataDir, "update", "auto.json"),
-			Log:       log,
-		}
-		go sched.Run(ctx)
+		go updateSched.Run(ctx)
 		return func() {}
 	}
 	var trafficSource trafficapi.Source
 	var trafficStore *traffic.Store // 恢复出厂设置要清它;创建失败时为空
 	// 流量统计落在 data/openbox.sqlite 的 traffic_daily(官方同一张表)
+	withUpdate := background
 	if ts, err := traffic.Open(cfg.DataDir, nil); err != nil {
 		log.Warn("流量统计不可用", "error", err)
 	} else {
@@ -2814,9 +3547,13 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			},
 		}
 		background = func(ctx context.Context) func() {
+			wait := func() {}
+			if withUpdate != nil {
+				wait = withUpdate(ctx)
+			}
 			done := make(chan struct{})
 			go func() { defer close(done); collector.Run(ctx, traffic.DefaultInterval) }()
-			return func() { <-done }
+			return func() { wait(); <-done }
 		}
 	}
 	trafficapi.Register(srv.Mux(), trafficapi.Deps{
@@ -2837,8 +3574,59 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	// 内核控制接口(Clash API)的转发:/api/controller/ 是 REST,/api/controller-ws/ 是 WebSocket;
 	// 前端的代理、规则、连接、配置页和实时流量 / 日志都走这里。登录保护由全站的 Require 中间件统一管。
 	// 按当前内核选配置文件:设备跑 mihomo 时读 mihomo.yaml(否则代理页 / 连接页 / 实时流量整片 502)
-	controllerapi.Register(srv.Mux(), controllerproxy.New(controllerproxy.KernelResolver(cfg.ConfigDir,
-		func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) })))
+	controllerHandler := controllerproxy.New(controllerproxy.KernelResolver(cfg.ConfigDir,
+		func() (string, error) { return system.ReadRouterKernel(cfg.RouterKernelFile()) }))
+	// 520:手动页签判定以管理器当前计划为准;管理器计划还没载入(升级/恢复后 failover.json
+	// 暂缺)时退回 config.meta 的 failover 计划与节点组存储里的 manual 页签,避免误拦手动页签。
+	isManualLane := func(tag string) bool {
+		if failoverMgr.IsManualLane(tag) {
+			return true
+		}
+		if manualLaneInConfigMeta(cfg.ConfigDir, tag) {
+			return true
+		}
+		if groups, err := groupsSvc.GroupsForReserve(context.Background()); err == nil {
+			return manualLaneInGroups(groups, tag)
+		}
+		return false
+	}
+	controllerHandler.OnForbiddenSelectorSwitch(func(method, tag string) bool {
+		return failover.InternalSwitchForbidden(method, tag, isManualLane)
+	}).OnSelectorSwitchBefore(func(_ context.Context, group, choice string) {
+		// 用户手动切换出站之前先取消命中的故障转移轮次(并等待进行中的 Select 收尾),
+		// 这样旧轮次的自动切换不会在用户 PUT 之后把选择改回去。
+		tags := []string{group}
+		if choice != "" {
+			tags = append(tags, choice)
+		}
+		failoverMgr.CancelForTags(tags)
+	}).OnSelectorSwitch(func(ctx context.Context, group, choice string) {
+		defer func() {
+			// 手动切换成功:命中的故障转移组取消旧轮次并按新选择立刻安排一轮强制复查。
+			tags := []string{group}
+			if choice != "" {
+				tags = append(tags, choice)
+			}
+			// 513:手动切换同样失效相关旧延迟缓存，后续自动组探测不复用切换前结果。
+			latencyScheduler.InvalidateTags(failoverMgr.ExpandTags(tags))
+			failoverMgr.RefreshForTags(tags)
+		}()
+		// 内核已经切换成功:立即把选择写入快照并保留同值待生效保护(进行中的热更新旧结果不能覆盖),
+		// 同时写回档案默认出口;2026-526 实测 .5 在 PUT 成功后快照 / 默认出口立刻生效。
+		if err := selectionsStore.SetChoice(group, choice); err != nil {
+			log.Warn("记录选择失败", "group", group, "choice", choice, "error", err)
+			return
+		}
+		if choice != "" {
+			builtin := builtinTagsNow(ctx)
+			if _, err := profileSvc.PersistSelectionDefaults(ctx, map[string]any{group: choice}, builtin.Direct, builtin.Block); err != nil {
+				log.Warn("把选择写回档案默认出口失败", "group", group, "error", err)
+			}
+		}
+		// 触发一轮在线热更新:迁移选择并消费待生效项,同时刷新依赖选择方向的配置 / DNS。
+		hotSvc.Request()
+	})
+	controllerapi.Register(srv.Mux(), controllerHandler)
 
 	// 诊断包:版本 / 固件 / 服务状态 / 脱敏的运行配置和档案 / 最近日志,只读
 	diagnosticsapi.Register(srv.Mux(), diagnosticsapi.Deps{Service: &diagnostics.Service{
@@ -2858,7 +3646,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			}
 			return m, nil
 		},
-		DNSHolders: svcCtl.DetectDNSHolders,
+		DNSHolders:  svcCtl.DetectDNSHolders,
+		APIKeys:     apiKeySvc.Stats,
+		TaskMetrics: taskmetrics.Snapshot,
 		KernelFlip: func(ctx context.Context) map[string]any {
 			raw, err := os.ReadFile(filepath.Join(cfg.ConfigDir, "config.meta.json"))
 			if err != nil {
@@ -2941,8 +3731,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				"bypassPorts": p["bypassPorts"], "bypassPortsWhitelist": p["bypassPortsWhitelist"], "bypassPortsMode": p["bypassPortsMode"],
 				"routing": p["routing"], "clientRoutes": routes, "testUrl": p["testUrl"],
 				"testExpectedStatus": p["testExpectedStatus"], "nodeScoreWeights": p["nodeScoreWeights"],
-				"bandwidth": p["bandwidth"],
-				"groups":    groups, "chainProxies": chains,
+				"bandwidth": p["bandwidth"], "autoRestart": p["autoRestart"], "unlockSchedule": p["unlockSchedule"],
+				"groups": groups, "chainProxies": chains,
 			}
 		},
 		Subscriptions: func() []any {
@@ -2990,7 +3780,11 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				}
 				out["bandwidth"] = map[string]any{
 					"settings": bs.Settings, "nodes": bs.Nodes, "dailyBytes": bs.DailyBytes,
-					"running": bs.Running, "lastError": bs.LastError, "updatedAt": bs.UpdatedAt,
+					"maxDailyBytesWithRetries": bs.MaxDailyBytesWithRetries,
+					"todayDownloadedBytes":     bs.TodayDownloadedBytes,
+					"todayAttemptCount":        bs.TodayAttemptCount,
+					"degraded":                 bs.Nodes == 0,
+					"running":                  bs.Running, "lastError": bs.LastError, "updatedAt": bs.UpdatedAt,
 					"pendingBySubscription": pending,
 				}
 			} else {
@@ -3016,6 +3810,16 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			} else {
 				out["nodeQuality"] = map[string]any{}
 			}
+			// 526:解锁检测调度快照(不含 main 额外给前端告警用的 hotApply* 字段)。
+			if unlockSched != nil {
+				ust := unlockSched.Status(context.Background())
+				out["unlock"] = map[string]any{
+					"active": ust.Active, "running": ust.Running, "progress": ust.Progress, "schedule": ust.Schedule,
+					"lastRunAt": ust.LastRunAt, "nextRunAt": ust.NextRunAt, "dedupedNodes": ust.DedupedNodes,
+					"dedupedChecks": ust.DedupedChecks, "correlatedHoldPlatforms": ust.CorrelatedHoldPlatforms,
+					"lastError": ust.LastError, "policies": ust.Policies,
+				}
+			}
 			return out
 		},
 		LastDeploy: func() any {
@@ -3028,7 +3832,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}})
 
 	// 系统时区:OpenWrt 走 uci + system reload,systemd 走 timedatectl;时区名单和 POSIX 时区串是内置的 IANA 数据
-	timezoneapi.Register(srv.Mux(), timezoneapi.Deps{Service: &timezone.Service{Init: system.DetectInitHere()}})
+	timezoneapi.Register(srv.Mux(), timezoneapi.Deps{Service: tzSvc})
 
 	// 恢复出厂设置:先停内核(先撤销 DNS 接管,停不下来就一份数据都不删),再逐项清数据,访问密码放最后(前面有失败就不清)。
 	// 和部署互斥(部署在进行就回 409)。档案、节点组没存过就按随包默认算,删掉存的文件就是重新播种
@@ -3046,7 +3850,15 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		factoryreset.ClearDirs("过滤名单和内容过滤文本", filepath.Join(cfg.DataDir, "dns-filter"), filepath.Join(cfg.DataDir, "content-filter")),
 		factoryreset.RemoveFiles("内核缓存", filepath.Join(cfg.DataDir, "cache.db")),
 		// 订阅、节点、节点组、档案、面板设置、背景图、各种状态……全部 .json;访问密码留到最后,DNS 接管和虚拟终端的记录是撤销用的、不删
-		factoryreset.Step{Name: "已保存的数据", Run: func(context.Context) error { _, err := st.Clear("auth", "dns-takeover", "terminal-net"); return err }},
+		// 延迟历史现在有内存缓存,清库后同步丢弃缓存与未落盘脏数据,避免旧历史复活或被定时器写回。
+		factoryreset.Step{Name: "已保存的数据", Run: func(context.Context) error {
+			if _, err := st.Clear("auth", "dns-takeover", "terminal-net"); err != nil {
+				return err
+			}
+			nodeHistory.Reset()
+			siteHistory.Reset()
+			return nil
+		}},
 		// 面板设置刚被清空,按随包默认重新播种(上游 wipeAll 之后也再播一次):恢复出厂后面板还是
 		// 上游那套默认外观,而不是前端代码里的出厂值(透明度 90 / 模糊 10 / 没有背景图)
 		factoryreset.Step{Name: "面板默认设置", Run: func(context.Context) error { _, err := panelseed.Seed(st); return err }},
@@ -3103,7 +3915,13 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		},
 		Reserved:   []int{clientapp.PortOf(cfg.Listen), 7854, 53, 22, 80, 443}, // 与 462/511 的 RESERVED_PORTS 对齐；7854 是面板自己的 DNS 重写服务
 		ConfigPath: filepath.Join(cfg.ConfigDir, "config.json"),
-	}})
+	},
+		Reveal: func(ctx context.Context, id string) (profile.ServerSecret, error) {
+			return profileSvc.RevealServer(ctx, id)
+		},
+		Audit:          func(e apikeys.AuditEntry) { apiKeySvc.RecordAudit(e) },
+		SecretsEnabled: authMgr.AccessPasswordEnabled,
+	})
 
 	clientsapi.Register(srv.Mux(), clientsapi.Deps{
 		List: func() []system.Client { return system.ReadDHCPLeases(system.DHCPLeaseFiles, time.Now()) },
@@ -3135,15 +3953,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				Profiles: profileSvc.Get,
 				Groups:   groupsSvc.Groups,
 				Catalog:  subsSvc.Catalog,
+				// 511:source.selections 取保存的选择快照(openbox/selections),与内核种类无关;
+				// 待生效选择覆盖在快照上,避免客户端拿到刚被更新前的旧默认值。
 				Selections: func(ctx context.Context) map[string]any {
-					if k, err := kernelOf(); err != nil || (k != "" && k != "sing-box") {
-						return nil
-					}
-					sel, err := singbox.KernelSelections(ctx, filepath.Join(cfg.ConfigDir, "config.json"))
-					if err != nil {
-						return nil
-					}
-					return sel
+					return selectionsStore.Effective()
 				},
 				Normalize: func(ctx context.Context, routing map[string]any) (clientbuild.Routing, error) {
 					var out clientbuild.Routing
@@ -3177,6 +3990,8 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 				Kernel:     func(ctx context.Context) string { return singbox.ReadKernelVersion(ctx, cfg.SingBox).Version },
 				GeoDir:     cfg.GeoDir,
 				RulesetDir: filepath.Join(cfg.DataDir, "rulesets"),
+				SingBox:    cfg.SingBox,
+				TmpDir:     os.TempDir(),
 			}).Build(ctx)
 			if err != nil {
 				return nil, err
@@ -3339,30 +4154,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		if withRewrite != nil {
 			wait = withRewrite(ctx)
 		}
-		kernelDNS := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "udp", system.DefaultKernelDNSAddr)
-		}}
-		rw := &dnsrewrite.Server{
-			Log: log,
-			Rules: func(ctx context.Context) ([]dnsrewrite.Rule, error) {
-				p, err := profileSvc.Get(ctx)
-				if err != nil {
-					return nil, err
-				}
-				return dnsrewrite.RulesFromProfile(p), nil
-			},
-			Resolve: func(ctx context.Context, host string, ipv6 bool) ([]netip.Addr, error) {
-				network := "ip4"
-				if ipv6 {
-					network = "ip6"
-				}
-				return kernelDNS.LookupNetIP(ctx, network, host)
-			},
-		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			if err := rw.Run(ctx); err != nil {
+			if err := dnsRewriteSrv.Run(ctx); err != nil {
 				log.Warn("DNS 重写服务没能监听,配置里有重写规则时这些域名会解析失败", "addr", dnsrewrite.DefaultAddr, "error", err)
 			}
 		}()
@@ -3400,6 +4195,13 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		go func() { defer close(nqDone); nqSvc.Run(ctx) }() // 退出前会再写一次盘,要等它
 		probeDone := make(chan struct{})
 		go func() { defer close(probeDone); latencyScheduler.Run(ctx) }()
+		unlockDone := make(chan struct{})
+		go func() {
+			defer close(unlockDone)
+			unlockSched.Start()
+			<-ctx.Done()
+			unlockSched.Stop()
+		}()
 		return func() {
 			wait()
 			<-done
@@ -3407,6 +4209,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			<-probeDone
 			<-watchDone
 			<-flipDone
+			<-unlockDone
 		}
 	}
 
@@ -3432,24 +4235,44 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		sysresSvc.Start(ctx)
 		return wait
 	}
+	// 最后:等后台采集(含 Collect / 延迟调度器)都停下来后,把延迟历史尚未到防抖时间的脏数据补写盘。
+	// 同时挂上 SQLite 后台维护循环：30s 检查 WAL 截断、180s 做空洞回收，ctx 取消即退出。
+	withResources := background
+	background = func(ctx context.Context) func() {
+		wait := func() {}
+		if withResources != nil {
+			wait = withResources(ctx)
+		}
+		maintenanceDone := make(chan struct{})
+		go func() {
+			defer close(maintenanceDone)
+			store.RunMaintenanceLoop(ctx, cfg.DataDir, log)
+		}()
+		return func() {
+			wait()
+			<-maintenanceDone
+			if err := nodeHistory.Close(); err != nil {
+				log.Warn("延迟历史落盘失败", "error", err)
+			}
+			if err := siteHistory.Close(); err != nil {
+				log.Warn("站点延迟历史落盘失败", "error", err)
+			}
+		}
+	}
 	return srv, background, nil
 }
 
-// checkCore 启动时握手一次,只记日志:核心不可用时面板的其它功能(登录、设置)仍可用,
-// 需要核心的接口(M1 起)会在调用时返回明确错误。
-func checkCore(path string, log *slog.Logger) {
-	if !core.Available(path) {
-		log.Warn("找不到 openbox-core,生成配置等功能将不可用", "path", path)
-		return
-	}
+// checkCore 启动时握手一次,只记日志:核心已随面板进程内链接(core/engine,与 526 同款,不再有
+// openbox-core 子进程),握手失败只说明构建有问题,面板其它功能(登录、设置)照常可用。
+func checkCore(log *slog.Logger) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	info, err := core.New(path).Hello(ctx)
+	info, err := core.New("", core.WithInProcess(coreengine.Invoke)).Hello(ctx)
 	if err != nil {
-		log.Warn("openbox-core 握手失败", "path", path, "err", err)
+		log.Warn("进程内核心握手失败", "err", err)
 		return
 	}
-	log.Info("openbox-core 可用", "path", path, "implementation", info.Implementation, "protocol", info.Protocol, "build", info.BuildID)
+	log.Info("进程内核心可用", "implementation", info.Implementation, "protocol", info.Protocol, "build", info.BuildID)
 }
 
 // platformName 把服务管理器类型换成内核装配用的平台名(上游 platform 的取值只有 openwrt / systemd / container)。
@@ -3624,6 +4447,42 @@ func getLastSingboxBuilt() *singbox.Built {
 	return lastSingboxBuilt
 }
 
+// recordingMihomoBuilder 记住最近一次 mihomo 构建的产物,给部署路径写 config.meta.json 用。
+type recordingMihomoBuilder struct{ inner kernelgen.MihomoBuilder }
+
+func (b recordingMihomoBuilder) BuildMihomo(ctx context.Context) (*mihomo.BuildResult, error) {
+	res, err := b.inner.BuildMihomo(ctx)
+	if err == nil && res != nil {
+		setLastMihomoBuilt(res)
+	}
+	return res, err
+}
+
+func (b recordingMihomoBuilder) BuildMihomoPatch(ctx context.Context, patch map[string]any) (*mihomo.BuildResult, error) {
+	res, err := b.inner.BuildMihomoPatch(ctx, patch)
+	if err == nil && res != nil {
+		setLastMihomoBuilt(res)
+	}
+	return res, err
+}
+
+var (
+	lastMihomoBuiltMu sync.Mutex
+	lastMihomoBuilt   *mihomo.BuildResult
+)
+
+func setLastMihomoBuilt(r *mihomo.BuildResult) {
+	lastMihomoBuiltMu.Lock()
+	lastMihomoBuilt = r
+	lastMihomoBuiltMu.Unlock()
+}
+
+func getLastMihomoBuilt() *mihomo.BuildResult {
+	lastMihomoBuiltMu.Lock()
+	defer lastMihomoBuiltMu.Unlock()
+	return lastMihomoBuilt
+}
+
 // readMetaMap 读当前 config.meta.json。
 func readMetaMap(dir string) map[string]any {
 	if dir == "" {
@@ -3638,6 +4497,56 @@ func readMetaMap(dir string) map[string]any {
 		return nil
 	}
 	return m
+}
+
+// manualLaneInConfigMeta 从 config.meta.json 的 failover 计划识别手动选择页签(520 fallback)。
+func manualLaneInConfigMeta(dir, tag string) bool {
+	meta := readMetaMap(dir)
+	if meta == nil {
+		return false
+	}
+	raw, ok := meta["failover"]
+	if !ok || raw == nil {
+		return false
+	}
+	plan, err := failover.ParsePlan(raw)
+	if err != nil {
+		return false
+	}
+	return failover.ManualLaneInPlan(plan, tag)
+}
+
+// manualLaneInGroups 从节点组存储(规范化后的 groups)里识别 manual:true 的故障转移页签:
+// core 给手动页签生成的内部 selector tag 是 __fo:<groupID>:<laneID>。
+func manualLaneInGroups(groups []any, tag string) bool {
+	for _, item := range groups {
+		g, _ := item.(map[string]any)
+		if g == nil {
+			continue
+		}
+		if derived, _ := g["derived"].(bool); derived {
+			continue
+		}
+		id, _ := g["id"].(string)
+		if id == "" {
+			continue
+		}
+		lanes, _ := g["lanes"].([]any)
+		for _, li := range lanes {
+			l, _ := li.(map[string]any)
+			if l == nil {
+				continue
+			}
+			if manual, _ := l["manual"].(bool); !manual {
+				continue
+			}
+			laneID, _ := l["id"].(string)
+			if laneID != "" && "__fo:"+id+":"+laneID == tag {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // mergedFirstLayer 组装写进新元数据的 firstLayer:

@@ -2,15 +2,19 @@ package profile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/bandwidth"
 	"github.com/timeflysoon/Open-Box/backend/internal/clientapp"
 	"github.com/timeflysoon/Open-Box/backend/internal/core"
 	"github.com/timeflysoon/Open-Box/backend/internal/scoreweights"
+	"github.com/timeflysoon/Open-Box/backend/internal/secretseal"
 	"github.com/timeflysoon/Open-Box/backend/internal/shareservers"
 	"github.com/timeflysoon/Open-Box/backend/internal/store"
 	"github.com/timeflysoon/Open-Box/backend/internal/sub"
@@ -36,12 +40,13 @@ type Core interface {
 
 // Service 读写档案。
 type Service struct {
-	st   *store.Store
+	st   store.Backend
 	core Core // 可为 nil
 	log  *slog.Logger
 
 	nameGuard    func(ctx context.Context, next map[string]any) error
 	reservedFunc func(ctx context.Context) ([]string, error)
+	serverSealer *secretseal.Sealer
 }
 
 // SetNameGuard 设置保存前的出站名冲突检查。为空时不检查(测试/没有订阅服务的场景)。
@@ -65,12 +70,19 @@ func (s *Service) reservedFor(ctx context.Context) []string {
 	return ns
 }
 
+// ReservedNames 返回当前保留名快照(备份导入开事务前取用,事务内不再回读存储)。
+func (s *Service) ReservedNames(ctx context.Context) []string { return s.reservedFor(ctx) }
+
 // New 创建服务。c 可以为 nil(核心不可用时,旧路由迁移被跳过,默认节点组接口返回 ErrCoreUnavailable)。
 func New(st *store.Store, c Core, log *slog.Logger) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Service{st: st, core: c, log: log}
+	svc := &Service{st: st, core: c, log: log}
+	if st != nil {
+		svc.serverSealer = secretseal.New(filepath.Join(st.Dir(), serverSealFileName))
+	}
+	return svc
 }
 
 // legacyRoutingKeys 是改版前路由里的老字段,出现任何一个就需要走迁移。
@@ -146,6 +158,7 @@ func effective(stored map[string]any) map[string]any {
 	}
 	eff := Merge(d, stored)
 	normalizePolicyDefaults(eff)
+	normalizeUnlockPolicyFields(eff)
 	renameCustomURL(eff)
 	dropRemovedKeys(eff)
 	return eff
@@ -213,10 +226,144 @@ func (s *Service) fixLegacyTestURL(eff map[string]any) bool {
 	return changed
 }
 
+// legacyDefaultsRepairKey 是「把 main 旧版自动写进档案的可选默认值清回 511 形态」的一次性标记。
+const legacyDefaultsRepairKey = "openbox/repair/profile-defaults-511-20261221"
+
+// repairLegacyDefaults 清掉旧 main 自动落盘、而 511 未设置时不存在的可选默认值:
+// 只处理与旧 main 自动默认完全一致的形态,用户显式设置的非默认值保留。
+func (s *Service) repairLegacyDefaults() {
+	if _, done, err := s.st.SettingRaw(legacyDefaultsRepairKey); err != nil || done {
+		return
+	}
+	stored := map[string]any{}
+	if err := s.loadProfileInto(&stored); err != nil {
+		return
+	}
+	if !repairLegacyProfileDefaults(Clone(stored).(map[string]any)) {
+		if err := s.st.PutSettingRaw(legacyDefaultsRepairKey, "1"); err != nil {
+			s.log.Warn("写入旧版档案默认值修复标记失败,稍后重试", "err", err)
+		}
+		return
+	}
+	if err := s.updateProfileStorage(&stored, func() error {
+		repairLegacyProfileDefaults(stored)
+		return nil
+	}); err != nil {
+		s.log.Warn("清理旧版档案默认值失败,稍后重试", "err", err)
+		return
+	}
+	if err := s.st.PutSettingRaw(legacyDefaultsRepairKey, "1"); err != nil {
+		s.log.Warn("写入旧版档案默认值修复标记失败,稍后重试", "err", err)
+	}
+}
+
+// repairLegacyProfileDefaults 是 repairLegacyDefaults 的纯函数部分,返回是否改动。
+func repairLegacyProfileDefaults(stored map[string]any) bool {
+	changed := false
+	if bw, ok := stored["bandwidth"].(map[string]any); ok {
+		unit, _ := bw["intervalUnit"].(string)
+		if unit == "hours" && numberEquals(bw["startHour"], 4) {
+			delete(bw, "intervalUnit")
+			delete(bw, "startHour")
+			changed = true
+		}
+	}
+	dns, _ := stored["dns"].(map[string]any)
+	if dns == nil {
+		return changed
+	}
+	if v, has := dns["fakeIpRange"]; has {
+		if s, ok := v.(string); ok && s == "" {
+			delete(dns, "fakeIpRange")
+			changed = true
+		}
+	}
+	if fif, ok := dns["fakeIpFilter"].(map[string]any); ok {
+		if raw, has := fif["entriesByMode"]; has {
+			if modes, ok := raw.(map[string]any); ok && emptyEntriesByMode(modes) {
+				delete(fif, "entriesByMode")
+				changed = true
+			}
+		}
+	}
+	if rw, ok := dns["rewrite"].(map[string]any); ok && isLegacyEmptyRewrite(rw) {
+		dns["rewrite"] = defaultDNSRewriteValue()
+		changed = true
+	}
+	if updates, ok := stored["updates"].(map[string]any); ok {
+		if obj, ok := updates["openbox"].(map[string]any); ok {
+			if ch, ok := obj["channel"].(string); ok && ch == "auto" {
+				delete(obj, "channel")
+				changed = true
+			}
+			if numberEquals(obj["days"], 1) {
+				delete(obj, "days")
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func numberEquals(v any, want float64) bool {
+	switch n := v.(type) {
+	case float64:
+		return n == want
+	case float32:
+		return float64(n) == want
+	case int:
+		return float64(n) == want
+	case int64:
+		return float64(n) == want
+	case json.Number:
+		f, err := n.Float64()
+		return err == nil && f == want
+	}
+	return false
+}
+
+func emptyEntriesByMode(modes map[string]any) bool {
+	for _, k := range []string{"blacklist", "whitelist", "rule"} {
+		v, has := modes[k]
+		if !has || v == nil {
+			continue
+		}
+		list, ok := v.([]any)
+		if !ok || len(list) > 0 {
+			return false
+		}
+	}
+	// 未知模式也必须有内容才算不空;空 map 也算旧默认形态。
+	return true
+}
+
+func isLegacyEmptyRewrite(rw map[string]any) bool {
+	enabled, hasEnabled := rw["enabled"].(bool)
+	if !hasEnabled || enabled {
+		return false
+	}
+	if init, has := rw["initialized"]; has && !numberEquals(init, 0) {
+		return false
+	}
+	if rules, has := rw["rules"]; has {
+		list, ok := rules.([]any)
+		if !ok || len(list) > 0 {
+			return false
+		}
+	}
+	for k := range rw {
+		if k != "enabled" && k != "initialized" && k != "rules" {
+			return false
+		}
+	}
+	return true
+}
+
 // Get 返回完整档案。读到旧版分流 / 旧版测速默认值时迁移并写回。
 func (s *Service) Get(ctx context.Context) (map[string]any, error) {
+	s.repairLegacyDefaults()
 	stored := map[string]any{}
-	if _, err := s.st.Load(storeName, &stored); err != nil {
+	if err := s.loadProfileInto(&stored); err != nil {
 		return nil, fmt.Errorf("读取档案失败: %w", err)
 	}
 	eff := effective(stored)
@@ -230,10 +377,71 @@ func (s *Service) Get(ctx context.Context) (map[string]any, error) {
 
 // Patch 把 patch 深度合并进档案并保存,返回合并后的完整档案。
 // 校验失败返回 *ValidationError,不改动已保存的内容。
+// normalizeUnlockPolicyFields 对齐上游 v0.1.514 的档案规整:
+//   - unlockFilter 小写/去空白/去重并按能力项升序保存;
+//   - unlockFilterMode 为缺省 and 时删掉该键(or 保留)。
+func normalizeUnlockPolicyFields(eff map[string]any) {
+	routing, _ := eff["routing"].(map[string]any)
+	if routing == nil {
+		return
+	}
+	list, _ := routing["policies"].([]any)
+	for _, item := range list {
+		p, _ := item.(map[string]any)
+		if p == nil {
+			continue
+		}
+		if raw, has := p["unlockFilter"]; has {
+			if arr, ok := raw.([]any); ok {
+				ids := make([]string, 0, len(arr))
+				seen := map[string]bool{}
+				valid := true
+				for _, x := range arr {
+					str, ok := x.(string)
+					if !ok {
+						valid = false
+						break
+					}
+					id := strings.ToLower(strings.TrimSpace(str))
+					if !unlockPlatformIDs[id] {
+						valid = false
+						break
+					}
+					if !seen[id] {
+						seen[id] = true
+						ids = append(ids, id)
+					}
+				}
+				if valid {
+					sort.Strings(ids)
+					out := make([]any, len(ids))
+					for i, id := range ids {
+						out[i] = id
+					}
+					p["unlockFilter"] = out
+				}
+			}
+		}
+		if rawMode, has := p["unlockFilterMode"]; has {
+			mode, ok := rawMode.(string)
+			if !ok {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(mode)) {
+			case "and":
+				delete(p, "unlockFilterMode")
+			case "or":
+				p["unlockFilterMode"] = "or"
+			}
+		}
+	}
+}
+
 func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]any, error) {
+	s.repairLegacyDefaults()
 	var result map[string]any
 	stored := map[string]any{}
-	err := s.st.Update(storeName, &stored, func() error {
+	err := s.updateProfileStorage(&stored, func() error {
 		cur := effective(stored)
 		s.migrate(ctx, cur)
 		// 旧版 https 默认值改回上游现用的 HTTP 默认;用户这次显式写了测速地址就不动它。
@@ -246,6 +454,12 @@ func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]a
 		if err := checkLegacyPatch(clean); err != nil {
 			return &ValidationError{Msg: err.Error()}
 		}
+		if err := checkDNSRawEnums(clean); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		if err := checkCustomPolicyPatch(clean); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
 		if err := normalizeClientApp(cur, clean); err != nil {
 			return &ValidationError{Msg: err.Error()}
 		}
@@ -255,6 +469,7 @@ func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]a
 		if err := normalizeNodeScoreWeights(clean); err != nil {
 			return &ValidationError{Msg: err.Error()}
 		}
+		resolveServerPlaceholders(cur, clean)
 		if err := normalizeServers(clean); err != nil {
 			return &ValidationError{Msg: err.Error()}
 		}
@@ -280,6 +495,20 @@ func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]a
 				}
 			}
 		}
+		// autoRestart 显式传 null（整对象或 enabled/hour/days）上游按类型错误拒绝，不当作删键。
+		if v, ok := patch["autoRestart"]; ok {
+			if v == nil {
+				next["autoRestart"] = nil
+			} else if pm, ok := v.(map[string]any); ok {
+				if nm, ok := next["autoRestart"].(map[string]any); ok {
+					for _, k := range []string{"enabled", "hour", "days"} {
+						if pv, has := pm[k]; has && pv == nil {
+							nm[k] = nil
+						}
+					}
+				}
+			}
+		}
 		if sm, ok := next["serverInfo"].(map[string]any); ok && patch["serverInfo"] != nil {
 			for _, k := range []string{"name", "icon", "iconSvg", "region"} {
 				if _, has := sm[k]; !has {
@@ -294,7 +523,11 @@ func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]a
 		if err := CheckWithReserved(next, s.reservedFor(ctx)); err != nil {
 			return &ValidationError{Msg: err.Error()}
 		}
-		if s.nameGuard != nil && (patch["routing"] != nil || patch["chainProxies"] != nil) {
+		normalizeUnlockPolicyFields(next)
+		// 出站名冲突检查只跟着链式代理走(511):站点集叫成链式代理的名字 511 允许保存,
+		// 站点集撞节点组 / 兜底由上面的 CheckWithReserved 先拦;只在这次改了 chainProxies 时
+		// 才拿链式代理名去和节点、节点组、站点集(含兜底)比。
+		if s.nameGuard != nil && patch["chainProxies"] != nil {
 			if err := s.nameGuard(ctx, next); err != nil {
 				return &ValidationError{Msg: err.Error()}
 			}
@@ -317,7 +550,7 @@ var ErrServerNotFound = errors.New("档案里没有这台共享服务器")
 func (s *Service) UpdateServer(ctx context.Context, id string, change func(server map[string]any) error) (map[string]any, error) {
 	var out map[string]any
 	stored := map[string]any{}
-	err := s.st.Update(storeName, &stored, func() error {
+	err := s.updateProfileStorage(&stored, func() error {
 		cur := effective(stored)
 		s.migrate(ctx, cur)
 		list, _ := cur["servers"].([]any)
@@ -358,13 +591,54 @@ func (s *Service) UpdateServer(ctx context.Context, id string, change func(serve
 	return out, nil
 }
 
+// UpdateTargetOverrides 在存储锁里读出 routing.targetOverrides(深拷贝),交给 change 改,把返回的新列表按 Patch 的
+// 同一套校验写回(只换 targetOverrides,routing 其它部分不动)。change 返回错误就什么都不写。
+func (s *Service) UpdateTargetOverrides(ctx context.Context, change func(list []any) ([]any, error)) ([]any, error) {
+	var out []any
+	stored := map[string]any{}
+	err := s.updateProfileStorage(&stored, func() error {
+		cur := effective(stored)
+		s.migrate(ctx, cur)
+		routing, _ := cur["routing"].(map[string]any)
+		raw := routing["targetOverrides"]
+		if raw == nil {
+			raw = []any{}
+		}
+		list, _ := raw.([]any)
+		if list == nil {
+			list = []any{}
+		}
+		next, err := change(Clone(list).([]any))
+		if err != nil {
+			return err
+		}
+		if next == nil {
+			next = []any{}
+		}
+		clean := prepare(cur, map[string]any{"routing": map[string]any{"targetOverrides": next}})
+		merged := Merge(cur, clean)
+		s.migrate(ctx, merged)
+		if err := CheckWithReserved(merged, s.reservedFor(ctx)); err != nil {
+			return &ValidationError{Msg: err.Error()}
+		}
+		stored = merged
+		r, _ := merged["routing"].(map[string]any)
+		out, _ = r["targetOverrides"].([]any)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // UpdatePolicies 在存储锁里读出 routing.policies(深拷贝),交给 change 改,把返回的新列表按 Patch 的同一套校验写回
 // (只换 policies,routing 其它部分不动)。change 返回错误就什么都不写;写回的内容不合格回 *ValidationError、不落盘。
 // 返回写回后的 policies。读、改、写在同一把锁里,不会和别处对档案的保存互相覆盖。
 func (s *Service) UpdatePolicies(ctx context.Context, change func(list []any) ([]any, error)) ([]any, error) {
 	var out []any
 	stored := map[string]any{}
-	err := s.st.Update(storeName, &stored, func() error {
+	err := s.updateProfileStorage(&stored, func() error {
 		cur := effective(stored)
 		s.migrate(ctx, cur)
 		routing, _ := cur["routing"].(map[string]any)
@@ -415,6 +689,63 @@ func normalizeClientApp(cur, clean map[string]any) error {
 	return nil
 }
 
+// resolveServerPlaceholders 把面板提交的脱敏占位(hasPassword/passwordMask/clearPassword 等)
+// 按档案里已有的服务器还原成真实凭据或清空标记,避免脱敏后的档案写回把密码冲掉。
+func resolveServerPlaceholders(cur, clean map[string]any) {
+	raw, ok := clean["servers"].([]any)
+	if !ok {
+		return
+	}
+	oldByID := map[string]map[string]any{}
+	if oldList, ok := cur["servers"].([]any); ok {
+		for _, e := range oldList {
+			if m, ok := e.(map[string]any); ok {
+				if id, _ := m["id"].(string); id != "" {
+					oldByID[id] = m
+				}
+			}
+		}
+	}
+	for _, e := range raw {
+		m, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := m["id"].(string)
+		old := oldByID[id]
+		// 客户端不能自带 sealed 字段,只允许沿用旧档案里的本机封存密文。
+		delete(m, "passwordSealed")
+		delete(m, "obfsSealed")
+		_, hasPlainPw := m["password"]
+		if truthyAny(m["clearPassword"]) {
+			delete(m, "password")
+		} else if !hasPlainPw && truthyAny(m["hasPassword"]) && old != nil {
+			if pw, ok := old["password"].(string); ok && pw != "" {
+				m["password"] = pw
+			} else if sealed, ok := old["passwordSealed"].(string); ok && sealed != "" {
+				m["passwordSealed"] = sealed
+			}
+		}
+		if truthyAny(m["clearObfs"]) {
+			delete(m, "obfs")
+		} else if _, hasPlainObfs := m["obfs"]; !hasPlainObfs && truthyAny(m["hasObfs"]) && old != nil {
+			if ob, ok := old["obfs"].(string); ok && ob != "" {
+				m["obfs"] = ob
+			} else if sealed, ok := old["obfsSealed"].(string); ok && sealed != "" {
+				m["obfsSealed"] = sealed
+			}
+		}
+		for _, k := range []string{"hasPassword", "passwordMask", "clearPassword", "hasObfs", "obfsMask", "clearObfs"} {
+			delete(m, k)
+		}
+	}
+}
+
+func truthyAny(v any) bool {
+	b, ok := v.(bool)
+	return ok && b
+}
+
 // normalizeServers 校验并规整补丁里的 servers(共享网络的服务器,规则见 shareservers.Normalize)。
 // 只在补丁带了 servers 时做:档案里已有的旧数据不会拦住不相关的保存。servers 是整份数组,合并时整体替换。
 func normalizeServers(clean map[string]any) error {
@@ -443,6 +774,9 @@ func prepare(cur, patch map[string]any) map[string]any {
 	}
 	if list, ok := out["chainProxies"].([]any); ok {
 		out["chainProxies"] = keepChainSummaries(cur, list)
+	}
+	if dns, ok := out["dns"].(map[string]any); ok {
+		out["dns"] = normalizeDNSUpstreamPatch(dns)
 	}
 	return out
 }
@@ -596,17 +930,27 @@ func normalizeBandwidth(clean map[string]any) error {
 	if err != nil {
 		return err
 	}
+	raw, _ := v.(map[string]any)
 	out := map[string]any{
 		"intervalHours": float64(norm.IntervalHours),
-		"intervalUnit":  norm.IntervalUnit,
 		"maxDownloadMB": float64(norm.MaxDownloadMB),
-		"startHour":     float64(norm.StartHour),
+	}
+	// 511:intervalUnit / startHour 只有补丁里显式写了才落盘(默认值不反向写回);
+	// 已有显式值时 merge 会保留。
+	if _, has := raw["intervalUnit"]; has {
+		out["intervalUnit"] = norm.IntervalUnit
+	}
+	if _, has := raw["startHour"]; has {
+		out["startHour"] = float64(norm.StartHour)
 	}
 	// 上游 v0.1.493 的测速站点:有才写,没写就不落盘(保持老档案形态,也让「没设过」可区分)
 	if norm.Endpoint != "" {
 		out["endpoint"] = norm.Endpoint
 	}
-	if norm.CustomURL != "" {
+	// 显式传 customUrl（包括空串）时要落盘：从自定义切回内置站点时面板会带 "" 清空旧地址。
+	if _, has := raw["customUrl"]; has {
+		out["customUrl"] = norm.CustomURL
+	} else if norm.CustomURL != "" {
 		out["customUrl"] = norm.CustomURL
 	}
 	clean["bandwidth"] = out

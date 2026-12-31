@@ -244,25 +244,25 @@ func TestEmitLoadBalanceVectors(t *testing.T) {
 	lb := func(url, interval, exp, bw string, m ...string) string {
 		return lbOb("L", url, interval, exp, bw, m...)
 	}
-	checkEmit(t, g(``), nd("A", "B"), `{}`, er{outs: all(lb(emitURL, "120s", "", "", "A", "B")), public: pub("L")})
+	checkEmit(t, g(``), nd("A", "B"), `{}`, er{outs: all(lb(emitURL, "300s", "", "", "A", "B")), public: pub("L")})
 	checkEmit(t, g(`,"interval":"30s","testUrl":"http://own/","expectedStatus":"204"`), nd("A", "B"), `{"testUrl":"http://t/"}`,
 		er{outs: all(lb("http://own/", "30s", "204", "", "A", "B")), public: pub("L")})
 	checkEmit(t, g(``), nd("A", "B"), `{"testUrl":"http://t/","expectedStatus":"200-299"}`,
-		er{outs: all(lb("http://t/", "120s", "200-299", "", "A", "B")), public: pub("L")})
-	checkEmit(t, g(`,"bandwidth":true`), nd("A", "B"), `{}`, er{outs: all(lb(emitURL, "120s", "", "1", "A", "B")), public: pub("L")})
-	checkEmit(t, g(`,"bandwidth":true`), nd("A", "B"), `{"disableBandwidth":true}`, er{outs: all(lb(emitURL, "120s", "", "", "A", "B")), public: pub("L")})
+		er{outs: all(lb("http://t/", "300s", "200-299", "", "A", "B")), public: pub("L")})
+	checkEmit(t, g(`,"bandwidth":true`), nd("A", "B"), `{}`, er{outs: all(lb(emitURL, "300s", "", "1", "A", "B")), public: pub("L")})
+	checkEmit(t, g(`,"bandwidth":true`), nd("A", "B"), `{"disableBandwidth":true}`, er{outs: all(lb(emitURL, "300s", "", "", "A", "B")), public: pub("L")})
 	// 只收真实节点:组、内置出站、不存在的名字、自己都不写;链式节点是真实节点
 	checkEmit(t, `[{"id":"s","name":"S","members":["A"]},{"id":"l","name":"L","type":"loadbalance","members":["S","直连","拒绝","L","Z","R","A","A"]}]`,
 		`[{"tag":"A"},{"tag":"R","chain":true}]`, `{}`,
-		er{outs: all(selOb("S", "A"), lb(emitURL, "120s", "", "", "R", "A")), public: pub("S", "L")})
+		er{outs: all(selOb("S", "A"), lb(emitURL, "300s", "", "", "R", "A")), public: pub("S", "L")})
 	// 空成员:照写空数组,不挂占位
 	checkEmit(t, `[{"id":"l","name":"L","type":"loadbalance"}]`, nd("A"), `{}`,
-		er{outs: all(`{"type":"loadbalance","tag":"L","outbounds":[],"url":"` + emitURL + `","interval":"120s"}`), public: pub("L")})
+		er{outs: all(`{"type":"loadbalance","tag":"L","outbounds":[],"url":"` + emitURL + `","interval":"300s"}`), public: pub("L")})
 	checkEmit(t, `[{"id":"l","name":"L","type":"loadbalance","members":["S"]},{"id":"s","name":"S","members":["A"]}]`, nd("A"), `{}`,
-		er{outs: all(`{"type":"loadbalance","tag":"L","outbounds":[],"url":"`+emitURL+`","interval":"120s"}`, selOb("S", "A")), public: pub("L", "S")})
-	// 动态:全部非链式节点
+		er{outs: all(`{"type":"loadbalance","tag":"L","outbounds":[],"url":"`+emitURL+`","interval":"300s"}`, selOb("S", "A")), public: pub("L", "S")})
+	// 动态:全部节点(511 实测:动态组含链式代理,除非链式上游绕回这个组)
 	checkEmit(t, `[{"id":"l","name":"L","type":"loadbalance","mode":"dynamic"}]`, `[{"tag":"A"},{"tag":"R","chain":true},{"tag":"B"}]`, `{}`,
-		er{outs: all(lb(emitURL, "120s", "", "", "A", "B")), public: pub("L")})
+		er{outs: all(lb(emitURL, "300s", "", "", "A", "R", "B")), public: pub("L")})
 	// 数量上限 64
 	many := func(n int) string {
 		tags := make([]string, n)
@@ -325,25 +325,26 @@ func TestEmitDynamicVectors(t *testing.T) {
 			checkEmit(t, dyn(extra), nodes, `{}`, w)
 		})
 	}
-	run("没有关键词:全部非链式节点,显式成员被忽略", ``, "HK-01", "US-01", "香港 IPLC 02", "node5", "JP-us-x")
-	run("or 短码 hk(国旗折成 hk)", `,"keywords":["hk"]`, "HK-01", "node5")
-	run("or 中文子串", `,"keywords":["香港"]`, "HK-01", "香港 IPLC 02")
-	run("or 多个关键词任一命中", `,"keywords":["香港","美国"]`, "HK-01", "US-01", "香港 IPLC 02")
-	run("or 多个关键词同时命中同一节点不重复", `,"keywords":["香港","hk"]`, "HK-01", "香港 IPLC 02", "node5")
+	// 511 实测:动态组(含关键词)把链式节点也当候选(Chain-HK 在 nodes 里排第 4)
+	run("没有关键词:全部节点含链式,显式成员被忽略", ``, "HK-01", "US-01", "香港 IPLC 02", "Chain-HK", "node5", "JP-us-x")
+	run("or 短码 hk(国旗折成 hk)", `,"keywords":["hk"]`, "HK-01", "Chain-HK", "node5")
+	run("or 中文子串", `,"keywords":["香港"]`, "HK-01", "香港 IPLC 02", "Chain-HK")
+	run("or 多个关键词任一命中", `,"keywords":["香港","美国"]`, "HK-01", "US-01", "香港 IPLC 02", "Chain-HK")
+	run("or 多个关键词同时命中同一节点不重复", `,"keywords":["香港","hk"]`, "HK-01", "香港 IPLC 02", "Chain-HK", "node5")
 	run("短码 us 不命中 JP-us-x 之外的字母相邻", `,"keywords":["us"]`, "US-01", "JP-us-x")
 	run("关键词大写", `,"keywords":["HK-01"]`, "HK-01")
-	run("国旗关键词", `,"keywords":["\ud83c\udded\ud83c\uddf0"]`, "HK-01", "node5")
+	run("国旗关键词", `,"keywords":["\ud83c\udded\ud83c\uddf0"]`, "HK-01", "Chain-HK", "node5")
 	run("子串 hong kong", `,"keywords":["hong kong"]`, "node5")
 	run("and 全部命中", `,"keywordMode":"and","keywords":["香港","01"]`, "HK-01")
 	run("and 有一个不命中就整体不命中", `,"keywordMode":"and","keywords":["香港","美国"]`)
-	run("and 单个关键词", `,"keywordMode":"and","keywords":["hk"]`, "HK-01", "node5")
+	run("and 单个关键词", `,"keywordMode":"and","keywords":["hk"]`, "HK-01", "Chain-HK", "node5")
 	run("or 没有任何命中挂占位", `,"keywords":["zzz"]`)
-	run("keywordMode 不是 and 都是 or", `,"keywordMode":"AND","keywords":["香港","美国"]`, "HK-01", "US-01", "香港 IPLC 02")
+	run("keywordMode 不是 and 都是 or", `,"keywordMode":"AND","keywords":["香港","美国"]`, "HK-01", "US-01", "香港 IPLC 02", "Chain-HK")
 	// 匹配文本是「地区名 空格 tag」:短码 us 要靠这个空格才和前面的地区名隔开
 	mixed := `[{"tag":"us","regionName":"a"},{"tag":"c1","chain":1},{"tag":"c2","chain":"yes"},{"tag":"n3","chain":0},{"tag":"n4","chain":""},{"tag":"n5","chain":null},{"tag":"n6","chain":false}]`
 	checkEmit(t, `[{"id":"d","name":"D","mode":"dynamic","keywords":["us"]}]`, mixed, `{}`, er{outs: all(selOb("D", "us")), public: pub("D")})
-	// chain 按 JS 真值判断:1 / "yes" 算链式(动态组不收),0 / "" / null / false 不算
-	checkEmit(t, `[{"id":"d","name":"D","mode":"dynamic"}]`, mixed, `{}`, er{outs: all(selOb("D", "us", "n3", "n4", "n5", "n6")), public: pub("D")})
+	// 511 实测:动态组把链式节点也收进来(chain 真假不再决定收不收)
+	checkEmit(t, `[{"id":"d","name":"D","mode":"dynamic"}]`, mixed, `{}`, er{outs: all(selOb("D", "us", "c1", "c2", "n3", "n4", "n5", "n6")), public: pub("D")})
 	// allNodes 兼容写法
 	checkEmit(t, `[{"id":"d","name":"D","allNodes":true}]`, nd("A", "B"), `{}`, er{outs: all(selOb("D", "A", "B")), public: pub("D")})
 	// 动态 urltest 同样
@@ -351,7 +352,7 @@ func TestEmitDynamicVectors(t *testing.T) {
 		er{outs: all(utOb("D", emitURL, "300s", "100", "12h", "", "", "A", "ab")), public: pub("D")})
 	// 静态组可以引用动态组,也能点名链式节点
 	checkEmit(t, `[{"id":"d","name":"D","mode":"dynamic"},{"id":"s","name":"S","members":["D","R"]}]`, `[{"tag":"A"},{"tag":"R","chain":true}]`, `{}`,
-		er{outs: all(selOb("D", "A"), selOb("S", "D", "R")), public: pub("D", "S")})
+		er{outs: all(selOb("D", "A", "R"), selOb("S", "D", "R")), public: pub("D", "S")})
 }
 
 func TestEmitCycleVectors(t *testing.T) {
@@ -382,7 +383,7 @@ func TestEmitCycleVectors(t *testing.T) {
 		er{outs: all(selOb("D", "A"), selOb("S", "D")), public: pub("D", "S")})
 	// 故障转移 / 负载均衡不依赖别的组:引用它们的组不会被连累
 	checkEmit(t, `[{"id":"s","name":"S","members":["F","L"]},{"id":"f","name":"F","type":"failover","lanes":[{"id":"l","members":["A"]}]},{"id":"l","name":"L","type":"loadbalance","members":["S"]}]`, nd("A"), `{}`,
-		er{outs: all(selOb("S", "F", "L"), foSel("F", "A", "A", "拒绝"), `{"type":"loadbalance","tag":"L","outbounds":[],"url":"`+emitURL+`","interval":"120s"}`),
+		er{outs: all(selOb("S", "F", "L"), foSel("F", "A", "A", "拒绝"), `{"type":"loadbalance","tag":"L","outbounds":[],"url":"`+emitURL+`","interval":"300s"}`),
 			public:   pub("S", "F", "L"),
 			failover: []string{`{"id":"f","tag":"F","lanes":[{"id":"l","name":"","icon":"","index":0,"members":["A"],"valid":["A"],"mode":"single","ref":"A","subTag":null}],"rejectTag":"拒绝","settings":` + foSettings("300s", 300000, "100", emitURL, "", "5000", "2", "true", "60000") + `}`}})
 	// 停用的普通组不进 dropped

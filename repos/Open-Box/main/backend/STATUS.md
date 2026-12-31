@@ -1123,3 +1123,57 @@ Backend 工作流(`.github/workflows/backend.yml`)是 main 上唯一的自动验
 - 真机：`.6` md5 `34faf604f0f3fe0b5a4d8559623dea6b` + 新 dist，与 `.5` 快速轮点（zh-CN，sing-box/mihomo 各 8 连点）均只发 1 次 penetration + 1 次 capability + 1 次 terminal-test，最终「已推算/访问成功」、无残留 loading/toast；三语/双内核 DOM 属性一致；空载 VmRSS `.6` 34.5MB / `.5` 59.7MB。具体数字与切内核后首次规则查询冷缓存说明见文档。
 - 校验：`npm run type-check`、`npm run build`、`verify-i18n.py` 通过；后端相关包 `go test`、`go vet`、`gofmt` 通过（本机 nsprobe 既有 Windows 文本断言用 `-skip TestRunFailures`）；两机最终 sing-box running、pending=false，`.5` 无持久改动。
 - 推送：`efc77c9d` 的 Backend CI run `52592903410`（Test / Build (amd64) / Build (arm64)）全 success。
+
+## 2026-12-30 连接与日志页签控件对齐 526（前端）
+
+- 预检与结果：新增 `backend/docs/RECONCILE-526-CONNECTIONS-LOGS-STATIC.md`（15 行 462/main/526 预检表 + 改动 + 真机证据）。连接页签（不分组/按终端/按目标、7 项排序、格式化查询、连接设置、隐藏连接、暂停/删除图标）与日志页签（分组、等级筛选、格式化查询、日志设置、下载、暂停）静态与真机均与 526 一致；修复日志清空：`store/logs.ts` 新增 `clearLogs`（取消 `sliceLogs` 节流、清空缓冲并把序号归 1）、`initLogs` 取消旧节流并重置；`LogsCtrl.tsx` 清空按钮改调 `clearLogs` 并在卸载时取消搜索防抖；`store/logs.ts` 补 526 同款 Classical provider 提示过滤（不入库、不占序号）。
+- 真机：`.6` 部署新 dist（`ConnectionsPage-ClkpU6zN.js`，面板 v1.1.579），`.5`/`.6` × sing-box/mihomo × zh-CN/zh-TW/en-US 共 12 组通过；排序/隐藏/暂停/删除、日志级别 8/5 项、设置/布局/接收等级、下载序号、暂停冻结与恢复跳号、清空后 0 条且新序号从 1 开始均一致（12 组全过）；两机最终 sing-box running、pending=false，`.5` 无持久改动，`.6` 设置恢复基线并删除临时 dist 备份。
+- 校验：`npm run type-check`、`npm run build`（635 `.gz`）、`verify-i18n.py --upstream E:/tmp/up526-i18n`（2793/2793/2793）、`git diff --check` 通过；正则正反例 Node 校验通过。连接设置弹窗初始焦点沿用 main 通用 `DialogWrapper` 焦点管理（526 留在 body），属既有通用弹窗差异，未改。
+- 推送：`b2481626` 的 Backend CI run `52647458473`（Test / Build (amd64) / Build (arm64)）全 success。
+
+## 2026-12-30 代理页签（策略/节点/订阅）控件对齐 526（前端）
+
+- 预检与结果：新增 `backend/docs/RECONCILE-526-PROXY-CONTROLS-STATIC.md`（13 行预检表 + 改动 + 真机证据）。三页签节点端口（例外 E）、策略设置、展开/折叠（所有卡片）、测速与订阅刷新图标逐项静态/真机对照；修复 3 处行为 + 1 处静态细节：`ProxiesCtrl.tsx` 订阅刷新后 `fetchProxies({force:true})`、全局折叠按钮订阅空态 `disabled`、订阅页节点端口移至刷新图标前（宽/窄屏）、`PolicyDisplayOrder.vue` 保存失败通知显式 key `policy-display-order-save`。
+- 真机：`.6` 部署新 dist（`ProxiesPage-tZJObiCK.js`），`.5/.6` × sing-box/mihomo × 三语共 12 组 + 空态 4 组通过；顶栏/设置/折叠/测速/刷新/节点端口抽屉均与 526 对齐（仅自研节点端口按 E 保留），见文档。
+- 校验：`npm run type-check`、`npm run build`（635 `.gz`）、`verify-i18n.py --upstream E:/tmp/up526-i18n`（2793/2793/2793）、`git diff --check` / `check-eol.sh` 通过；两机恢复 sing-box running、pending=false，存储与基线 diff=0，`.6` 临时 dist 备份已清理。
+- 推送：待提交后补记 CI run。
+- 推送：`df259304` 的 Backend CI run `52671890993`（Test / Build (amd64) / Build (arm64)）全 success。
+
+## 2026-12-30 概览页五项对齐 526（前端+后端）
+
+- 预检与结果：新增 `backend/docs/RECONCILE-526-OVERVIEW-STATIC.md`（10 行预检表 + 改动 + 真机证据）。硬件负载、网络状态、终端设备/出站节点/访问目标计数静态与真机均与 526 一致；修复前端 3 文件：`DailyTrafficCard.vue` 三页签统一前 10 条＋可展开“其它（N 条）”、行 key 加 `row:` 前缀、`v-tab-content` 改绑月份容器；`TrafficDrillPanel.vue` 请求快照统一 `stale()` 并按维度保留响应缓存；`store/nodeScore.ts` 的 `loadNodeScores(true)` 支持并发强刷、按请求序号只采纳最后一次。真机另发现 `traffic/month` 与 526 不一致：`days` 未列整月零值日、日均分母与两位小数缺失；`internal/traffic/query.go` 改为列整月每个自然日，`avgDays` 为截至今天的当月天数（过去整月/未来 0），`avg` 四舍五入两位小数，并更新三处后端测试。
+- 真机：`.6` 部署自构建 dist（`OverviewPage-kSzkWpd8.js`）与新后端二进制（md5 `4bdcdb554bed842985c6075d714e9918`），`.5/.6` × sing-box/mihomo × zh-CN/zh-TW/en-US 12 组结构一致（仅例外 B/C 与动态数据）；硬件/网络控件、流量真实>10 行折叠、模拟 2/3/9 与 12 节点 key=`rest`、钻取延迟切维缓存、月视图 31 柱与跨月边界、节点评分 18 行七列与并发强刷均通过。两机最终 sing-box running、pending=false、zh-CN，`/api/storage` 与基线 diff=0，`.6` 临时备份清理。
+- 校验：`npm run type-check`、`npm run build`（635 `.gz`）、`verify-i18n.py --upstream E:/tmp/up526-i18n`（2793/2793/2793）、`go test ./cmd/openbox-backend ./internal/traffic ./internal/api/traffic`、`go vet ./...`、`git diff --check` 通过；改动文件 LF。全量 `go test ./...` 仅既有 Windows 平台相关 `internal/mihomo`、`internal/nsprobe` 失败。
+- 推送：`bcde9e53` 的 Backend CI run `52682117847`（Test / Build (amd64) / Build (arm64)）全 success。
+
+## 2026-12-30 取消例外 F：脚本与虚拟终端对齐 526（脚本+后端）
+
+- 预检：开工前交 7 行预检表（脚本/init、geodata、vterm、526↔462 差分），真机基线 .5/.6/.7 采集 a–e。结论记在本条，无新增 RECONCILE 文档。
+- Patch 1（`71fbc35d`）：`scripts/uninstall.sh` 删例外 F 的 `openbox-panel cleanup` 块，补回 `openbox_clear_wan_rules`（四处 md5 `b44342df024fca2a367fb70a31348da3`，新增 `backend/internal/system/scriptparity_test.go` 逐字校验）；`install.sh`/`update.sh`/`openwrt/initd/openbox`/`openwrt/initd/openbox-panel`/`openwrt/bin/open-box`/`debian/bin/openbox-ctl` 取 526 原文（回退 INSTALL_PARTIAL 置位时机+解包失败清理、TRUSTED_DIRECT_BROKEN 重置两处自研修复，commit message 已写明）；删 LuCI .apk 兼容（`luci-apk-compat.sh`、`package-manager-call`、`luci_apk_compat.go` 与 main.go 调用）；geodata 布局改到 `panel/server/resources/geodata`（`-geo-dir`、`pack`、`build-package.sh`、`test-runner.sh`、`geodatapack`、`release-backend.yml`、`commit.go` 的 replaceList 并给 `.new` 建父目录）。
+- Patch 2（`84464718`）：`system/vterm.go` 改内存态：固定名 openbox-probe / obprobe0 / obprobe1、先拆后建、空闲 10 分钟（`terminaltest.defaultIdleAfter`）、启动 `Sweep` 按名字清残留（main.go `sweepVTerm`，日志「已清理上次遗留的虚拟终端」）、退出不拆；删 VTermStore/状态文件/ownsNamespace/Recover/Guard、`cleanup` 子命令、`internal/cleanup`、factoryreset 保留名单里的 terminal-net；取址脚本 `/tmp/openbox-probe-dhcp.sh` 与虚拟终端同生命周期（Teardown 删）。
+- Patch 3（`147c565f`）：真机差分——.6 的 kernelDns 全字段、`chain:[]`；.5 当时 not-seen 是因为内核没在跑、dnsmasq 转发上游（dnsForward.forward=upstream），启动内核后 main 的 kernelDns 与 526 同形，唯一差异是 `chain:null`，改回 `[]` 并补断言；`internal/update/commit_test.go` 按 go1.26.0 gofmt 重排（CI 的 gofmt 用 go.mod 的 go 1.26.0，本地 go1.27.4 不报）。
+- 文档（`59f09f85`）：ALIGNMENT.md 删 F、H 补 openbox_clear_wan_rules 条；HANDOFF/README 改 A~E、G、H；compare-upstream-511.py 去例外 F 分支。
+- 真机（.5 新构建，v1.1.582 包/新二进制；.6=526，.7=462）：a 测试后 netns openbox-probe、obprobe0@ifN、/tmp 脚本（main 226B/700，526/462 293B/755）、nft 无 obprobe、netns 无进程；b 只 openbox.sqlite mtime 变、md5 不变，无 terminal-net 键；c kill -9 立即残留、20 秒内新进程启动 Sweep 清掉（526/462 同）；d 空闲拆除约 580–610 秒（30 秒粒度轮询变 0，526/462 约 595–600 秒）；e stop 293ms（526 330ms、462 500ms），stop 后残留、start 后清掉；f uninstall --purge 后 /opt/open-box 删掉、残留 netns/veth/脚本（526 同样无 cleanup 步骤），已恢复 .5；g 从 v1.1.581 旧根 geodata 布局用新 update.sh --mirror 升级 v1.1.582 成功，geoVersion 0683769f…、geoCounts 261/2041、geoDate 2026-12-30（旧根 /opt/open-box/geodata 残留，update.sh 不回退旧目录，新 -geo-dir 不指向它）。
+- 校验：`go build ./...`、`go vet ./...`、`go test ./internal/system ./internal/api/terminaltest ./cmd/openbox-backend ./internal/update ./packaging/... ./internal/kerneldns` 通过；gofmt（go1.26.0）干净；`sh -n` 脚本通过。
+- 已知差异（未改）：`/tmp/openbox-probe-dhcp.sh` 正文与权限是 main 自研（226B/700），526 为 293B/755（与 462 明文 DHCP_SCRIPT 一致）；update.sh 组件升级会调 `component-update verify`，main 的 componentupdate 只有 plan（此前就有，不是本轮引入）；geodata 发布仍是散 .srs + geodata.json，不是 526 的 geodata.tar.gz + manifest.json。
+- 推送：`59f09f85` 的 Backend CI run `52753165127` 在 gofmt 失败（commit_test 对齐）→ `147c565f` 修，run `52756056378`（Test / Build (amd64) / Build (arm64)）全 success。
+
+## 2026-12-30 遗留 4 项：component-update verify、dhcp 脚本、旧根 geodata 清理、geodata 格式预检
+
+- 预检表（4 项）先交后做。代码一个提交 `a9ba3e36`。
+- component-update verify（按 526 真机实测自构）：契约 `component-update <plan|verify> <manifest.json> <root> [arch] [expected]`，成功静默 rc0、失败 stderr+rc1。校验：清单解析/字段合法（组件名、资产名 `open-box-…-linux-<arch>-<kind>.tar.gz`、sha256 64hex、size≥0、files 哈希与路径、app 版本=清单版本、geo 40hex+两哈希）、arch/expected、`meta.json`（version/arch/geoVersion）、mihomo 预检（缺/无执行位/非 ELF → 安装包缺少可执行的 mihomo 内核）、逐组件（app/kernel/kernel-mihomo 按 files 比 sha256、bin/ 执行位与 ELF 头；geo 比 geodata/manifest.json 与 geodata.tar.gz）。plan 对齐 526：app 恒 download（原 main 文件一致时会回 reuse → update.sh `*) die "无法复用程序组件:app"`）、geo 按哈希 reuse、顺序 app/kernel/kernel-mihomo/geo、制表符。真机（.6，用 main 新二进制 `/tmp/cuv1/panel-main` 与 526 二进制对同一批 fixture）：17 个清单 + 15 个暂存目录变异逐条同输出同退出码；真 526 清单对 /opt/open-box 双方 rc0；plan 输出 `cmp` 相同。单测覆盖 正常/缺文件/哈希不符/架构不符/期望不符/meta 各字段/geo/ELF/执行位/清单不合法/plan 顺序/用法，并断言 verify 失败不改暂存目录。
+- dhcp 脚本：`vtermDHCPScript` 换成 462 `DHCP_SCRIPT` / 526 真机同款 293 字节脚本，udhcpc 写 0755；脚本自己 `ip addr flush/add` + `ip route replace default`，Go 解析 `LEASE ip=… mask=… router=… dns=…`（`parseUdhcpcLease`），udhcpc 路径不再由 Go 重配（dhcpcd/dhclient 不变）。真机：.5/.6 的 `/tmp/openbox-probe-dhcp.sh` sha256 都是 `e733d942…9e4e`、293B、`-rwxr-xr-x`；.5 在 sing-box 与 mihomo 下各做一次 fresh DHCP 都成功（reused:false，192.168.2.160/24，默认路由经 192.168.2.5，exit.ok=true；sing-box kernelDns seen=true）。
+- 旧根 geodata 清理：`geomigrate.go` 在启动时（sweepVTerm 之后）处理 `<root>/geodata`：版本 ≥ v1.1.583 才删（v1.1.582 的 `--rollback` 目标是旧布局 v1.1.581，526 update.sh 的 COMPONENTS 不含根 geodata，回滚后旧面板只能靠旧目录；v1.1.583 起 --rollback 目标 v1.1.582 已是新布局）；新目录须 geodata.json 可读且 .srs 数 ≥ counts 之和；旧目录 date 更新时先拷进新目录再删。真机 .5：meta v1.1.581 时放回旧目录重启 → 不删无日志；临时改 meta v1.1.583 重启 → 删除并记日志「已清理旧版残留的规则库目录」；已恢复 meta。
+- geodata 发布格式：只预检（见汇报），未改。
+- 校验：`go build ./...`、`go vet ./...`、`go test ./cmd/openbox-backend ./internal/system ./internal/api/terminaltest` 通过；gofmt(go1.26) 干净。
+- 推送：`5102a36c` 的 Backend CI run `52769974726`（Test / Build (amd64) / Build (arm64)）全 success。
+
+## 2026-12-31 geodata 发布/安装/缓存格式对齐 526（geodata.tar.gz + manifest.json）
+
+- 新增 `internal/geodata`：`Store`（OpenStore，按需解包到 `data/geo-cache`，逐成员 sha256 校验，临时目录+原子改名，`.version` 变化时把现有分类+本次要的一起重解，锁串行）；`BuildFromDir/BuildLayout` 产 526 布局（tar.gz 成员在根、排序、0644、uid/gid 0、mtime 0；gzip mtime 0）；`VerifyDir`；`SourceText`（`https://github.com/MetaCubeX/meta-rules-dat/tree/<ver>/geo`）。
+- 启动自愈（旧布局迁移兼容，不新增例外字母）：`georepair.go` 在 `cfg.Paths.Ensure()` 之后、`newApp` 之前；候选=暂存 `data/update/<ver>/panel/server/resources/geodata` 与旧根 `<root>/geodata`，按 date 取新（相同取暂存），临时目录→校验→改名，两源皆无则报错照常启动。`geomigrate.go` 删旧根要求版本 ≥ v1.1.583 + `VerifyDir` 通过 + journal healthy（`waitJournalThenRetireLegacyGeo` 最多等 90s）。
+- 读取点全部改走 Store：singbox rulefiles、mihomo rulesets/shape、kernelgen、kernelswitch、egresscountry、clientapp、clientbuild、update service（geo 读 manifest）。
+- 打包：`geodatapack` 产 526 布局；`build-package.sh`、`pack`（不再写 geodata.json，改 VerifyDir + 核 geodata-version）、`bundle-geodata.py`、`check-geodata.py`、`release-backend.yml`（逐成员核 sha256 + counts ≥1000/100）。
+- 真机 .5 实测：路径 1（v1.1.581 面板内更新 v1.1.583，from=staging，旧根已清）；路径 2（只有旧根，from=oldroot，`init.d start`→health 2s，VmHWM 44MB，旧根已清）。
+- 文档：ALIGNMENT.md 新增「非例外但属 main 独有的项」（mihomo 内核拆分、geodata 来源、旧布局自愈、待补差距 components.json / status.stage）。
+- 推送：`b5442767`（geodata 对齐）、`e81ddc59e`（修 release-backend.yml heredoc 缩进）。

@@ -18,7 +18,7 @@ type fakeSrc struct{ err error }
 
 func (f fakeSrc) Routing(context.Context) (policyentries.Routing, error) {
 	return policyentries.Routing{Policies: []policyentries.Policy{
-		{ID: "a", Name: "流媒体", Default: "美国", Enabled: true},
+		{ID: "a", Name: "流媒体", Default: "美国", Enabled: true, DomainSuffix: []string{"netflix.com"}},
 		{ID: "b", Name: "国内", Default: "direct", Enabled: true},
 	}}, f.err
 }
@@ -31,8 +31,9 @@ func (fakeSrc) ExpandPolicy(_ context.Context, p policyentries.Policy) ([]policy
 }
 
 type memStore struct {
-	list []any
-	err  error
+	list      []any
+	overrides []any
+	err       error
 }
 
 func (m *memStore) UpdatePolicies(_ context.Context, change func([]any) ([]any, error)) ([]any, error) {
@@ -44,6 +45,22 @@ func (m *memStore) UpdatePolicies(_ context.Context, change func([]any) ([]any, 
 		return nil, err
 	}
 	m.list = next
+	return next, nil
+}
+
+func (m *memStore) UpdateTargetOverrides(_ context.Context, change func([]any) ([]any, error)) ([]any, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	cur := m.overrides
+	if cur == nil {
+		cur = []any{}
+	}
+	next, err := change(profile.Clone(cur).([]any))
+	if err != nil {
+		return nil, err
+	}
+	m.overrides = next
 	return next, nil
 }
 

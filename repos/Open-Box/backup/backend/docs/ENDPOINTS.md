@@ -87,11 +87,26 @@
 |---|---|---|---|---|
 | GET | `/api/openbox/backup?subscriptions={x}&chainProxies={x}&clientRoutes={x}&servers={x}` | `fetchBackup` (api/openbox.ts) | OpenboxBackup | (opts: OpenboxBackupOptions) |
 
-实现约定(M5,导出部分):文件格式 `{format:"open-box-backup", version:1, exportedAt, openboxVersion, includes, profile, groups, subscriptions?, nodes?, panelSettings, backgroundImage}`;没勾的可选部分整个键不在文件里(档案的 `chainProxies` / `clientRoutes` / `servers`,以及 `subscriptions` / `nodes`),「没有这个键」表示导入时保持现状;`nodes` 是各订阅的节点摊平成一个数组、每项带 `subscription`(订阅 id);面板设置只含 `config/` 开头且名字不带 password 的键。没传的参数:`chainProxies` 按 1,其它按 0。实现约定(M5,导入部分):`POST /backup/import?subscriptions=replace|append`(不传 = `replace`,别的值 400),请求体是备份文件原样(上限 32 MiB,超出 413)。**先把整份文件全部校验一遍,任何一项不过就一个字都不写**:格式必须是 `open-box-backup`、`version` 是 ≥1 且不超过后端能读的版本(更新的文件 400 并提示升级后端)、必须有 `profile` 和 `groups`、有 `subscriptions` 就必须有 `nodes`(没有节点写 `[]`)、有 `nodes` 就必须有 `subscriptions`;档案走和 `PUT /profile` 同一套规整与校验;订阅 id 只能是 1–64 位字母数字 `_` `-` 且不重复、名称 / 来源 / 自动更新 / 节点 DNS / 改名规则按订阅接口同样的规则、节点必须属于文件里的订阅且节点名不重复(端口 0–65535、类型非空);节点组按 `PUT /groups` 同样的规则(含不能与节点或启用的链式代理重名;这一步要 core,没有 core 回 503);面板设置只收 `config/` 开头、值是字符串、名字不带 password 的键(不合规的丢弃);背景图必须是 `data:image/` 开头且不超过 12 MiB。通过之后按 档案 → 订阅和节点 → 节点组 → 面板设置 → 背景图 的顺序写;写的中途失败(磁盘问题等)回 500,信息里写明「哪一步出错、此前已写入哪些」,已写的**不自动撤销**。同一时刻只做一次导入(第二个 409)。
+实现约定(M5,导出部分):文件格式 `{format:"open-box-backup", version:1, exportedAt, openboxVersion, includes, profile, groups, subscriptions?, nodes?, panelSettings, backgroundImage}`;没勾的可选部分整个键不在文件里(档案的 `chainProxies` / `clientRoutes` / `servers`,以及 `subscriptions` / `nodes`),「没有这个键」表示导入时保持现状;`nodes` 是各订阅的节点摊平成一个数组、每项带 `subscription`(订阅 id);面板设置只含 `config/` 开头且名字不带 password 的键。没传的参数:`chainProxies` 按 1,其它按 0。实现约定(M5,导入部分):`POST /backup/import?subscriptions=replace|append`(不传 = `replace`,别的值 400),请求体是备份文件原样(上限 32 MiB,超出 413)。**先把整份文件全部校验一遍,任何一项不过就一个字都不写**:格式必须是 `open-box-backup`、`version` 是 ≥1 且不超过后端能读的版本(更新的文件 400 并提示升级后端)、必须有 `profile` 和 `groups`、有 `subscriptions` 就必须有 `nodes`(没有节点写 `[]`)、有 `nodes` 就必须有 `subscriptions`;档案走和 `PUT /profile` 同一套规整与校验;订阅 id 只能是 1–64 位字母数字 `_` `-` 且不重复、名称 / 来源 / 自动更新 / 节点 DNS / 改名规则按订阅接口同样的规则、节点必须属于文件里的订阅且节点名不重复(端口 0–65535、类型非空);节点组按 `PUT /groups` 同样的规则(含不能与节点或启用的链式代理重名;这一步要 core,没有 core 回 503);面板设置只收 `config/` 开头、值是字符串、名字不带 password 的键(不合规的丢弃);背景图必须是 `data:image/` 开头且不超过 12 MiB。通过之后在**同一个 SQLite 事务**里按 档案 → 订阅和节点 → 订阅分享 → 节点组 → 面板设置 → 内容过滤 → 背景图 的顺序写(订阅和节点、面板配置行与旧聚合行、密码键保留都在事务内),任一步失败整份回滚、不留半截状态,回 500 并说明失败步骤且「已全部回滚,没有写入任何内容」;事务提交成功后才触发存储变更通知。同一时刻只做一次导入(第二个 409)。
 
 文件里没有的部分保持现状:档案的 `chainProxies` / `clientRoutes` / `servers` 没有这个键 = 不动;没有 `subscriptions` / `nodes` = 不动现有订阅和节点(`imported.subscriptionsMode` 为 `null`);没有 `panelSettings` = 不动;`backgroundImage` 没有或是空串 = 不动(不会因为备份里没背景图就删掉现有的)。档案其余的键是**整体替换**:文件里没有的回到默认值,`null` 当作没有,`rulesetDir` 忽略,链式代理的只读摘要按链接沿用服务端自己的。面板设置是整体替换(文件里的 `panelSettings` 空对象 = 清空),但已保存的名字带 password 的键原样保留(备份里本来就没有它们)。订阅 `replace` = 清空现有订阅和节点后按文件里的 id 写入;`append` = 现有的不动,文件里的加在后面,id 冲突的换新 id、节点名与现有节点重名的在名字后面加序号(`originalTag` 不变)。订阅的节点数以文件里实际的节点为准;不联网、不重新解析、不套改名规则(文件里的节点就是导出前改完名的);账号登录来源的 `account` 不保存。导入只改存着的数据,**不部署、不重启内核**(节点和档案变了,服务状态的 `pendingRestart` 会提示)。
 
 响应 `{ok:true, imported:{profile:true, groups:N, subscriptions:N, nodes:N, subscriptionsMode:"replace"|"append"|null, panelSettings?:N, backgroundImage?:true, renamedNodes?:N}, warnings?:[中文]}`:`groups` 是写入后的节点组数(含内置的直连 / 拒绝);`append` 时 `subscriptions` / `nodes` 只算新加的;`renamedNodes` 和 `warnings` 是前端不读的额外字段——`warnings` 列出导入成功但需要留意的地方(追加时有节点改了名、节点组里有成员现在找不到、有节点组会因成环被丢弃)。节点组整份写入,**不做**保存接口里的「按 id 对旧档改名迁移」(备份里的引用本来就是自洽的)。
+
+## `/api/openbox/api-keys` / `/api/openbox/api-key-groups`
+
+| 方法 | 路径 | 前端函数(文件:行) | 响应类型 | 参数 |
+|---|---|---|---|---|
+| GET/POST | `/api/openbox/api-key-groups` | `fetchApiKeyGroups` / `createApiKeyGroup` (api/apiKeys.ts) | `{list, maxGroups, modules, passwordAuthEnabled}` / `{item}` | POST `{name, description?, accessMode, modules}` |
+| PATCH/DELETE | `/api/openbox/api-key-groups/{id}` | `updateApiKeyGroup` / `deleteApiKeyGroup` | `{item, revokedStreams}` / `{ok}` | 仍有密钥绑定时删除 409 `GROUP_IN_USE` |
+| GET/POST | `/api/openbox/api-keys` | `fetchApiKeys` / `createApiKey` | `{list, maxKeys, passwordAuthEnabled}` / `{item, secret}` | POST `{name, groupId} | {name, accessMode, modules}, expiresInDays?` |
+| PATCH/DELETE | `/api/openbox/api-keys/{id}` | `updateApiKey` / `deleteApiKey` | `{item, revokedStreams}` / `{ok, revokedStreams}` | 可改 name/enabled/groupId/accessMode/modules/expiresInDays(编辑时不传=保持) |
+| POST | `/api/openbox/api-keys/{id}/reveal` | `revealApiKey` | `{id, secret}` | 无请求体字段;响应 `Cache-Control: no-store` |
+| POST | `/api/openbox/api-keys/{id}/rotate` | `rotateApiKey` | `{item, revokedStreams, secret}` | 旧密钥立即失效 |
+| POST | `/api/openbox/api-keys/disable-all` | `disableAllApiKeys` | `{disabledCount, ok, revokedStreams}` | CLI 同契约:`open-box api-key disable-all` → `openbox-panel api-key disable-all` |
+| GET | `/api/openbox/api-keys/audit` | `fetchApiKeyAudit` | persistent:`{source,page,pageSize,total,items?}`;rejections:`{source,page,pageSize,total,rejections?}` | `source=persistent|rejections&keyId&groupId&event&q&page&pageSize` |
+
+实现约定(v0.1.517/526 对齐):16 个权限模块固定顺序 overview/proxies/routes/connections/logs/subscriptions/groups/routing/clients/chain/share/client_apps/dns/panel/kernel/backup,模块元数据含 category/supportsWrite/sensitive/highRisk/defaultNonSensitiveRead;modules 值为 `["read"]` 或 `["read","write"]`,写权限隐含读权限,仅读组/密钥不允许含 write。最多 32 个密钥、32 个权限组;密钥明文格式 `obk_<base64url 32 字节随机>`,列表只回 `obk_XXXX••••••••XXXX` 前缀;密文用数据目录 `.api-key-seal`(32 字节、0600)的 AES-256-GCM 封存,DB key `openbox/api-keys`/`api-key-groups`/`api-keys-usage`/`api-keys-audit`;审计持久化最多 300 条且不含完整密钥,拒绝遥测按 /24 网段仅存内存。API Key 认证头 `Authorization: Bearer <obk_...>`(不退回 Cookie 会话);始终拒绝 API Key 访问 `/api/auth/*`、激活/概览推广、API Key 管理、`/api/openbox/client-app/share-codes*`、`/api/openbox/client-config/file|rotate`、`/api/private` 等;/api/health 放行;/api/openbox/profile 等共享档案接口按 upstream 的任选 scope 规则校验;越权返回 403 `{code:"SCOPE_DENIED",message,requiredScopes}`,禁止路由返回 403 `{code:"ROUTE_HARD_BLOCKED",message,hardBlocked:true}`,失效/停用/过期返回 401 `API_KEY_INVALID`/`API_KEY_DISABLED`/`API_KEY_EXPIRED`,均 no-store。API Key 访问 client-config 时响应省略 pairCode/nonce;敏感接口不返回给 API Key。修改密码请求可带 `disableAllApiKeys:true`,成功响应带 `disabledApiKeys` 并停用全部密钥、断开活跃流。`/api/openbox/diagnostics` 的 `apiKeys` 段回 `{activeStreams,enabledCount,groupCount,keyCount}`。
 
 ## `/api/openbox/chain-proxies`
 
@@ -197,6 +212,10 @@
 
 实现约定(M5):`POST /deploy` 做一次完整部署(生成配置 → 落盘本地规则集 → `sing-box check` → 备份并原子替换 → 重启 / 启动 → 健康检查 → 失败回滚,详见 `internal/singbox/deploy.go`),同一时刻只允许一次。响应体恒为 `{ok, stage, message, badTags}`(回滚过另带 `rolledBack: true`),`stage` 取 `running` / `conflict` / `validate` / `start` / `verify` / `error`;状态码:成功 200,`conflict`(内核没在运行、而别的代理服务正在运行,所以没启动)和「已有部署在进行」409,`validate` 422,`start` / `verify` 502,其它 500——前端 `deployNow` 不看状态码,只读响应体。`GET /deploy/state` 回 `{state: {stage, message, at, badTags}}`,是最近一次部署的结果(毫秒时间戳 `at`),存在数据目录的 `deploy-state.json`、重启后仍在,从没部署过是 `stage:"idle"`、`at:0`;「已有部署在进行」的拒绝不记。面板的「部署」和 DNS 过滤的应用都会记。**DNS 接管**(档案 `dns.mode = dnsmasq` 时 dnsmasq 把查询转给内核,见 `internal/system/dnstakeover.go`):校验通过后、替换配置并重启内核**之前**先撤销接管(内核重启的几秒里 dnsmasq 不能还指着它),撤销不成功就不动手(`stage:"error"`,配置和内核都没碰);内核健康之后(含回滚后旧配置又健康)按 `dns.mode` 对齐,等内核的 DNS 入站应答最多 20 秒。对齐的结果附在 `message` 后面(例如「dnsmasq 已改为把查询转发给内核」),对齐失败**不改变** `ok`——内核是好的,接管那边出错时已自动恢复原状,`message` 里说明「DNS 保持原样」。校验没过的部署不会碰接管。
 
+> **2026-12-23 526 入口旁路对齐**：`POST /deploy` 生成的 sing-box `config.meta.json` 中，`firstLayer.nativeBypass` 生效时 526 带 `via: "nft"|"route"`（`buildInputs.nativeBypass` 不带 `via`）；纯 TUN（`tun.autoRedirect=false` 或 `dns.mode=off`）`firstLayer.entryMode` 固定 `{mode:"blacklist",reason:"没有 nft 重定向(纯 tun),入口名单不能在线换,只用黑名单",needSets:[],needCidrs:0}`；`flip.bypassContent` 对裁剪过的集合写 `sha:<sha1(join(cidrs,"\n")) 前 16 位>`（未裁剪 `full`、未放行 `placeholder`）。纯 TUN 配置经两阶段把解析后的 nativeBypass 传回 core，tun `route_exclude_address_set` 与 `route.rule_set` 含 `obflip-byp-*` 动态集；原因文案用「目标分流」。
+
+> **2026-12-23 526 Mihomo FakeIP 关闭（仅 IP 规则）**：mihomo `config.meta.json` 在 `autoRedirect` 下始终带 `firstLayer.directIpBypassCount`（直连 IP 计划条数）；白名单入口另带 `sourceScopedFallback: true`。`entryMode.reason`/`nativeBypass.reason` 在 FakeIP 关闭、`directBypass=false`、白名单等情形分别使用 core 的 526 原文/固定说明；`directBypass=false` 时 `nodeDirectResolution` 保留 `{key,cidrs:null}` 且不解析节点直连 CIDR；DNS `split=false` 时 `mihomo.yaml` 不生成 `ob-dns-*` nameserver-policy/provider。
+
 ## `/api/openbox/diagnostics`
 
 | 方法 | 路径 | 前端函数(文件:行) | 响应类型 | 参数 |
@@ -219,9 +238,9 @@
 
 > 实现约定(M2):`dns/region-detect` 的 GET 回 `{ pending, region }`(`pending` 只在一次判断进行中为真,`region` 取档案 `dns.region`);POST 按出口公网 IP 判一次,回 `{ region: "cn" | "intl" | null, ip, error? }`,判不出来仍是 200、`region` 为 null;只查不写档案,不在启动时自动判。
 
-> 实现约定(M2):`dns/flush-cache` 只接受 POST,回 `{ kernel, dnsmasq, resolved }`(每层是否清成功,各层独立);至少一层成功是 200,全都没清掉是 503 加 `error`。内核层走 sing-box 的 `POST /cache/dns/flush`,dnsmasq 层发 SIGHUP,resolved 层 `resolvectl flush-caches`;只让缓存失效,不改配置、不重启。
+> 实现约定(M2):`dns/flush-cache` 只接受 POST,回 `{ kernel, rewrite, dnsmasq, resolved, nodeDirectUpdated }`(每层是否清成功,各层独立;JSON 字典序);`kernel/dnsmasq/resolved` 至少一层成功是 200,全都没清掉是 503 加 `error`。v0.1.521 顺序:刷新节点直连 IP → 内核 `POST /cache/dns/flush` → `dnsrewrite.Server.Invalidate()` → dnsmasq SIGHUP / `resolvectl flush-caches`;`rewrite` 不参与 200 判定,`nodeDirectUpdated` 仅在 sing-box source 规则集内容实际变化时为 true;只让缓存失效,不改配置、不重启。
 
-> 实现约定(M2):`dns/upstream-test` 只接受 POST,请求 `{ side: "direct" | "proxy", server, protocol, port? }`:`server` 只收 IPv4 / IPv6 或 `wan`(不收域名),`protocol` 只有 `udp` / `tcp`(缺省:直连 udp、代理 tcp),`port` 缺省 53;不合法回 400 加 `error`,没有 sing-box 或核心不可用回 503。测了但没通是 200、`ok: false` 加 `error`(超时、上游回错误码、内核起不来都在里面)。做法:起临时 sing-box,只开 127.0.0.1 的 direct 入站并把进来的 DNS 查询劫持给内核自己的 DNS 模块,内核 DNS 里只有被测的这一台,后端发一个 A 查询并计时,所以测的是内核按所选协议、经所选线路真的去问。`wan` 固定直连、固定 UDP 53,测系统上游 DNS 的第一台(读不到按地区退回 223.5.5.5 / 1.1.1.1,并写进 `note`),`wan` 为真。代理侧经生成配置的兜底出站(`route.final`)去连,`policy` 是这个出口的名字,`via` / `chain` 是它当前默认选中的节点和逐跳线路(链首在前);出口是自动选择组时内核按延迟挑,`via` 只能写组名并在 `note` 里说明;兜底出口是直连时 `via` 为空。测试域名取档案:代理侧 `testUrl` 的主机、直连侧 `directTestUrl` 的主机。`warning` 暂不出现:解析之后再请求测速地址那一步没有做。
+> 实现约定(511 对齐):`dns/upstream-test` 只接受 POST,请求 `{ side: "direct" | "proxy", server, protocol, port?, bootstrap? }`。`side` 只认 `direct` / `proxy`;`protocol` 必填且区分大小写,只认 `udp` / `tcp` / `tls` / `https`(不再按 side 缺省);`port` 缺省按协议 `udp/tcp=53`、`tls=853`、`https=443`,显式值必须 1~65535(`null` 当缺省)。`server=wan` 固定直连 UDP 53 并测系统上游 DNS 第一台(读不到按地区退回并在 `note` 说明)。其它地址按协议 511 校验:`udp/tcp` 只收裸 IP;`tls` 收 IP / 域名(含单标签)/ `tls://host[:port]`;`https` 只收完整 `https://` URL(不带查询串、用户信息、片段,端口以 URL 内嵌优先)。`bootstrap` 为 `{server(IP|wan), protocol(udp|tcp), port}` 时作为解析 DoT/DoH 主机名的解析器(未指定用本机解析),`null`/省略忽略。不合法回 400 加 `error`,没有 sing-box 或核心不可用回 503。做法按 462 `api/dns-upstream-test.mjs` 与 511 实测:写临时配置跑 `sing-box tools fetch -c <配置> <directTestUrl>`(15s 上限),`describeFetchFailure` 从 stderr 取 `lookup <host>:` 原因并映射 511 文案;DNS 成功但取测速地址失败回 `ok:true` + `warning:"解析成功,但取测速地址失败:<原因>"`,`ms` 是完整进程耗时;直连失败回 `ok:false` 和真实 `ms`(拒绝约 90ms、静默超时约 10s)。配置含候选上游(DoH URL 拆主机/端口/路径,主机名用 bootstrap 或本机解析器,`ipv6` 决定 strategy,Linux 带 `route.default_mark=0x2024`);代理侧按 `penetration.QueryWithOptions` 以 udp/tcp 与端口做目标分流:拒绝直接报错,命中直连/站点集选直连写 `按目标分流,<server> 走直连(「owner」)` 并从路由器直连测,走节点则取该线路节点出站与节点 DNS 解析器并把候选上游 detour 到节点,输出 `via`(逐跳 ` → `)/`chain`/`policy`。
 
 ## `/api/openbox/dns-filter`
 
@@ -236,7 +255,9 @@
 
 实现约定(M2):`apply` 请求体可空,`{ update?: bool, listId?: string }`:`update` 为真重新下载启用的名单(带 `listId` 只重下那一份),否则只下载没有缓存的;之后编成规则集并走一次完整部署,成功返回新的状态。关闭过滤时也走 `apply`(把规则撤下来),不下载名单。错误码:409 = 已有应用在进行,或内核没在运行(名单已更新保存但没应用,不会替用户启动内核);400 = 没有这份名单 / 一份能用的名单都没有;500 = 部署失败(`error` 里写着回滚情况);503 = 没接应用服务。GET 返回的 `lists[id].error` 是上次下载 / 解析失败的原因(失败时沿用上次的缓存),`pending` 表示设置与已应用的不一致。
 
-实现约定(M2,`records` / `summary`):数据来自 dnsmasq 的查询日志文件(启动参数 `-dns-query-log` / 环境变量 `OPENBOX_DNS_QUERY_LOG`,默认空 = 不读;后端只读这个文件,不改 dnsmasq 配置)。没有日志来源时两个接口照常回 200:`records` 是空页,`summary` 的各项数字为 0、`averageMs` 为 `null`、`hourly` 仍是 24 项、`connected` 为假;`DnsFilterStatus.connected` 同样取自日志是否在读。`records`:新的在前,`result` 为空是全部、`dnsmasq` 是 dnsmasq 自己答的(`cached` + `local`)、其余按 `blocked` / `allowed` / `error` / `unknown` / `cached` / `local` 精确匹配,`search` 在域名、来源地址、名单名里找子串(不分大小写),每页最多 100 条(默认 20),页码超出时收回到最后一页;`via` 恒为 `dnsmasq`,`elapsed` 只有上游应答的才有(毫秒,按后端读到 query 行和 reply 行的时间差算,没有就是 `null`),`list` 只有 `blocked` 的有。`blocked` 的判断:dnsmasq 日志里被拦的域名和真不存在的域名一样是 NXDOMAIN,所以应答是 NXDOMAIN 时再拿域名对一遍已应用的名单(规则与 core 的 `dnsFilter` 一致),对上才标 `blocked`;过滤没启用、没应用过、读不到名单缓存时一律不标。`summary`:最近 24 个整点小时(含当前这一小时,旧的在前),`hourly[].hour` 是该小时开始的毫秒时间戳,`elapsed` 是耗时总和(毫秒)、`timed` 是有耗时的条数,`topDomains` 取前 10。记录在内存里最近 2000 条,统计保留 48 小时,每 30 秒有变化就落盘到数据目录的 `dns-query-log.json`。
+实现约定(M2,`records` / `summary`):数据来自 dnsmasq 的查询日志文件(启动参数 `-dns-query-log` / 环境变量 `OPENBOX_DNS_QUERY_LOG`,默认空 = 不读;后端只读这个文件,不改 dnsmasq 配置)。没有日志来源时两个接口照常回 200:`records` 是空页,`summary` 的各项数字为 0、`averageMs` 为 `null`、`hourly` 仍是 24 项、`connected` 为假;`DnsFilterStatus.connected` 同样取自日志是否在读。`records`:新的在前,`result` 为空是全部、`dnsmasq` 是 dnsmasq 自己答的(`cached` + `local`)、其余按 `blocked` / `allowed` / `error` / `unknown` / `cached` / `local` 精确匹配,`search` 在域名、来源地址、名单名里找子串(不分大小写),每页最多 100 条(默认 20),页码超出时收回到最后一页;`via` 恒为 `dnsmasq`,`elapsed` 只有上游应答的才有(毫秒,按后端读到 query 行和 reply 行的时间差算,没有就是 `null`),`list` 只有 `blocked` 的有。`blocked` 的判断:dnsmasq 日志里被拦的域名和真不存在的域名一样是 NXDOMAIN,所以应答是 NXDOMAIN 时拿域名和配对查询记录的 `QType` 对一遍已应用的名单(规则与 core 的 `dnsFilter` 一致,含 `$dnstype`/`$denyallow` 条件),对上才标 `blocked`;过滤没启用、没应用过、读不到名单缓存时一律不标。`summary`:最近 24 个整点小时(含当前这一小时,旧的在前),`hourly[].hour` 是该小时开始的毫秒时间戳,`elapsed` 是耗时总和(毫秒)、`timed` 是有耗时的条数,`topDomains` 取前 10。记录在内存里最近 2000 条,统计保留 48 小时,每 30 秒有变化就落盘到数据目录的 `dns-query-log.json`。
+
+> 511 对齐补充:过滤产物与名单缓存同在 `<DataDir>/dns-filter/`,规则集 tag 按 511 命名 `dns-filter-<名单id>-block|important|allow|allow-important`(分片追加 `-2`/`-3`…)、用户放行 `dns-filter-user-allow`(不再带内容哈希);`applied.key` / 部署元数据 `dnsFilter.key` / core 期望 key 统一用 511 `filterKey`(`SettingsKey511`,默认档案 `9c84f4ffb8b87c31`)。`apply` 同时写 mihomo 过滤产物 `<DataDir>/mihomo/filter-<key>.json`(`{names, rules, sets}`,成功部署后清理旧文件),mihomo 装配在有该文件且过滤开启时把路径写进 `dns.openbox-dns-policy.filter`。`/api/openbox/config/preview` 在档案开了过滤但对应产物未就绪时按 511 返回 500 `{"message":"域名过滤名单尚未准备好,请更新名单后应用 DNS 设置"}`(不再悄悄当作关闭)。解析器对齐 462/511 语法:支持 `||`/`|`、`^`、通配符 `*`→`domain_regex`、`/regex/`、`$important`、`$dnstype=A|AAAA`(含 `~` 取反)、`$denyallow=...`、`$dnsrewrite=0.0.0.0|::`、hosts 仅 `0.0.0.0`/`127.0.0.1`/`::`;分组保序去重、单行 UTF-16 >4096 或识别行数 >250000 拒绝、`chunkRules` 每份 25000 条且大规则切段保留附加条件;正文按 JS `Buffer.toString('utf8')` 宽松解码(二进制字节→U+FFFD/控制字符,不整份拒绝),预览对空/注释/二进制均返回 200 解析结果,0 条规则在 `apply` 点名更新/更新全部时返回 400 `<名单名>: 名单没有可用的 DNS 规则（不接受网页或空正文）` 并记失败状态 `{count:0,unsupported:0,updatedAt:0,error,failedAt,failedUrl}`;预览返回 511 `ruleCount`/`count`/`unsupported`/`unsupportedExamples`;用户 `allowDomains` 编成单条规则集(精确/泛域名,泛域名只匹配子域),mihomo sets 仅 `domain`/`domain_suffix` 排序去重。
 
 ## `/api/openbox/factory-reset`
 
@@ -272,7 +293,7 @@
 
 相关的校验和字段(不在这三个接口里,但配套):
 
-- **档案 `bandwidth`**:`{intervalHours, intervalUnit, maxDownloadMB, startHour}`,`intervalHours` 是 1~720 的整数(最长 30 天;面板可按「天」输入,折成小时存)、`intervalUnit` 是 `hours` / `days`(只决定面板怎么显示,默认 `hours`)、`maxDownloadMB` 是 1~1024 的整数,`startHour`(对齐上游)是 0~23 的整数、按天测试时每天几点开始(本地时间,默认 4,按小时测试时不起作用);默认 12 小时、64 MB、4 点(取上游面板的缺省显示);缺哪个键就补默认;不是对象、单位不认得、`startHour` 不是 0~23 的整数或其它项超出范围回 400。保存时会规整成这四个键。上限 720 小时是按「面板有天单位」推断的,上游的实际上限未核实。这个键是测速参数,不进 sing-box 配置,已列入 `profileKeyIgnored`,改它不会让服务状态误报「需要重启」。
+- **档案 `bandwidth`**:`{intervalHours, intervalUnit, maxDownloadMB, startHour, endpoint, customUrl}`,`intervalHours` 是 1~720 的整数(最长 30 天;面板可按「天」输入,折成小时存)、`intervalUnit` 是 `hours` / `days`(只决定面板怎么显示,默认 `hours`)、`maxDownloadMB` 是 1~1024 的整数,`startHour`(对齐上游)是 0~23 的整数、按天测试时每天几点开始(本地时间,默认 4,按小时测试时不起作用);默认 12 小时、64 MB、4 点、endpoint cloudflare。511 实测规整口径:`intervalUnit`/`startHour` 只在补丁显式提供时落盘;`endpoint` 取 cloudflare/apple/cachefly/custom,`customUrl` 只收公开 https 且 endpoint=custom 时必填;补丁显式带 `customUrl:""` 时清空旧值(切回内置站点用),不带则保留旧值。`GET /api/openbox/bandwidth` 的 `settings` 键序为 `intervalHours, intervalUnit?, startHour?, maxDownloadMB, endpoint, customUrl?`:未显式设置的单位不输出,`startHour` 仅在单位为 `days` 时输出(单位 hours 时即使档案存了 startHour 也不回)。不是对象、单位不认得、`startHour` 不是 0~23 的整数或其它项超出范围回 400。这个键是测速参数,不进内核配置,已列入 `profileKeyIgnored`,改它不会让服务状态误报「需要重启」。
 - **档案 `nodeScoreWeights`**:`{latency, download, jitter}`,节点评分三项权重(百分点)。三项必须齐全,每项 0~100 的数(可以是 0、可以有小数,按 10 位小数规整),合计 100(容许 1e-6 的浮点误差);没设就是 40 / 30 / 30;缺项、越界、合计不是 100 或不是对象回 400。`/api/openbox/node-quality` 的节点与订阅分数按它算:某项权重为 0 就不计入,测到的项权重全是 0 时按等权重算。同时它也写进内核配置:档案整份交给 core,core 把它写成开着带宽择优的 urltest / loadbalance(含故障转移多节点自动页签的内部 urltest)的 `node_score_weights`(补丁版 sing-box 的字段,`{latency, download, jitter}`);没开带宽、`disableBandwidth` 的客户端配置、权重不合法时不写,内核用固定的 40 / 30 / 30。所以改它会在 `pendingRestart` 里记「节点」(`bandwidth` 档案键仍不进配置、不提示重启)。
 - **节点组 `bandwidth`**:必须是布尔(启用带宽择优),可以不带;其他类型回 400「节点组 … 的 bandwidth 必须是布尔」。组上为真时由 core 把 `bandwidth: true` 写进 urltest / loadbalance 出站(和故障转移多节点自动页签里的内部 urltest),内核自己择优,**后端不改组成员顺序**。客户端配置的 `disableBandwidth` 选项不写。
 - **订阅 `bandwidthCheck`**:创建和修改订阅时落盘,只决定自动入队,不进 sing-box 配置。
@@ -287,11 +308,11 @@
 | POST | `/api/openbox/failover/refresh` | `refreshFailover` (api/openbox.ts) | { ok: boolean } | () |
 | GET | `/api/openbox/failover/status` | `fetchFailoverStatus` (api/openbox.ts) | OpenboxFailoverStatus | (signal?: AbortSignal) |
 
-实现约定(M4):部署成功后后端把故障转移计划存成配置目录里的 `failover.json`(启动时也先载入它),并让检测管理器换上新计划(没变的组保留数据、变了的从头来,马上按新计划对齐内核当前的选择)。后台每秒让管理器看一遍各组,到时间的组开一轮检测(`internal/failover` 的 `Manager`,经内核控制接口测各页签、确认后才切换;内核没在运行就读不到、不测不切、稍后重试)。`GET /status` 用这份计划加这次读到的内核选择(`GET /proxies`)算出每个组的 `currentLaneId`、`kernelNow` 和各页签的 `kernelNow`(以这次读到的为准,读不到内核时退回管理器上一轮记的),再叠上管理器的运行数据:`status`(管理器的:`pending` 还没测过第一轮 / `ok` / `backup` / `failing` 当前页签在连续失败 / `reject` / `unknown`;管理器说 `unknown` 而这次读到了内核时用按内核选择算出的)、`lastError`、`currentSince`、`lastSwitch`、`lastRoundAt`、`nextRoundAt`、`inFlight`、`round`、`manualRecheck`、`recheckPending`,各页签的 `health` / `failStreak` / `upSince` / `confirmed`,以及每个节点的检测结果(`ok` / `delay` / `at` / `reason` / `kind` / `error`;还没测过的有效节点是 `null`);顶层 `running` 是管理器有没有组在管,`probes` 是 `{interactive, background, limit, throughputPerSec, demandPerSec}`:`background` 是此刻在测的节点数、`limit` 是全局名额(4),`demandPerSec` 是按各组间隔每秒要测几个(上限),`interactive` 恒为 0、`throughputPerSec` 没统计为 `null`。`paused` 恒为空串、`version` 为 `null`、`reorder` 为 `null`(没有暂停和「按新顺序重选」这两个功能)。`POST /refresh`:所有组马上重排一轮(进行中的一轮作废),回 `{"ok":true}`;`POST /recheck`(`{"id":"组 id"}`):这个组的节点强制全测一遍,回 `{"ok":true}`,组不存在 404、请求体不对 400。
+实现约定(M4):部署成功后后端把故障转移计划存成配置目录里的 `failover.json`(启动时也先载入它),并让检测管理器换上新计划(没变的组保留数据、变了的从头来,马上按新计划对齐内核当前的选择)。后台每秒让管理器看一遍各组,到时间的组开一轮检测(`internal/failover` 的 `Manager`,经内核控制接口测各页签、确认后才切换;内核没在运行就读不到、不测不切、稍后重试)。`GET /status` 用这份计划加这次读到的内核选择(`GET /proxies`)算出每个组的 `currentLaneId`、`kernelNow` 和各页签的 `kernelNow`(以这次读到的为准,读不到内核时退回管理器上一轮记的),再叠上管理器的运行数据:`status`(管理器的:`pending` 还没测过第一轮 / `ok` / `backup` / `failing` 当前页签在连续失败 / `reject` / `unknown`;管理器说 `unknown` 而这次读到了内核时用按内核选择算出的)、`lastError`、`currentSince`、`lastSwitch`、`lastRoundAt`、`nextRoundAt`、`inFlight`、`round`、`manualRecheck`,各页签的 `health` / `failStreak` / `upSince` / `confirmed`(以及 `role`: `primary` / `backup-1` / `backup-2`…),以及每个节点的检测结果(`ok` / `delay` / `at` / `reason` / `kind` / `error`;还没测过的有效节点是 `null`);顶层 `running` 是管理器有没有组在管,`probes` 是 `{interactive, background, limit, throughputPerSec, demandPerSec}`:`background` 是此刻在测的节点数、`limit` 是全局名额(4),`demandPerSec` 是按各组间隔每秒要测几个(上限),`interactive` 恒为 0、`throughputPerSec` 没统计为 `null`。`paused` 恒为空串、`version` 为 `null`、`reorder` 为 `null`(没有暂停和「按新顺序重选」这两个功能)。`POST /refresh`:所有组马上重排一轮(进行中的一轮作废),回 `{"ok":true}`;整组盘点间隔未到时只重排决策、不发节点探测(与上游 526 一致)。`POST /recheck`(`{"id":"组 id"}`):这个组的节点强制全测一遍,回 `{"ok":true}`,组不存在 404、请求体不对 400。
 
 ## `/api/openbox/groups`
 
-实现约定(M1):组存 `groups.json`(经 core `normalizeGroups` 补全,含内置直连 / 拒绝),没存过时 GET 返回默认节点组(不落盘)。PUT 整份覆盖:名字留空由核心补「分组-N」;组与组重名、与节点(含启用的链式代理)重名返回 400;按 id 对比旧档,改名的组在 `renamed` 里返回,其它组(含故障转移页签)对它的引用自动迁移;`dangling` 是既不是节点也不是组的成员;`dropped` 是核心 `emitGroups` 判定要丢弃的组(成环,`reason: "cycle"`)。`availableNodes` = 已启用订阅的节点(带订阅名 / id、改名识别出的地区名)+ 启用的链式代理(`chain: true`、`upstream`);`subscriptions` 含停用的订阅;`availableGroups` = 已启用的组名(含内置直连 / 拒绝)。核心不可用返回 503。 动态组可带 `subscriptionIds`(订阅范围,只对动态组保留):只在这些订阅的节点里按关键词挑,留空 = 所有非链式节点;范围里写 `chain-proxy` 时链式代理节点也是候选(`availableNodes` 里链式节点的 `subscriptionId` 就是 `chain-proxy`),链式节点的上游线路绕回这个组就不收;老记录的单个 `subscriptionId` 读入时折进数组。
+实现约定(M1):组存 `groups.json`(经 core `normalizeGroups` 补全,含内置直连 / 拒绝),没存过时 GET 返回默认节点组(不落盘)。PUT 整份覆盖:名字留空由核心补「分组-N」;组与组重名、与节点(含启用的链式代理)重名返回 400;按 id 对比旧档,改名的组在 `renamed` 里返回,其它组(含故障转移页签)对它的引用自动迁移;`dangling` 是既不是节点也不是组的成员;`dropped` 是核心 `emitGroups` 判定要丢弃的组(成环,`reason: "cycle"`)。`availableNodes` = 已启用订阅的节点(带订阅名 / id、改名识别出的地区名)+ 启用的链式代理(`chain: true`、`upstream`);`subscriptions` 含停用的订阅;`availableGroups` = 已启用的**用户组**名;内置直连 / 拒绝(`kind=direct/block`)不计入(2026-12-22 对齐 511 实测 `.5` 仅返回 `所有-自动`/`所有-手动`)。核心不可用返回 503。 动态组可带 `subscriptionIds`(订阅范围,只对动态组保留):只在这些订阅的节点里按关键词挑,留空 = 所有非链式节点;范围里写 `chain-proxy` 时链式代理节点也是候选(`availableNodes` 里链式节点的 `subscriptionId` 就是 `chain-proxy`),链式节点的上游线路绕回这个组就不收;老记录的单个 `subscriptionId` 读入时折进数组。
 
 | 方法 | 路径 | 前端函数(文件:行) | 响应类型 | 参数 |
 |---|---|---|---|---|
@@ -322,6 +343,8 @@
 
 实现约定(M4,定时采集):后端每 30 秒自己读一次内核,把自动择优组测出的新结果合进历史(与 `POST /sync` 是同一段逻辑),浏览器没开着也不丢样本;内核没起来时不记、不报错;没有新结果时不写盘、`updatedAt` 不变。
 
+> **2026-12-22 511 对齐补充**:样本形状新增可选 `url` / `expected` / `src` / `reason` / `node`（节点与自动测速组样本带 url/expected；普通 selector 组样本带 node 不带 url/expected；手动测速样本 `src:"probe"` 且带实际 url/expected）。`sync` 只在读内核成功时同步维护当前名字集合：当前不存在的名字移入 `archive`（API 不返回，同名回来取回），跳过 GLOBAL/内置直连/拒绝/带内置 node 的组样本，回填旧样本字段；`samples` 仍接受 500 条/请求、非法整批 400。
+
 ## `/api/openbox/node-info`
 
 | 方法 | 路径 | 前端函数(文件:行) | 响应类型 | 参数 |
@@ -345,7 +368,7 @@
 | GET | `/api/openbox/node-quality` | `fetchNodeQuality` (api/openbox.ts) | OpenboxNodeQuality | (query: { allSubscriptions?: boolean; search?: string; details?: string; nodePageSize?: number; allNodes?: boolean; node?: string };后端另认 page / pageSize / nodePage) |
 
 实现约定(M3,概览页「节点质量」卡,**2026-11-10 起对齐上游**,原先依据 `zh.ts` 说明文字自己定的刻度和分档已换成上游的):
-- **参数**:`page`(默认 1)、`pageSize`(默认 20,1 – 100)、`allSubscriptions`(一页给全部订阅)、`search`(不分大小写,**只按订阅名**,不看节点)、`details`(要展开节点的订阅 id,只有它带 `nodes` / `nodePage` / `nodePageSize`)、`nodePage`(默认 1)、`nodePageSize`(默认 20,1 – 100)、`allNodes`(一页给全部节点)、`node`(要带 `charts` 的节点 tag,要和 `details` 一起给、且在这一页里)。数字参数不认得当没传,越界夹取(页码夹到 1 – 总页数),不报 400;布尔只认 `true` / `1`。订阅和节点都按可用率从高到低排(没有可用率排最后,同分保持原顺序)。
+- **参数**:`page`(默认 1)、`pageSize`(默认 20,1 – 100)、`allSubscriptions`(一页给全部订阅)、`search`(不分大小写,**只按订阅名**,不看节点)、`details`(要展开节点的订阅 id,只有它带 `nodes` / `nodePage` / `nodePageSize`)、`nodePage`(默认 1)、`nodePageSize`(默认 20,1 – 100)、`allNodes`(一页给全部节点)、`node`(要带 `charts` 的节点 tag,要和 `details` 一起给、且在这一页里)。数字参数不认得当没传,越界夹取(页码夹到 1 – 总页数),不报 400;布尔只认 `true` / `1`。订阅和节点都按评分从高到低排(没有分排最后,同分保持原顺序;511 实测 `.5` 节点顺序为 96/86/85/… 后接无分失败节点,2026-12-22 起 main 已从可用率排序改为评分排序)。
 - **响应**:`{at, windowHours:24, periodHours, total, page, pageSize, subscriptions}`(`periodHours` 是档案 `bandwidth.intervalHours`,取不到 12)。订阅含全部订阅(**停用的也在**,`enabled:false`,节点只有启用的订阅才有、停用的订阅 `total` 为 0):`id` / `name` / `mode` / `enabled` / `bandwidthCheck` / `total` / `usable` / `failed` / `unknown` / `assessed` / `coverage` / `score` / `grade` / `checks` / `provisional` / `availability` / `latency` / `jitter` / `download` / `upload` / `bandwidthCount` / `up` / `down` / `activeMs`,展开时再加 `nodes` / `nodePage` / `nodePageSize`;**订阅没有 `lastAt`**(和上游一致)。节点:`availability` / `latency` / `jitter` / `download` / `upload` / `state` / `score` / `provisional` / `checks` / `firstAt` / `lastAt`(没检测过是 0)/ `downloadAt` / `lowerBound` / `downloadStale` / `activeMs` / `up` / `down` / `tag` / `protocol` / `region` / `inactive`。可空的数值给 `null` 不省略键,数值不取整(上游同样)。`charts` = `{latency: [{at, value, failed?}], bandwidthEnabled, bandwidth?: [{at, value, failed?, lowerBound?}]}`:延时图是本地攒的最近 60 条探测并上延迟历史里同一节点自己的样本(同一时刻以本地攒的为准);订阅启用时才有数据,`bandwidthEnabled` = 订阅开了「定期带宽检查」或这个节点已有测速历史,为真时才带 `bandwidth`。
 - **统计(24 小时,按整点存)**:每个整点记成功 / 失败次数、第一次和最近一次检测的时刻、最近一次是否成功、最多 60 条探测 `[时刻, 延时]`、上 / 下行字节、活跃槽位。探测只收「时刻在最近 24 小时内且不晚于现在 1 分钟、延时不为负、比这个整点里最近一次更晚」的,延时 0 记失败。可用率 = 成功 / 检测;延时 = 最近最多 10 次成功探测的**中位数**;抖动 = 最近最多 10 个「连续两次成功探测(相隔不到 10 分钟)的延时差」的平均;下载 = 最近最多 10 次成功测速(`mbps>0`)的**平均**,最近一次要晚于现在往前两个周期才算,超过一个周期标 `downloadStale`,`lowerBound` 是这 10 次里有任一次是下限;**上传没有测速来源,恒为 `null`**。
 - **状态**:没检测过 `unknown`;最近一次比现在早超过 10 分钟(或在将来)`stale`;最近一次失败 `down`;其余 `healthy`。
@@ -365,7 +388,7 @@
 实现约定(M3,延迟历史):已保存节点的测速(请求体带 `jobs`,含 `progress` 的 NDJSON)测完后按每个 job 的 `record`(不传按默认记,`false` 只测不记)写进延迟历史,响应(NDJSON 是最后一行)带回**整份** `history`;全都不记时不带 `history`。通了记耗时(至少 1),超时 / 被拒 / 失败记 0,`invalid` / `not-found`(根本没测)不记;预览(带 `url` / `urls` / `content` / `loginId`)和链式代理测速不记。记历史失败不影响测速本身。节点组经临时实例测出的样本不带 `node`。
 
 
-另有 `GET /api/openbox/nodes/latency/queue`(前端没有调用,对齐上游;上游界面在手动测速前用它提示「已排队」):回 `{ busy, running, waiting }`。向内核控制接口的 `GET /openbox/probes`(3 秒时限,带 secret)取 `running` / `interactive` / `background` / `limit`,`waiting` = `interactive` + `background`,`busy` = `waiting > 0` 或(`limit > 0` 且 `running >= limit`)。内核没在跑 / 读不到控制接口 / 超时 / 非 2xx / 回的不是 JSON 对象(老内核没有这个接口)一律回 `{ busy:false, running:0, waiting:0 }`,状态码仍是 200;只有 GET(HEAD 兼容),其它方法 405。
+另有 `GET /api/openbox/nodes/latency/queue`(前端 `fetchLatencyQueue` 在每次手动测速/组测速开始前调用,按 `busy` 决定提示「已排队」`latencyQueuedTip` 还是普通进度;对齐 511 `eL()`):回 `{ busy, running, waiting }`。向内核控制接口的 `GET /openbox/probes`(3 秒时限,带 secret)取 `running` / `interactive` / `background` / `limit`,`waiting` = `interactive` + `background`,`busy` = `waiting > 0` 或(`limit > 0` 且 `running >= limit`)。内核没在跑 / 读不到控制接口 / 超时 / 非 2xx / 回的不是 JSON 对象(老内核没有这个接口)一律回 `{ busy:false, running:0, waiting:0 }`,状态码仍是 200;只有 GET(HEAD 兼容),其它方法 405。
 
 > 实现约定(M1):请求体有 `url` / `urls` / `urlEntries` / `content` / `loginId` 之一 = 预览(拉取、解析、改名后按 `tags` 测,不落盘,测速地址取档案 `testUrl`),否则按 `jobs` 测已保存节点(`url` 缺省取档案 `testUrl`)。`loginId` 与订阅预览同一套登录来源:错误回 400(站点那头出错 / 凭据失效),不再回 501。`results` 与 `tags` / `jobs` 一一对应。`reason`:`not-found`(是组或已不在订阅里)、`invalid`(地址不合法或 sing-box 起不来,`error` 带原因)、`timeout`、`failed`。`timeoutMs` 默认 5000,上限 30000;一次最多 500 个,同时测 16 个。`progress:true`(仅 jobs)回 NDJSON:每测完一个 `{"done":[下标]}`,最后 `{"results":[...]}`,出错 `{"error":"..."}`。找不到 sing-box 返回 503。延迟历史已实现:`record` 默认记,响应带 `history`;另有 `/api/openbox/latency-history*` 四个接口。预览和链式代理测速不记。
 
@@ -376,6 +399,8 @@
 | POST | `/api/openbox/penetration` | `queryPenetration` (api/openbox.ts) | OpenboxPenetrationResult | (target: string) |
 
 > 实现约定(M3,第一部分):请求 `{"target":"域名或 IP"}`,目标不合法 400,读不到已部署配置 500。按已部署 `config.json` 的 `route.rules` 推算(`internal/routedecide`)。已给:`matched`(`index` / `rule` / `outbound` / `action`)、`owner`(只认得出的)、`assumed`(`needs` / `leaf` / `sameOutcome`)、`preResolve`、`dns`、`chain`(永远是数组,reject 时为空)、`finalOutbound`(拿不到为 null)、`chainError`、`matchError`(规则集没能检查:`matched` 为 null、不给线路)、`routingStale`。`matched.entries`(最多 20 条,来源是规则集名或 `custom`)/ `entriesTotal` 已做。`resolved` 和 `matched.viaIp` 已做:域名目标先经内核的 DNS 入站解析(档案开了 IPv6 才再问 AAAA),响应里 `resolved` 是 `{fakeIp?, addresses, error?}`(`addresses` 永远是数组;解析失败不算接口错误,原因写在 `error`;IP 目标不解析、没有这个字段)。推算时把「第一个真实 IPv4(没有就第一个 IPv6)」当终端会连的目的 IP:终端自己解析后按真实地址连进内核、内核再嗅探出域名,连接同时带域名和目的 IP,所以 `ip_is_private`、`ip_cidr`、`ip_version` 和规则集里的 IP 条目按这个地址判;core 给「看 IP 的规则」带了「连接没有域名」的前提(`domain_regex` 取反),有域名的连接不会被它们命中,这一点推算里照样成立。靠地址命中的规则,`matched.viaIp` 是那个地址,`entries` 也把规则集里命中它的 IP 条目列出来。解析到的是占位地址(`fakeIp: true`,连接进内核后按域名找回目标)或解析失败时没有目的 IP,IP 条件仍记成 `assumed` 的前提(与原来一致)。前置自定义分流的归属已做:命中的规则落在自定义分流那一段(core 生成顺序固定:bypass → sniff → DNS 劫持 → tun 防回环 → 前置自定义分流 → `ip_is_private` 私网直连,开头那串基础规则之后、第一条私网直连之前就是它)时,`owner` 是 `{kind:"custom", name}`,`matched.ownerName` 同名;名字取档案路由经 core `normalizeRouting` 规范化后的 `custom.name`,只在命中这一段时才取;位置优先于形状(自定义分流的 IP 段拒绝版带 `ip_cidr`,不会被认成内核占位段 `kernel`);取不到名字(核心不可用 / 名字为空)就不给 `owner`,不猜。没有启用前置自定义分流时这一段是空的,其它规则的认法不变。**不做**:`preMatch`、`firstLayer`(DESIGN 第 8 节已定)。
+
+> **2026-12-22 511 对齐补充**:`matched.rule` / `assumed[].rule` 会把 core 生成的 noDomain 守卫逻辑规则（`logical and` 的 domain_regex invert 守卫）摊平为 511 的普通规则形状；selector/urltest/loadbalance 出站且命中 `ip_cidr` 规则时 `owner` 也返回 `{kind:"policy",name}`。
 
 ## `/api/openbox/policies`
 
@@ -407,10 +432,17 @@
 > 实现约定(M1):`region` 取 `cn` / `intl`(缺省 `cn`,其它 400)。响应同时带 `defaults` 和 `dnsRewriteDefaults`(两个前端函数共用同一路径)。
 
 > **`profile/target-routing`(连接页「改分流」,`internal/targetrouting`)**:「目标分流」= 档案 `routing.policies` 的站点集。
-> - `GET`:`type` 取 `domain` / `domain_suffix` / `ip` / `ip_cidr`(别的、目标不合法 `400`);域名只收 ASCII(punycode),纯 IP 不算域名。回 `{policies, matches, addition, incomplete?}`:`policies` 是启用的站点集 `{id,name}`(停用的不参与命中也不能选);`matches` 按站点集先后、同集内 domain → domain_suffix → domain_keyword → ip_cidr → 规则集排列,最多 200 条;手写的 `source:"policy"`、`removable:true`,规则集链接 / 规则库分类里的 `source:"ruleset"`、只读;`type` 一律下划线写法,`outbound` 是站点集的默认出口;域名按精确 / 后缀(整段)/ 关键字 / 正则匹配,IP 要条目的网络把整个目标(IP 或 IP 段)包住才算命中;`addition` 是按当前输入添加时写进去的那一条(域名小写去尾点、后缀去前导点和 `*.`、IP 写成 `/32` `/128`、IP 段取网络地址);有规则集展开不了(规则库没有、链接拉不下来)或命中超过 200 条时 `incomplete:true`。`first=1`:忽略 `type`、按文本自动判断,只回第一个命中,不带 `addition`,响应多 `first`(没命中是 `null`,键始终在)。`original` 目前只接收、不参与匹配。
+> - `GET`:`type` 取 `domain` / `domain_suffix` / `ip` / `ip_cidr`(别的、目标不合法 `400`;`ip_cidr` 必须显式带 `/`);域名只收 ASCII(punycode),纯 IP 不算域名。回 `{policies, matches, addition, incomplete, policyId, probeTarget}`:`policies` 是启用的站点集 `{id,name}`(停用的不参与命中也不能选);命中顺序对齐 526:custom → targetOverrides → 各启用站点集(集内先规则集、再手写字段 domain → domain_suffix → domain_keyword → ip_cidr),最多 200 条;手写 `source:"policy"`、`removable:true`;规则集实际核对命中,`source:"ruleset"`、`removable:false`,`type` 为 `geosite` / `geoip` / `ruleUrl` / `ruleset`(ruleUrl 时 value 是原链接,其余是对应规则集名/tag);custom 命中 `source:"custom"` 带 `outbound`,`type` 保持规则原类型且规则集类不可删。域名按精确 / 后缀(整段,前导点只匹配子域)/ 关键字 / 正则匹配;IP 按单个目标地址核对(`ip_cidr` 取掩码后的网络地址,`original` 落在该段内时取 original 地址);`addition` 是按当前输入添加时写进去的那一条(域名小写去尾点、后缀去前导点和 `*.`、IP 写成 `/32` `/128`、IP 段取网络地址);`original` 与查询目标同类且被覆盖时(如 domain_suffix 查询 + 匹配该后缀的原始域名、ip_cidr + 段内 IP)参与命中核对;`probeTarget` 是 526 连通性测试目标(域名或单个 IP,非 /32 /128 的 CIDR 且无匹配 original 时为空串);规则集可全部核对时 `incomplete:false`,只有规则集缺失、解码/读取失败、非法 tag、存在无法展开核对的规则或命中超过 200 条时才 `incomplete:true`。`first=1`:校验 `type`(为空自动判断),只回第一个命中 `{name}`(没命中 `name:null`),不查后续规则集。
 > - `POST {target,type,policyIds}`:把规整后的那条加进每个选中站点集(`domain` / `domainSuffix` / `ipCidr` 键);已有的跳过(IP 段按规整后比较)。站点集不存在、已停用、没选、超过 64 个都 `400` 且一份都不写。
 > - `DELETE`(请求体是前端发来的整条 match,只认 `source` / `policyId` / `type` / `value`):`source` 必须是 `policy`;`type` 下划线和驼峰写法都认;条目已不在时不算错(幂等);删除时一并清掉档案 `notes` 里 `类型:值` 那条备注。
 > - 响应 `{applied:{ok, skipped?, pendingRestart:{pending, reasons}}}`:只改档案,**不自动重启内核**(重启会断开连接),内核在跑且配置待重启时 `ok:false`、`pending:true`(面板提示「内核尚未应用」);档案没变 `skipped:"unchanged"`。**不用 404**:前端把 404 当成「后端不支持此操作」,所以站点集不存在等都回 `400`;核心不可用 `503`。
+
+> **2026-12-22 511 对齐补充**:目标分流 GET 走 `policyentries.Service.CustomEntries` 快路径，只匹配站点集手写条件；站点集带 rulesets/ruleUrls 时不再展开 geosite/规则集，直接标 `incomplete:true`（响应时间与 .5 同量级，匹配项仅手写规则）。
+> **2026-12-23 526 修正**:上面 511 的「规则集不核对、一律 incomplete」已按 526 对齐替换——`policyentries.Service.RuleSetEntries` 实际读随包规则库（geosite/geoip，含压缩规则库解码）或规则集链接（list-* 按 URL），`targetrouting` 逐规则集核对命中并返回 `source:"ruleset"` 条目；可核对时 `incomplete:false`（无命中也不再误报），仅缺失/解码失败/无法展开/超过 200 条时 `incomplete:true`；规则集顺序在手写字段之前（462/526 实际顺序），新增 custom 规则命中、`original` 参与命中、`ip_cidr` 按网络地址核对、`type=ip_cidr` 必须带 `/`、`probeTarget` 顶层字段；响应键序与 `.5` v0.1.526 逐字节一致。
+
+> **POST `/api/open/probe/url`（526 目标连通性测试，`internal/urlprobe` + `internal/api/probeurl`）**：请求体 `{url, outbounds?, mode?, requireLive?, method?, expected?, timeoutMs?}`；成功 200 回 `{url, mode, results}`，results 每项 `{outbound, resolvedLeaf?, isDirect?, ok, status?, delayMs?, error?, blocked?, certificateError?, nonTLSResponse?}`。参数校验、默认值与失败文案对齐 526：`url` 空白 400 `url 不能为空`；URL 只收 http/https（无效/带 userinfo/非 http(s) 各有原文）；`outbounds` 去空白/去重后为空 400 `outbounds 不能为空`；`mode` 空默认 `fast`，只认 fast/full；`method` 空默认 `GET`，只认 HEAD/GET/TLS，TLS 仅允许 mode=full + 单个 https 出口（否则 400 `TLS 测试仅支持面板单个出口的完整探测`）；`expected` 空默认 `200-399`，支持 `*`、单码、`a-b`、`/`或`,` 分隔，非法 400 示例提示；`timeoutMs` 0/缺省 6000、下限 500、上限 10000。所有 400 形状为 `{code:"INVALID_REQUEST",message}`（响应不转义 `&` 等 HTML 字符）。`fast` 直接调用当前内核 Clash API `GET /proxies/<出站>/delay?expected=&force=true&interval=0&timeout=&url=`（`direct` 别名为直连内置标签），失败原文 `clash api GET <pathquery>: status <code>: <body>`；`full` 先经 `/proxies` 的 `now` 链解析叶子（代理出口不存在/循环/无当前选择都有原文；直连叶子 `resolvedLeaf` 统一显示 `直连`，`isDirect:true`；Reject/RejectDrop 记 `blocked`），直连走本进程 HTTP/TLS 探测，代理走临时 sing-box HTTP 代理（按 `auth_user` 路由到叶子，含依赖 outbound/endpoint/DNS）；HEAD/GET 返回状态码/延迟并按 expected 判 `HTTP n 不符合预期 x`，TLS 只做 TCP+TLS 握手并标 `certificateError`/`nonTLSResponse`；mihomo 下自动读取当前 mihomo Clash API 并在需要临时 sing-box 配置时按当前档案生成。
+
+> **`profile.autoRestart`（v0.1.519，对齐 526）**：`GET /api/openbox/profile` 固定返回 `autoRestart{enabled,hour,days}`（默认 `false/4/1`）。`PUT` 接受对象补丁，校验失败 400：`autoRestart must be an object`、`autoRestart.enabled must be a boolean`、`autoRestart.hour must be an integer 0-23`、`autoRestart.days must be an integer 1-30`；整对象或子字段显式 `null` 也按类型错误拒绝（不会当作删键回默认）。计划（enabled/hour/days）实际变化后清空 `<data-dir>/schedule-state.json` 的 `autoRestartDay/LastAt/LastTryAt/Result` 并立即生效（重写时只保留 `subscriptions`，其它顶层字段丢弃、空 subscriptions 省略；无 autoRestart 字段时不改写）；值未变化不重置。状态字段语义对齐 526：成功写 day/lastAt/result（清 lastTryAt），`busy:update-running` 只写 lastTryAt+result，`error:core:*`/`error:panel:*` 只写 day/result 并清空 lastAt 与 lastTryAt。`autoRestart` 不参与内核配置（`profileKeyIgnored`），只改它不返回 `applied`、不触发热应用。调度器每分钟按路由器时区检查，整点到点且满足 days 间隔时完整部署重启运行中的内核（内核停止只跳过不拉起），再脱离进程组重启面板；同小时自动更新刚启动会写 day/lastAt/result（清 lastTryAt）的 `skipped:update-started`、更新运行中写 `busy:update-running` 并 10 分钟后重试。状态时间以 UTC RFC3339 落盘，文件权限 0600。
 
 ## `/api/openbox/rollback`
 
@@ -463,7 +495,7 @@
 | POST | `/api/openbox/service/core/{x}` | `runServiceAction` (api/openbox.ts) | OpenboxServiceActionResult | (action: OpenboxServiceAction) |
 | GET | `/api/openbox/service/status` | `fetchServiceStatus` (api/openbox.ts) | OpenboxServiceStatus | () |
 
-实现约定(M1):`status` 的 `conflicts` 是正在运行的其它代理服务 `[{ id, label, running: true }]`,只读检测(OpenWrt 查 `/etc/init.d/<名> running`,systemd 用 `systemctl is-active`),名单见 `internal/system/conflicts.go` 的 `KnownConflicts`,自己的 sing-box 和后端服务名不算;检测失败当作没有,接口不报错。`pendingRestart` 是 `{pending, reasons}`:**内核在运行**、且生成配置用到的输入和**上次成功部署**时不一样才为真,`reasons` 取 `nodes` / `dns` / `route` / `inbounds` / `system`(按这个顺序,永远是数组)。做法见 `internal/singbox/pending.go`:每次部署成功(`POST /deploy`、DNS 过滤的应用)在生成配置之前取一份按原因分组的输入指纹存进数据目录的 `applied-config.json`,状态接口现算一份来比;只读已存的数据,不调 core、不联网。从没通过本后端部署成功过(没有记录)时不判断,恒为「没有」;内核没在运行、算不出指纹时也是「没有」,接口不报错。不进指纹的:订阅的用量 / 更新时间 / 节点数、档案里的 `updates` / `traffic` / `shareRegions` / `serverInfo`、`dns.filter` 里的名单名字和自动更新计划(过滤是否按当前设置应用过才算)、本机的 resolv.conf 和局域网网段、规则集链接的远端内容。清掉它要再**部署**一次;`POST /service/core/restart` 只是让内核重读磁盘上的旧配置,不会清。没有 `container` / `conflictAutoStopped`(后端不自动停别的服务)。 `POST /service/core/{x}` 与 DNS 接管的配合:`stop` / `restart` 之前先撤销接管,撤销不成功回 500 且不动内核;`start` / `restart` 命令成功后按 `dns.mode` 对齐(等内核的 DNS 入站应答最多 20 秒),响应在原有的 `{ok, code, stderr, durationMs}` 之外,有话要说时多一个 `dnsNote`(例如对齐失败、DNS 保持原样),前端不认识这个字段时忽略即可;命令本身失败时不去对齐。后端进程启动时会先清上次异常退出遗留的接管(内核正常就保留,内核不在了就撤销)。
+实现约定(M1):`status` 的 `conflicts` 是正在运行的其它代理服务 `[{ id, label, running: true }]`,只读检测(OpenWrt 查 `/etc/init.d/<名> running`,systemd 用 `systemctl is-active`),名单见 `internal/system/conflicts.go` 的 `KnownConflicts`,自己的 sing-box 和后端服务名不算;检测失败当作没有,接口不报错。`pendingRestart` 是 `{pending, reasons}`:**内核在运行**、且生成配置用到的输入和**上次成功部署**时不一样才为真,`reasons` 取 `dns` / `nodes` / `route` / `inbounds` / `system`(按这个顺序,永远是数组)。做法见 `internal/singbox/pending.go`:每次部署成功(`POST /deploy`、DNS 过滤的应用)在生成配置之前取一份按原因分组的输入指纹存进数据目录的 `applied-config.json`,状态接口现算一份来比;只读已存的数据,不调 core、不联网。从没通过本后端部署成功过(没有记录)时不判断,恒为「没有」;内核没在运行、算不出指纹时也是「没有」,接口不报错。不进指纹的:订阅的用量 / 更新时间 / 节点数、档案里的 `updates` / `traffic` / `shareRegions` / `serverInfo`、`dns.filter` 里的名单名字和自动更新计划(过滤是否按当前设置应用过才算)、本机的 resolv.conf 和局域网网段、规则集链接的远端内容。清掉它要再**部署**一次;`POST /service/core/restart` 只是让内核重读磁盘上的旧配置,不会清。没有 `container` / `conflictAutoStopped`(后端不自动停别的服务)。 `POST /service/core/{x}` 与 DNS 接管的配合:`stop` / `restart` 之前先撤销接管,撤销不成功回 500 且不动内核;`start` / `restart` 命令成功后按 `dns.mode` 对齐(等内核的 DNS 入站应答最多 20 秒),响应在原有的 `{ok, code, stderr, durationMs}` 之外,有话要说时多一个 `dnsNote`(例如对齐失败、DNS 保持原样),前端不认识这个字段时忽略即可;命令本身失败时不去对齐。后端进程启动时会先清上次异常退出遗留的接管(内核正常就保留,内核不在了就撤销)。
 
 ## `/api/openbox/site-latency`
 
@@ -471,6 +503,8 @@
 |---|---|---|---|---|
 | POST | `/api/openbox/site-latency` | `testSiteLatency` (api/openbox.ts) | OpenboxSiteLatencyRun | (sites: OpenboxSiteInput[]) |
 | GET | `/api/openbox/site-latency/history` | `fetchSiteLatencyHistory` (api/openbox.ts) | Partial<OpenboxSiteLatencyHistory> | () |
+
+实现约定(511 对齐):GET 不带参数按面板设置 `config/test-sites` 里的站点(缺项/整条缺失用默认四站)经当前分流真实测一轮,POST 用请求体 `{sites:[{id,url}]}`;站点 1–8 个、id 为小写字母数字横线、URL 必须是 http(s) 且主机非空,非法请求体统一 400 `站点表不合法(1–8 个,id 为小写字母数字横线)`(坏 JSON/数组/null/元素非对象同样处理);响应 `{sites, testedAt, history, timeoutMs}`,每个站点带 `id/name/url/icon`,结果含 `delay/node/ok`,history 按 id 保留最近记录。前端测试站点输入框红框与 `v-tip` 提示只按同一 URL 规则校验,空/非法地址不提交测速。`config/test-sites` 同时经 `/client/v1/:routerId/regions` 的 `testSites`(含 `iconSvg`)与 `testSettings`(speedtest-url/direct-test-url/timeout/low/medium 阈值)下发给 App。
 
 ## `/api/openbox/subscription-shares`
 
@@ -486,7 +520,7 @@
 
 ## `/api/openbox/subscriptions`
 
-实现约定(M1):错误码 400 = 输入有问题(含订阅内容里没有可用节点;以及登录来源那头出错——站点连不上 / 返回非 JSON / 找不到 API 地址 / 凭据失效 / `loginId` 不认),404 = 订阅不存在,502 = 订阅服务器那头出错(连不上 / 超时 / HTTP 非 2xx)。`url` 与 `urls` 同时给时 `url` 排第一;`content` 优先于地址。传 `urlEntries`(`[{url, enabled}]`)时以它为准,停用的链接保留在列表里但不拉取,至少要启用一条(400);记录里 `url` / `urls` 只含启用的,老记录按全部启用读。`directSubscription` / `directNodes`(布尔,没设置 = 开)控制这条订阅的链接主机 / 节点服务器地址是否进「订阅和节点站点直连」,只写出明确关掉的那个,改它们不重新拉取、`changed` 为真。时间戳 `createdAt` / `updatedAt` 是毫秒。`PATCH` 只改传了的字段,`autoUpdate` / `nodeDns` 传 `null` = 清除。`nodeDnsAuto` 只在和 `nodeDns` 一起传时有意义:`true` 表示这份地址是预览时按订阅原文 `dns` 段自动填的,`false` / 不传 = 手填(记录里存 `nodeDnsAuto`,手填即 `false`,下次预览不再覆盖)。`POST /preview` 与 `POST /login` 的响应带 `detectedNodeDns`(`{url[, bootstrap]}`),就是从原文 `dns` 段读出来的可用解析器;链接类订阅没有这项,响应里不出现;来源字段(`url` / `urls` / `urlEntries` / `content` / `loginId` / `userAgent`)一个都不传就沿用记录里的,不重新拉取(上游 v0.1.500 的保存也是这么判的)。登录来源:只带 `loginId` 时订阅地址由站点的账号接口现取(`internal/subs/login.go`),预览 / 保存 / 测速 / 定期更新都走同一条路;密码只在 `POST /login` 那一次出现,加密存进本机会话,`account.hasSavedPassword` 表示它还在。
+实现约定(M1):错误码 400 = 输入有问题(含订阅内容里没有可用节点;以及登录来源那头出错——站点连不上 / 返回非 JSON / 找不到 API 地址 / 凭据失效 / `loginId` 不认),404 = 订阅不存在,502 = 订阅服务器那头出错(连不上 / 超时 / HTTP 非 2xx)。`url` 与 `urls` 同时给时 `url` 排第一;`content` 优先于地址。传 `urlEntries`(`[{url, enabled}]`)时以它为准,停用的链接保留在列表里但不拉取,至少要启用一条(400);记录里 `url` / `urls` 只含启用的,老记录按全部启用读。`directSubscription` / `directNodes`(布尔,没设置 = 开)控制这条订阅的链接主机 / 节点服务器地址是否进「订阅和节点站点直连」,只写出明确关掉的那个,改它们不重新拉取、`changed` 为真。时间戳 `createdAt` / `updatedAt` 是毫秒。`PATCH` 只改传了的字段,`autoUpdate` / `nodeDns` 传 `null` = 清除。`nodeDnsAuto` 只在和 `nodeDns` 一起传时有意义:`true` 表示这份地址是预览时按订阅原文 `dns` 段自动填的,`false` / 不传 = 手填(511 记录里存 `nodeDnsManual`:手填为 `true`,自动/未设置为省略;列表响应输出 `nodeDnsManual`,不输出输入字段 `nodeDnsAuto`;旧 main 落盘的 `nodeDnsAuto` 读入时等价转换)。`kernelStale` 只在列表响应现算并始终输出(含 0),不落盘、不进 client bundle。`POST /preview` 与 `POST /login` 的响应带 `detectedNodeDns`(`{url[, bootstrap]}`),就是从原文 `dns` 段读出来的可用解析器;链接类订阅没有这项,响应里不出现;来源字段(`url` / `urls` / `urlEntries` / `content` / `loginId` / `userAgent`)一个都不传就沿用记录里的,不重新拉取(上游 v0.1.500 的保存也是这么判的)。登录来源:只带 `loginId` 时订阅地址由站点的账号接口现取(`internal/subs/login.go`),预览 / 保存 / 测速 / 定期更新都走同一条路;密码只在 `POST /login` 那一次出现,加密存进本机会话,`account.hasSavedPassword` 表示它还在。
 
 | 方法 | 路径 | 前端函数(文件:行) | 响应类型 | 参数 |
 |---|---|---|---|---|
@@ -500,6 +534,8 @@
 | PATCH | `/api/openbox/subscriptions/{x}` | `updateSubscription` (api/openbox.ts) | — | ( id: string, payload: { name?: string; url?: string; urls?: string[]; content?: |
 | POST | `/api/openbox/subscriptions/{x}/refresh` | `refreshSubscription` (api/openbox.ts) | — | ( id: string, renameOptions?: OpenboxRenameOptions, ) |
 | GET | `/api/openbox/subscriptions/updates?since={x}` | `fetchSubscriptionUpdates` (api/openbox.ts) | OpenboxSubscriptionUpdates { revision, nodesRevision } | (since: string, signal?) |
+
+> **2026-12-23 512～513 修正**：订阅与节点的写入（`POST /subscriptions`、`PATCH/DELETE /subscriptions/{id}`、`/order`、刷新、恢复）在同一 SQLite 事务里原子提交，写库失败整体回滚并返回错误。刷新与需要重新拉取的更新按订阅串行代际执行：旧请求被更新的请求抢先返回 `409 {"error":"subscription was refreshed by a newer request"}`；刷新期间记录被改名/开关等修改返回 `400 {"error":"subscription was modified while refreshing; refresh it again"}`，不覆盖新记录；慢更新遇到并发元数据修改会合并保留；定时刷新被取代时跳过并按 `[schedule] subscription <id> superseded by a newer refresh` 记录。
 
 实现约定(M4,订阅定时更新):订阅的 `autoUpdate` 由后端调度器执行(没有对应的 HTTP 接口)。`mode` 为 `hours` 时是上次更新后每隔 `hours` 小时;否则是上次更新那天起每隔 `days` 天的 `hour` 点(进程本地时区)。只更新订阅里的节点,不自动部署、不重启内核;节点变了以后 `service/status` 的 `pendingRestart`(原因 `nodes`)会提示。停用的订阅、没开定时的订阅、只有粘贴内容没有地址的订阅不更新。失败后 10 分钟 / 30 分钟 / 1 小时退避重试。
 
@@ -538,7 +574,7 @@
 | GET | `/api/openbox/traffic/usage` | `fetchTrafficUsage` (api/openbox.ts) | OpenboxTrafficUsage | () |
 
 > 实现约定(M3):四个接口都只接受 GET、响应 no-store。参数不合法回 400 加 `error`:`month` 要 `YYYY-MM`(缺省本月);`day` 必填 `YYYY-MM-DD`;`limit` 缺省 500(drill 前端传 200),范围 1 到 5000;`hour` 0 到 23(不给是整天);drill 的 `kind` / `by` 取 `client` / `node` / `host` 且不能相同,`key` 必填;`direct=0` 表示不统计直连,其余都统计。没有数据的日子 / 月份回空榜单和 0,不是 404。
-> 数据来源:后台每 10 秒读一次内核的 `/connections`(sing-box 官方 Clash API),总量取累计总量的增量(含已关闭的短连接),终端 / 节点 / 访问目标来自各连接的增量,所以 `other` = 总量 − 各节点之和 = 没采样到的短连接;节点取出站链第一项(实际出口),访问目标取域名、没有则取目的 IP。启动后第一次、以及内核断开重连后的第一次只建基线,不记数。「走直连」指走 `direct` 类型出站的连接,`direct.tag` 是配置里第一个 direct 出站的名字。终端的 `name` 取 DHCP 租约主机名,没有就不带;`self`(路由器自己的地址)暂不带。
+> 数据来源:后台每 10 秒读一次内核的 `/connections`(sing-box 官方 Clash API),总量取累计总量的增量(含已关闭的短连接),终端 / 节点 / 访问目标来自各连接的增量,所以 `other` = 总量 − 各节点之和 = 没采样到的短连接;节点取出站链第一项(实际出口),访问目标取域名、没有则取目的 IP。启动后第一次、以及内核断开重连后的第一次只建基线,不记数。「走直连」指走 `direct` 类型出站的连接,`direct.tag` 是配置里第一个 direct 出站的名字(mihomo 的 `DIRECT` / `REJECT` 展示为本地化的「直连」/「拒绝」)。节点维度会把内置 `DIRECT`/`REJECT` 与当前内核所有 direct 类型出站(如 `dnsmasq`)归并到主直连展示名,下钻按归并后的 key 可查到历史别名行;`self`(路由器自己的地址)由接口层按地址补 `lan`/`wan`/`other`。终端的 `name` 取 DHCP 租约主机名,没有就不带。
 > 存储:数据目录下 `traffic/`,每天一个 `YYYY-MM-DD.json`(24 小时合计加「终端 × 节点 × 访问目标」三维表)、最近 7 天另有 `YYYY-MM-DD.hours.json`(每小时各自的三维表,只看某个小时时用)、`index.json`(每天摘要与文件大小)。超过 30 天的日子只留访问量最大的 200 个访问目标,其余并入「其他」;超过档案 `traffic.keepMonths`(缺省 12,最多 36)个月的整天删除;只看某个小时、而那天的小时明细已过期时,榜单为空、小时合计仍在。`usage` 只读索引:`rows` 是三维表条数,`perDay` / `hourPerDay` / `oldPerDay` 取最近 14 天的平均文件大小。
 
 ## `/api/openbox/update`
@@ -559,6 +595,9 @@
 |---|---|---|---|---|
 | GET | `/api/storage` | `fetchRemoteSnapshot` (helper/persistentStorage.ts:85) | `{ entries: Record<string,string> }` | — |
 | PUT | `/api/storage` | `saveRemoteSnapshot` (helper/persistentStorage.ts:108) | `{ ok, count }`(前端不读响应体) | `{ entries }`,整体替换;只保留 `config/` 开头的字符串条目 |
+| PATCH | `/api/storage` | —(511 对齐,前端预留) | `{ ok, updated, removed }` | `{ entries?, removed? }`;合并 entries 并删除 removed,同样过滤非法条目 |
+
+实现约定(511 对齐):设置按 `config/<键>` 一行一条存 `app_storage`(裸键,不存 `openbox/` 前缀);PUT/PATCH 只接受字符串值,`config/access-password-authenticated` 丢弃,单个请求最多 2000 条、键最长 256 字节、请求体上限 4 MiB;`entries`/`removed` 不是合法形状回 400 `entries must be an object with string values` / `entries must be an object with string values and removed must be an array of keys`。前端 `persistentStorage.ts` 启动时先 GET 全量快照到 `localStorage`(只读成功后才允许回传),之后 `config/` 下写入经 400ms 防抖 PUT 全量快照;`config/test-sites`(测试站点 JSON 数组,id 固定 `baidu/google/openai/telegram`,字段 icon/name/url)随该链路持久化。`/api/background-image` 为单独一行 `__background_image__`(PUT 必须是 `data:image/` 开头,上限 12 MiB;DELETE 清空后 GET 返回空串)。备份导出的 `panelSettings` 只含 `config/` 开头的非 password 键,导入时整体替换且保留本机已有的名字含 password 的键;全新安装/恢复出厂由 `internal/panelseed` 播种 526 随包默认（81 条：`corner-radius=16`、`dashboard-transparent=75`、`blur-intensity=7`、`custom-background-enabled=true`、`custom-background-image=local-image-1788361724032`）与默认背景图，老库无背景时按 `openbox/repair/panel-defaults-20261228` 补一次（含背景开关）且不动用户调过的值；初次远端快照水合会派发 StorageEvent 更新 Vue 设置 ref。
 
 ## 已知缺口(前端在调、后端还没有,2026-11-23 对账)
 
@@ -600,6 +639,145 @@
 ### App 公开路由(对齐上游,已实现)
 
 - `GET /client/v1/home/:routerId` → `{ok:true}`。
-- `GET /client/v1/:routerId/regions` → `{groups, nodes, server, background, testSites}`。
+- `GET /client/v1/:routerId/regions` → `{groups, nodes, server, background, testSites, testSettings, version}`:其中 `testSites` 取面板设置 `config/test-sites`(缺省为随包四站 `baidu/google/openai/telegram`,每项补 `iconSvg`),`testSettings` 取 `config/speedtest-url` / `config/direct-test-url` / `config/speedtest-timeout` / `config/low-latency` / `config/medium-latency`(缺省 `http://www.gstatic.com/generate_204`、华为 connectivitycheck、5000/500/1000)。
 - `GET /client/v1/:routerId/background`:面板背景图(与 `config/:token/background` 同一张),只校验 routerId。
 - `GET /client/v1/:routerId/geodata/:tag`:规则库文件,只校验 routerId,不要求 token。
+
+## 后端设置页字段与接口补充（v0.1.511 对齐）
+
+- `GET/PUT /api/openbox/profile`：后端设置页使用/校验的字段包括 `directBypass`（默认 true）、`rejectQuic`、`bypassPorts` / `bypassPortsWhitelist` / `bypassPortsMode`、`mihomoTlsSniffPorts`、`ipv6` / `ipv6Proxy`（node/ipv4/bypass）、`tun.{stack,mtu,tcpMss}`、`testUrl` / `directTestUrl` / `testExpectedStatus`、`bandwidth.{intervalHours,intervalUnit,maxDownloadMB,startHour,endpoint,customUrl}`、`nodeScoreWeights.{latency,download,jitter}`（合计 100）、`traffic.keepMonths`、`updates.openbox.{auto,hour,days}`。`updates.openbox` 保存自动更新计划时不写 `channel`（下载通道固定 auto，由 `POST /api/openbox/update/run` 的 `channel` 参数表达）；`tun`、`bandwidth` 等对象的校验/规整规则见 `internal/profile`、`internal/bandwidth`。
+- `GET /api/openbox/bandwidth`：响应 `{dailyBytes,lastError,measurements,nodes,pendingBySubscription,running,settings,updatedAt}`；`settings` 按 511 口径省略未显式设置的 `intervalUnit`，且 `startHour` 仅在 `intervalUnit=days` 时返回；字段顺序 `intervalHours、intervalUnit、startHour、maxDownloadMB、endpoint、customUrl`；自定义 URL 只收公开 https；PUT profile 显式 `customUrl:""` 会清空旧地址（保留 customUrl 字段为 `""`）。
+- `GET/PUT /api/openbox/system/timezone`：返回/设置 `{zone,offset,zones,countries,local,platform}`；GET 的 `zones`/`countries` 与 511 列表一致（OpenWrt 调 `uci` + `/etc/init.d/system reload`，systemd 用 `timedatectl`）。
+- `GET /api/openbox/diagnostics`：`format=open-box-diagnostics` 的脱敏诊断快照，顶层 `dnsPort53/format/generatedAt/kernel/lastDeploy/logs/measurements/settings/subscriptions/system/versions`，`kernel` 含 `config/configMeta/flip/nftTables/processes/status`。
+- `GET /api/openbox/kernel/version` 返回 `{kernel,version,raw,ok,mihomoAvailable,mihomoInstalled}`；`GET /api/openbox/kernel/switch/preflight?kernel=` 返回 `{kernel,checks}` 或 `Accept: application/x-ndjson` 流式 8 项；`POST /api/openbox/kernel/switch` 始终 200 `{ok,code,stderr,warning?}`；`POST /api/openbox/factory-reset` 清空用户数据/密码后重新播种并停内核。
+- 备份 `GET /api/openbox/backup` 的 `panelSettings` 导出 `config/` 开头且名字不含 password 的键（含 `config/test-sites` 等）；`POST /api/openbox/backup/import` 先全量校验，再在单个 SQLite 事务里整体写入（失败整份回滚），保留本机名字含 password 的设置；`panelSettings` 导入经前端 `normalizeManagedStorageSnapshot` + `stabilizeManagedStorageSnapshot` 后应用。
+
+## 选择持久化与热更新协作（v0.1.516～517）
+
+- `PUT /api/controller/proxies/{group}`（经 `/api/controller` 反向代理）返回 2xx 且请求体 `{"name":"..."}` 合法时，后端用 `SetChoice` 在同一事务写入 `selections` 快照并保留同值 `selections-pending` 保护、立即把选择写回档案 `routing.policies[].default` / `routing.fallbackDefault`，再排一次在线热更新；热更新/部署成功后会按当前配置 selector 成员表迁移并消费待生效项，默认出口变化不计入分流待重启指纹（忽略 `default/fallbackDefault/notes`）。
+- 组改名会同一事务迁移 `selections` 与 `selections-pending` 的旧组名（新名已有值不覆盖，支持链式改名），并同一存储写事务更新档案 `routing.policies[].default`、`routing.fallbackDefault`、`clientRoutes[].outbound`。
+- 热更新/部署/内核切换失败或取消不提交选择；热更新在写配置、迁移选择、写直连规则集或提交选择失败时会回滚已应用的内核出站与盘上配置（`RollbackFailed` 表示回滚本身失败）。
+
+## 故障转移与内部保留出站（v0.1.516～517）
+
+- `PUT /api/controller/proxies/{tag}`（经 `/api/controller` 反向代理）在解析 body 前检查内部保留出站：`__fo:` / `__uf:` / `__ob:` 前缀的 PUT 默认返回 403 `{"message":"不允许直接切换内部保留出站"}`（`Cache-Control: no-store`），不转发内核、不触发选择持久化/热更新/failover 回调；仅计划中 `mode=selector` 且 `subTag` 匹配的手动故障转移页签由 `failover.IsManualLane` 放行（`__fo:reject`、自动 urltest 子组、`__uf:`、`__ob:` 一律拒绝）。
+- 合法 selector PUT 在转发前通知 failover `CancelForTags(group, choice)`（等待进行中的切换收尾后作废旧轮次），2xx 后执行选择快照/默认出口持久化并按同一 tags `RefreshForTags`（取消旧轮次、设 `manualRecheckAt=now`、`nextRoundAt=0` 立即强制复查）。
+- 运行状态存于 app_storage 原样 key `openbox/failover-state`，JSON `{ "groups": { "<groupId>": { "laneId": string|null, "at": ms|null, "lastSwitch": Switch|null, "laneOrder": string[], "reorder": Reorder|null } } }`；派生组（`derived:true`/`id` 前缀 `uf:`）不落盘，移除的组/页签状态随下一次落盘清理，内容未变不重复写。
+- 自动切换成功后：mihomo 内核且目标非 `__fo:`/`__uf:` 时重排 `mihomo.yaml` 对应 select 组 members（目标置首位）并合并 selections 快照，再异步 POST 控制接口 `/openbox/failover/connections`（body `{group,previous,selected,url,expected,maxAgeMS,reason?}`，`lane-failed`/空 reason 省略，3 次重试、间隔 1s、每次 10s/总 30s，失败只记日志）；其它内核非内部目标直接将 `[group]=target` 合并进 selections 快照。
+- `GET /api/openbox/failover/status`：`paused` 可出现 `kernel-mismatch`/`parent-missing`（缺 ref/subTag/rejectTag/proxy 或内核成员与计划不符）；mihomo 下计划拒绝目标「拒绝」会解析到内核实际成员 `REJECT`。热更新/部署在配置无变化且无 `selections-pending` 时不迁移/写选择，有待生效选择仍提交消费；迁移选择优先级为快照 < 实时/本次 applied < pending。
+
+## v0.1.516 内部原子回滚行为（无新增 HTTP 端点）
+- 部署（`POST /api/openbox/deploy`、服务启动/重启、DNS 过滤应用）：hijack 模式在部署期间临时安装 `inet openbox_dns_transition`（LAN 53 端口防泄露，放行路由器内网目的与 bypass 终端），结束/取消后删除；失败按 `dnsSync` 快照/回滚到直连恢复。
+- 内核切换（`POST /api/openbox/kernel/switch` 及 `/preflight`）：切换前对 DNS 接管做快照，切换失败/取消按快照恢复原接管现场；`dnsGuard` 预检对过渡规则做 `nft -c -f` 校验，切换期间安装/清理同一张表。
+- 热切换/热更新（`FlipSyncer`、`hotapply`、`/api/openbox/profile|subscriptions|groups|nodes` 的 applied）：入口旁路与 dnsmasq 转发可在线更新；失败/取消时交换 flags、入口文件与 nft 表、DNS 接管文件/UCI、`config.meta.json` 与内核出站/配置全部回滚，下一轮自动重试。
+- 入口文件：`entry-bypass.nft` / `mihomo-entry-bypass.nft` 写入失败时连同配置成对恢复；`WriteArtifacts` 任一伴生文件失败恢复已写文件；启动失败恢复 `mihomo` 原配置/入口/`router-kernel`/`mihomo-dnsmasq`/`config.meta.json`/`firewall-startup.conf` 与 DNS 快照。
+
+## 解锁调度接口（v0.1.514～517）
+
+- `GET /api/openbox/unlock-schedule/status` → 200：
+  `{"active":bool,"running":bool,"progress":{"done":n,"total":n},"schedule":{"intervalDays":1|3|7,"startHour":0..23},"lastRunAt":ms,"nextRunAt":ms,"dedupedNodes":n,"dedupedChecks":n,"correlatedHoldPlatforms":[],"lastError":"","hotApplyPending"?:bool,"hotApplyState"?:"applied|pending|failed","policies":{策略名:{"policyId","status":"active|inactive_builtin|inactive_manual|blocked|blocked_untested","logicalTarget","effectiveOutbound","filter":[],"filterMode":"and|or","matchedCount","totalCount","untestedCount","matchedNodes"?[],"untestedNodes"?[],"excludedManualLanes":bool,"updatedAt":ms}}}`。基线无解锁策略时 `active=false`、`nextRunAt=0`、`policies={}`。
+- `POST /api/openbox/unlock-schedule/run`（body 可空，可选 `{"force":bool}` 或 `?force=1`）→ 200：
+  `{"ok":true,"reason":"queued|running","started":bool,"status":{同上 Status}}`；同轮已在执行时 `started=false, reason="running"`，不重复开轮次。
+- `POST /api/openbox/node-info/{tag}/unlock`：原有手动解锁接口，结果写入解锁账本并触发调度器热应用（不新增响应字段）。
+- 相关错误文案：Profile 校验（`unlockSchedule.*`、`routing.policies[].unlockFilter*`、`routing.custom does not support unlockFilter*`、`fallback target routing does not support unlockFilter*`、Netflix full/originals 互斥）；热应用结构变化返回 `applied:{"ok":false,"reason":"route","message":"目标分流解锁规则结构已变更，需要重启内核后生效"}`。
+
+## 升级事务状态与策略显示排序（v0.1.514，无新增 HTTP 端点）
+
+- 升级事务状态不在 HTTP 接口中暴露：由 `scripts/update.sh` 在 `$INSTALL_ROOT/.update-tx/` 持久化（`state` 阶段、`components`、`old_version`、`swapped`、`new_only`、`initd-backup/`），下次升级预检自动恢复；面板插件升级接口仍为既有 `/api/openbox/update/*`。
+- `PUT /api/openbox/profile` 的 `routing.displayOrder`：面板保存改为串行合并并采用服务端返回顺序；失败回滚到上次已确认顺序并向调用方抛错，后端字段与校验不变。
+
+## 订阅登录事务、缓存与重名引用迁移（v0.1.515，无新增 HTTP 端点）
+
+- `POST /api/openbox/subscriptions/login`：登录成功后的会话先存内存 pending（仅内存保留明文密码，不落盘/不回传），响应 `loginId` 可立即用于预览；响应与预览的 `account` 带抓取时间 `at`（毫秒），默认 UA 为 `clash.meta/1.19.20`，不返回 `hasSavedPassword`。真正落盘发生在随后创建/更新订阅的同一 SQLite 事务内；只有目标记录 `autoUpdate.enabled=true` 时密码才在该事务内加密封存（失败返回 500 服务错误带 `保存登录密码失败: ...` 并整体回滚），未开启则只保存会话凭据不写密文；预览失败清理只清内存 pending。
+- `GET /api/openbox/subscriptions`：登录来源订阅的 `account.hasSavedPassword` 按当前会话是否确有密码密文动态返回（true 才出现，存储记录不带该字段）。
+- `PATCH /api/openbox/subscriptions/{id}`：登录来源从关闭切到开启 `autoUpdate.enabled=true` 且本地没有已保存密码时返回 400 原文「登录模式启用定期更新需要先填写密码并重新登录，以便本地保存用于自动刷新订阅链接」；重拉后节点名与链式代理/节点组/目标分流/兜底冲突返回 400 的 526 更新文案；任何写库/迁移失败整体回滚。
+- `POST /api/openbox/subscriptions/preview`：普通预览不自动重登、不降级，旧凭据失效直接返回站点错误（如 400「站点登录已失效,请在登录页重新登录」）；登录来源账号用量在响应头无 `subscription-userinfo` 时回落账号接口用量并返回 `usage`。
+- `/api/openbox/subscriptions/{id}/refresh` 与需要重拉的慢 `PATCH`：有已存密码密文且账号缓存过期时先尝试自动重登（失败后现有登录态仍可用则成功刷新并返回 `degraded:true` + `warning":"自动登录失败（…），已降级使用已有登录状态刷新"`），再失败退回记录上次订阅链接并返回 `degraded:true` + `自动登录失败（…）/站点登录刷新失败（…），已降级使用上次订阅链接刷新节点`；两边都失败错误为 `<主错误>；降级拉取上次订阅链接也失败:…`（无中间降级段）。刷新成功会把站点新订阅地址、账号 `at`、用量与 UA 写回记录。`SaveResult.degraded` 在降级告警时出现。
+- 节点名冲突错误文案：创建/保存 `%s的节点「%s」和%s同名,没有保存。请在这条订阅的改名规则里改掉这个名字,或者给%s换个名字`；更新/刷新 `更新后的节点「%s」和%s同名,这次更新没有保存(旧节点照用)。请在这条订阅的改名规则里改掉这个名字,或者给%s换个名字`。节点顶替/自动改名的引用迁移由后端在订阅写入事务内完成，不新增参数或端点。
+
+## 自动重命名节点身份字段（v0.1.516，无新增 HTTP 端点）
+
+- 节点 JSON（`openbox/nodes`、备份 `nodes[]`、客户端配置 `source.nodes[]`）新增可选 `autoRenameBase`：自动模板命名节点为含 `{seq}` 的模式串（如 `香港-{seq}` 或带订阅名前缀 `机场 | 香港-{seq}`）；手工改名/关闭自动改名节点不输出该字段。订阅刷新/慢修改在事务内用同一身份规则迁移选择快照、待生效选择、节点组、链式代理上游、策略默认出口/兜底、自定义分流、终端分流与共享服务器引用；无新增/变更路由或响应字段。
+
+## OpenWrt 离线安装包与安装脚本（v0.1.514、v0.1.515，无新增 HTTP 端点）
+
+- 发布产物新增 `open-box-<版本>-openwrt-<x64|arm64>.ipk`（opkg）与 `.apk`（apk）及各自 `.sha256`；包内钩子安装/升级时停旧服务等待内核退出，覆盖升级保留 `/opt/open-box/data`、`etc` 与已有 `data/panel-port`（无文件时旧库 2026/新装 3036），首次安装清理旧脚本文件；卸载走 `uninstall.sh` 并同步清理 opkg/apk 登记。
+- `sh install.sh --file <本地.tar.gz>`：跳过联网下载与在线依赖补齐，校验同目录 `.sha256`（若存在）、gzip/`meta.json`/架构/完整包内容，保留原安装包；`--file` 与 `--direct`/`--mirror` 互斥。下载或安装被 Ctrl+C/TERM 中断时终止下载子进程、清理半成品（含解包中断时已铺下的文件）/临时目录并以 130/143 退出。`update.sh` 下载取消同样终止子进程，离线依赖只提示不联网。
+
+## Docker 首次安装失败清理（v0.1.512，无新增 HTTP 端点）
+
+- `docker/install.sh` 在首次安装健康检查失败或安装未完成时删除本次创建且 `com.openbox.install-dir` 标签匹配当前 `$DIR` 的容器，清理 `$CONFIG.tmp` 与安装锁并保留配置/数据卷；覆盖安装失败仍恢复旧容器。无新增或变更 HTTP 接口。
+
+## 订阅代理出口字段与校验（v0.1.512，无新增 HTTP 端点）
+
+- `GET /api/openbox/subscriptions` 的订阅对象新增可选 `proxyOutbound`（非空才输出）；`POST /api/openbox/subscriptions`、`PATCH /api/openbox/subscriptions/{id}`、`POST /api/openbox/subscriptions/preview`、`POST /api/openbox/subscriptions/login`、`POST /api/openbox/subscriptions/node-share` 接受可选 `proxyOutbound`（字符串，trim 后最长 128 rune，空串清除），类型/长度错误分别返回 `proxyOutbound must be a string` / `proxyOutbound length exceeds limit`。列表不为新记录默认补 `directNodes:true`（旧记录已存 true 才输出；`directWebsite` / `directSubscription` 仍显式默认 true）。
+- 关闭 `directWebsite`（登录来源）或 `directSubscription` 且对应来源存在时保存 / 预览 / 登录必须提供 `proxyOutbound`，否则 400 `关闭官网直连或订阅链接直连时必须选择代理出口`；出口不存在或停用返回 `代理出口「%s」已不存在或已停用，请重新选择`；直连开着时允许保存任意非空 `proxyOutbound`（不校验存在性），粘贴来源（`content`，无 URL/账号）忽略并清空 `proxyOutbound`、不要求出口，URL 来源 `directWebsite=false` 但无账号不要求出口；刷新 / 重建在出口缺失或失效时返回对应 512 文案。后台拉取与登录经所选出口临时本地代理，回环主机（`localhost` / `127.0.0.0/8` / `::1`）跳过代理直接请求，实际经代理请求失败返回 `failed to fetch subscription: <Go error>`（直连仍 curl 错误格式）；内核配置为关闭直连的订阅官网/订阅链接域名生成到 `proxyOutbound` 的路由规则，后端通过内核 `GET /openbox/runtime` 探测与 `PUT /openbox/outbounds` 的 `runtime.routeRules` / `runtime.dnsRules` 在线热换代（写回 `config.json`；v0.1.525 第二条起 runtime route/dns 成功热换代各计 `applied.changed` +1）；面板订阅卡片显示「无出口」胶囊并产生系统告警。
+
+## 订阅预览快照 token（v0.1.512，无新增 HTTP 端点）
+
+- `POST /api/openbox/subscriptions/preview` 与 `POST /api/openbox/subscriptions/login` 成功响应新增可选 `previewToken`（UUID v4；仅预览 / 登录无 `warning`、`degraded` 时签发）；`POST /api/openbox/subscriptions/preview`、`POST /api/openbox/subscriptions`、`PATCH /api/openbox/subscriptions/{id}` 接受可选字符串 `previewToken`（非字符串按未传忽略；无效 / 过期 / 指纹不匹配时静默回退正常拉取）。
+- 快照为进程内缓存：15 分钟 TTL、最多 16 条，按来源（URL / URLs / 规范化 URL entries / trim 后 content / loginId / UA）与 `directSubscription` / `proxyOutbound`（登录来源另含 `directWebsite` 与会话站点 / UA；普通 URL/粘贴来源忽略 `directWebsite`）匹配；改名规则与启用前缀时的名称不参与匹配，命中时按当前名称 / 改名规则对原始解析结果重新改名。命中时预览 / 创建 / 更新跳过网络拉取与临时代理，创建 / 更新成功提交后消费 token（失败不消费），预览复用签发新 token；登录快照保留 pending 会话供保存事务封存密码。`PATCH` 仅在来源 / UA / 改名规则确实变化（或启用前缀时改名）才重建拉取，规则未变的保存不重复拉取。`previewToken` 不落盘、订阅列表与备份不输出；`node-share` 与测速的预览节点不复用快照。
+
+## 故障转移延迟缓存失效与 30 秒复测（v0.1.513，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口；内部行为：`/api/openbox/failover/status` 对应的故障转移管理器在决策切换前，若目标页签最近通过结果超过 30 秒（或缺少时间戳），先强制现网复测目标节点（single 唯一节点 / selector 当前选中 / urltest 当前选中成员）并重新决策后再切换，最多补测一次；复测失败不切该备用，urltest 选中成员明确失败判 down。自动切换成功与手动 selector 切换后调用 `latencyprobe.Scheduler.InvalidateTags` 清除相关节点共享结果缓存并推进代数（在途旧结果丢弃），不重置调度器 `lastTested`、不强制提前定时探测（多 WAN 切网按例外 H 不做）。状态响应移除 `recheckPending`，lane `role` 为 `primary` / `backup-N`；例行探测 priority `background`，复查轮固定 10 秒后再跑；间隔内 `refresh` 只重排决策不探测。
+
+## 连接页目标分流提示通知（v0.1.514，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口；连接页目标分流弹窗继续使用既有 `GET/POST/DELETE /api/openbox/profile/target-routing` 与目标连通性探测接口。前端把「部分规则集暂时无法核对」提示改为右上角 warning toast（key `target-routing-incomplete`），查询变化/卸载时关闭；错误、保存结果与测速错误继续使用 `target-routing-error` / `target-routing-test` 等右上角 toast，loading / 无命中 / 底部说明保留页内。
+
+## 节点池与连接采集边界（v0.1.516，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。内部节点池 `PoolNodes` / `Catalog` / `CatalogTx` 的活跃节点集合按上游 526 边界包含非空 `subscriptionId` 的孤立节点、排除空/缺失 `subscriptionId` 与停用订阅节点；`RestoreAppend` 对与 reserved 非节点出站名冲突的导入节点自动追加 `-2/-3` 后缀并计入 `restore.renamed`。
+- 流量采集接口（`/api/openbox/traffic/*` 与节点质量使用时长/流量）不再统计 `chains` 为空或首项为空的连接，避免「未知」节点行随采样波动；内核累计总量仍按连接快照总量增量记录，有效链但缺来源/域名的连接仍归「未知」。
+
+## 故障转移手动页签切换与已选节点保持（v0.1.520，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。`PUT /api/controller/proxies/{tag}` 对故障转移内部手动选择页签（`__fo:<groupID>:<laneID>`，计划或节点组存储中 `mode=selector`/`manual:true`）放行并保持已选节点；`__fo:reject`、自动 urltest 子组、`__uf:`、`__ob:` 仍返回 403 `不允许直接切换内部保留出站`。手动页签选择继续写入 `selections` 快照/待生效区并在部署或热更新后由选择迁移恢复；`__fo:` 不再被内部选择过滤剔除。
+
+## WireGuard 分享链接与 MTU（v0.1.520，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。订阅解析（含 base64 订阅、Clash、sing-box endpoints）新增 `wireguard://` / `wg://` 分享链接：节点字段为 `private_key`、`peer_public_key`、`local_address`、可选 `pre_shared_key`、可选 `mtu`；非法链接在预览/导入的 `skipped` 中类型为 `wireguard`、原因为 `invalid`。节点分享（`POST /api/openbox/subscriptions/node-share`）与公开 `/sub/<token>` 的链接输出在 WireGuard query 中增加 `mtu`；公开分享 sing-box 输出 endpoint 增加 `mtu`，Mihomo 代理输出增加 `mtu`；Clash 分享输出保持上游 520 的 private-key/public-key/ip 口径。
+- 诊断脱敏（`GET /api/openbox/diagnostics` 的分享链接替换）补充 `wg://` 前缀；`reserved` 字段在 520/526 分享链接与内核输出中不解析、不输出，仅随既有 `Node.Fields` 存储与指纹保留。
+
+## 私网策略 CIDR 分流与 TUN 排除（v0.1.520，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。`GET /api/openbox/config/preview` 与部署生成的 sing-box 配置中，启用目标分流的 `ipCidr` 及 IP 目标覆写若与私网段重叠，会从 `ip_is_private` 直连规则中挖掉（写为 logical AND 加 `ip_cidr` + `invert:true`），并把对应 punch CIDR 从 TUN `route_exclude_address` 排除表中挖出，使这些私网地址进入策略分流；本机 `localSubnets`、TUN 网段、回环、链路本地与组播保持受保护。Mihomo `mihomoTargetRules` 的 `GEOIP,lan` 直连规则同步改为 `AND((GEOIP,lan,no-resolve),(NOT,IP-CIDR punch)...)`，由 core 根据 `routing` 与 `localSubnets` 内部计算，不再接收旧 `policyDirectCidrs` 字段。
+
+## Clash 订阅导入 MASQUE 与 Mihomo 适配（v0.1.521，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。Clash 订阅解析（`POST /api/openbox/subscriptions/preview`、创建/更新、`POST /api/openbox/subscriptions/node-share` 等共用 `sub.Parse`）新增 `type: masque` 节点，字段为 `private_key`、`public_key`、`network`、`ip`、`ipv6`、`uri`、`sni`、`mtu`、`udp`、`handshake_timeout`、`skip_cert_verify`、`name_cert_verify`、`congestion_controller`、`cwnd`、`bbr_profile`、`ip_stack`、`remote_dns_resolve`、`dns`；非法节点在 `skipped` 中 `reason:"invalid"` 并带上游同款 detail（2026-12-26 实测补：`network` 仅 `h3-l4proxy`，`ip-stack` 运行时非 map/mode 非法及 x509 密钥解析失败按 mihomo 日志形态返回）。`POST /api/openbox/subscriptions/node-share` 对 masque 节点返回 400 `MASQUE 协议暂无通用分享链接格式，请通过订阅分享以 Clash 配置导出`。
+- `GET /api/openbox/config/preview` 与 Mihomo 部署配置中，masque 节点输出为 `type: masque` 的 Mihomo proxy；sing-box 配置生成（`configDetailed`/后端 sing-box 生成器）跳过 masque 等仅 Mihomo 节点，避免 `no outbound emitter for type: masque`。公开 `/sub/<token>` 的 Clash 输出包含 masque 字段，sing-box/base64 输出跳过仅 Mihomo 节点。
+
+## 订阅 MAX= 元数据行与多 UA 空响应诊断排序（v0.1.521，无新增 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。`POST /api/openbox/subscriptions/preview`、创建/更新/刷新及内容解析共用 `sub.Parse`：分享链接正文（含 base64 解码内容）忽略大小写不敏感的 `STATUS=` / `REMARKS=` / `MAX=` 元数据行（要求行内不含 `://`）；非法分享 scheme（不匹配 `^[a-zA-Z][a-zA-Z0-9+.-]*$`）在 `skipped` 中记录 `reason:"invalid"`、`type:""`。自动拉取按 526 的 8 个 UA 依次尝试，429 立即停止；全部失败时错误响应仍为 HTTP 400，正文为 `{"error":"…"}`：优先返回最佳空解析诊断（识别格式+skipped 线索 > 识别格式零节点 > 未知非空正文 > 未知空正文），否则传输/结构错误、HTTP 状态码聚合（去重升序、全部 401/403/404/410 机场拒绝、全部 5xx 服务器出错、其余通用拒绝，带实际去重 UA 数）或空正文诊断。未知格式与仅元数据内容返回 526 长文案（含网页订阅认证与同一出口 IP 提示）；识别格式零节点不再返回 500。`subscription-userinfo` 响应头解析不变。
+
+## 手动测速与解锁出口协调（v0.1.522，手动解锁新增 409/408）
+
+- `POST /api/openbox/node-info/{tag}/unlock` 新增出口协调错误响应：同一出口正有手动带宽测速（或其他前台占用）且 500ms 内未释放时返回 HTTP **409**，正文 `{"error":"同一出口正在测速，请稍后重试"}`；等待期间请求上下文取消返回 HTTP **408**，正文 `{"error":"请求已取消"}`。成功响应字段、缓存/刷新、账本与热应用行为不变；`GET /api/openbox/unlock-schedule/status`、`POST /api/openbox/unlock-schedule/run` 字段不变。
+- `POST /api/openbox/bandwidth/nodes/{name}` 与 `POST /api/openbox/bandwidth/subscriptions/{id}` 的请求/响应字段与既有错误映射（404/409 停用订阅）不变；后台定时解锁（`unlock-schedule` 轮次）在手动带宽待测、前台占用或带宽活动时让路/被抢占，不写失败账本并在释放后自动续跑，不新增接口。手动带宽在手动解锁期间排队时保持 pending 并在解锁结束后执行，不返回协调错误。
+- 出口协调按共享 Tracker 的域与资源重叠判断（带宽域 `bandwidth_manual`/`bandwidth_bg`，解锁域 `unlock_manual`/`unlock_bg`；默认 WAN `default-wan`，同域并行、跨域互斥/抢占）；HTTP 层仅手动解锁暴露上述 409/408，其它端点形状不变。
+
+## 停用订阅在代理页隐藏与启用订阅统计（v0.1.525，无新增/变更 HTTP 端点）
+
+- 无新增或变更 HTTP 接口。`GET /api/openbox/subscriptions` 仍返回全部订阅（含 `enabled:false`，缺省视为启用），`PATCH /api/openbox/subscriptions/{id}` 的 `enabled` 开关与 `POST /api/openbox/subscriptions/{id}/refresh` 契约不变；面板在代理页按 `enabled !== false` 过滤展示、批量刷新与测速，设置 → 订阅管理仍显示全部订阅并可通过既有 PATCH 重新启用。`GET /api/openbox/groups` 的 `availableNodes` 字段不变，面板以启用订阅名过滤出订阅节点名用于订阅页签全部测速与自动刷新候选。后端未改动。
+
+## Sing-Box 停用/删除订阅后闲置节点专用 DNS 与规则热加载（v0.1.525 第二条，无新增 HTTP 路由，补齐订阅 applied 响应字段）
+
+- 无新增或删除 HTTP 路由。`GET /api/openbox/subscriptions`、`PATCH /api/openbox/subscriptions/{id}`、`POST /api/openbox/subscriptions/{id}/refresh` 等既有契约保持不变；启用订阅的 `PATCH` 修改 `nodeDns` 现在计入 `changed=true` 并同步触发热应用，返回 `applied`。`applied` 补齐与 526 对齐的可选字段：失败原因码 `reason`（如 `dns-infrastructure`）与 `pendingRestart.details`（仅 pending 时输出明细数组）。
+- `POST /api/openbox/subscriptions` / `PATCH` / `refresh` 新增/变更节点专用 DNS 解析器且未在部署态时：HTTP 200，`applied={ok:false,changed:0,reason:"dns-infrastructure",message:"新增或变更的节点专用 DNS 需要重启内核后生效",pendingRestart:{pending:true,reasons:["dns","nodes"],details:["dns_node_resolver","nodes_and_groups"]}}`；改回部署态已有解析器后 `applied={ok:true,changed:0,pendingRestart:{pending:false,reasons:[]}}`。仅停用/删除订阅（解析器退役）时热应用成功且 `pendingRestart.pending=false`；同一内核进程内重新启用相同解析器同样热应用成功，不要求重启。
+- `pendingRestart.reasons` 输出顺序按 526 实测为 `dns`、`nodes`、`route`、`inbounds`、`system`（永远是数组）；`pendingRestart.details` 仅在 pending 时输出（固定明细顺序），`applied` 无失败原因时省略 `reason`。`GET /api/openbox/service/status` 的 `pendingRestart` 与上述 reasons/details 同口径（仅 Sing-Box 启用退役方向性逻辑，Mihomo 路径不变）。无其它请求字段或错误文案变化。
+
+## 批量刷新重启提示按最后内核状态（v0.1.525 第三条，无新增/变更 HTTP 接口）
+
+- 无新增、删除或变更 HTTP 路由与请求/响应字段。面板继续消费既有 `POST /api/openbox/subscriptions/{id}/refresh` 的 `changed` / `applied.pendingRestart` 与 `GET /api/openbox/service/status` 的 `pendingRestart`；后端返回结构不变。
+- 面板行为：批量刷新以最后一条带 `applied.pendingRestart` 的响应为准（包括 `pending:false`），提示前把该状态同步进共享服务状态；`changed && pendingRestart.pending` 优先显示按 `pendingRestart.details`/`reasons` 翻译的标准待重启提示（通知 `key=restart-pending`），共享提示显示成功则不再叠加订阅专用「部分变更需重启内核后生效」；内核未运行时回退订阅专用文案（同 key）；正常成功提示 `key=subscription-saved`；待重启签名清空时关闭 `restart-pending` 提示。`OpenboxSubscriptionSaveResult.applied` 前端类型补齐可选 `reason`（如 `dns-infrastructure`）与 `pendingRestart.details`。
+- 本地验证：真机 `.5` 526 与 `.6` 临时新面板 3 个 CDP 场景的 toast 文案/数量/类型、侧栏重启按钮状态与 refresh 调用顺序一致；`pendingRestart=false` 与 API 基线恢复校验通过。
+
+## 面板持久化存储与背景图同步（v0.1.512 #1083，无新增/变更 HTTP 路由）
+
+- 无新增、删除或变更后端 HTTP 路由与响应结构。面板继续使用既有 `GET/PUT/PATCH /api/storage` 与 `GET/PUT/DELETE /api/background-image`（后端已支持 PATCH 增量与背景图错误 `{message}`，本次后端未改动）。
+- `GET /api/storage`：面板启动时带 `cache:'no-store'` 拉取远端快照，仅接受 `config/` 白名单键（100 键：上游 99 键 + 本地 `config/speedtest-expected-status`）；远端非空合并写回本地，远端空且本地非空时整份 `PUT` 过滤快照，远端不可达且本地为空时进入延迟水合并在恢复后补拉合并。
+- 写回行为：本地变更 400ms debounce 后优先 `PATCH /api/storage` 仅提交变更键；收到 404/405/501 时回退整份 `PUT /api/storage` 过滤快照。离线/失败时待同步操作（set/remove）保存在本地 `openbox-storage-pending-v2` 并跨刷新保留，`online` 或退避重试（3/10/30/60s）恢复后提交；`beforeunload`/`pagehide`/`visibilitychange` 用 `keepalive` flush。认证状态未验证（`GET /api/auth/status` 失败）时不发 storage 请求、不安装存储 patch。
+- 背景图：`GET /api/background-image` 服务端优先（`cache:'no-store'`，可 abort），成功值回写 IndexedDB；服务端返回空值时清空 IndexedDB 与显示但保留背景设置键。`PUT /api/background-image` 失败按响应 `{message}` 或 `HTTP <status>` 抛出，面板 toast「背景图保存失败：{message}」（`backgroundImageSaveFailed`），不更新本地背景地址/IDB/样式；成功后才写入本地 `local-image-<ts>` 与 IDB。`DELETE /api/background-image` 为 best-effort，失败不影响本地清理。
