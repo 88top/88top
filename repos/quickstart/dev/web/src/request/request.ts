@@ -13,6 +13,17 @@ const baseURL = "/cgi-bin/luci/istore";
 const baseURL1 = "/cgi-bin/luci/admin";
 let reloading = false;
 const Request = <T>(url: string, data: RequestInit) => {
+  if (!["GET", "HEAD", "OPTIONS"].includes((data.method || "GET").toUpperCase())) {
+    const headers = new Headers(data.headers);
+    if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+    // uhttpd CGI exports Authorization, but drops custom HTTP headers. Carry
+    // only RAID request metadata; authentication still uses the root cookie.
+    const key = headers.get("Idempotency-Key"), ticket = headers.get("X-Storage-Confirmation");
+    if (url.startsWith("/raid/") && /^[a-f0-9]{32}$/.test(key || "") && /^[a-f0-9]{64}$/.test(ticket || "") && !headers.has("Authorization")) {
+      headers.set("Authorization", `QuickStart-Storage ${key}.${ticket}`);
+    }
+    data = { ...data, headers };
+  }
   if (url.indexOf("//") == -1) url = `${baseURL}${url}`;
   return Do<ResponseData<T>>(url, data).then((res) => {
     if (res?.data) {
@@ -42,7 +53,15 @@ const Request1 = <T>(url: string, data: RequestInit) => {
     return res;
   });
 };
+export const DdnstoDraft = {
+  save(draft: string, expectedDraft: string) { return Request<null>("/quickstart/set/", { method: "POST", body: JSON.stringify({key: "ddnsto_draft", type: "option", values: [draft], expectedDraft}) }); },
+};
 export const Network = {
+  InterfaceStatus: {
+    GET() {
+      return Request<NetworkInterfaceStatusResult>("/network/interface/status/", { method: "GET" });
+    },
+  },
   Statistics: {
     //网速统计
     GET() {
@@ -347,6 +366,27 @@ export const Nas = {
   },
 };
 export const Share = {
+	QuickSetup: {
+		POST(data: ShareQuickSetupRequest) {
+			return Request<null>("/share/quick-setup/", {
+				method: "POST",
+				headers: { "Content-Type": "application/json;charset=utf-8" },
+				body: JSON.stringify(data),
+			});
+		},
+	},
+	Runtime: {
+		GET() {
+			return Request<ShareRuntimeResponse>("/share/runtime/", { method: "GET" });
+		},
+		POST(data: ShareRuntimeConfig) {
+			return Request<null>("/share/runtime/", {
+				method: "POST",
+				headers: { "Content-Type": "application/json;charset=utf-8" },
+				body: JSON.stringify(data),
+			});
+		},
+	},
   User: {
     List: {
       GET() {
@@ -369,6 +409,17 @@ export const Share = {
     Update: {
       POST(data: ShareUserCreateRequest) {
         return Request<null>("/share/user/update/", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json;charset=utf-8",
+          },
+          body: JSON.stringify(data),
+        });
+      },
+    },
+    Delete: {
+      POST(data: ShareUserDeleteRequest) {
+        return Request<null>("/share/user/delete/", {
           method: "POST",
           headers: {
             "Content-Type": "application/json;charset=utf-8",
@@ -400,6 +451,17 @@ export const Share = {
     Update: {
       POST(data: ShareServiceCreateRequest) {
         return Request<null>("/share/service/update/", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json;charset=utf-8",
+          },
+          body: JSON.stringify(data),
+        });
+      },
+    },
+    Delete: {
+      POST(data: ShareServicDeleteRequest) {
+        return Request<null>("/share/service/delete/", {
           method: "POST",
           headers: {
             "Content-Type": "application/json;charset=utf-8",
@@ -715,7 +777,7 @@ export const Guide = {
     },
   },
   Ddnsto: {
-    POST(data: { token: string }) {
+    POST(data: { token: string; preserveAccount?: boolean; verifyOnly?: boolean }) {
       return Request<null>("/guide/ddnsto/", {
         method: "POST",
         headers: {
@@ -749,11 +811,12 @@ export const Raid = {
   //raid相关接口
   Create: {
     //创建raid
-    POST(data: { level: string; devicePaths: string[] }) {
+    POST(data: { level: string; devicePaths: string[] }, headers?: Record<string, string>) {
       return Request<null>("/raid/create/", {
         method: "POST",
         headers: {
           "Content-Type": "application/json;charset=utf-8",
+          ...headers,
         },
         body: JSON.stringify(data),
       });
@@ -761,11 +824,12 @@ export const Raid = {
   },
   Delete: {
     //删除raid
-    POST(data: { path: string; mountPath?: string; members: string[] }) {
+    POST(data: { path: string; mountPath?: string; members: string[] }, headers?: Record<string, string>) {
       return Request<null>("/raid/delete/", {
         method: "POST",
         headers: {
           "Content-Type": "application/json;charset=utf-8",
+          ...headers,
         },
         body: JSON.stringify(data),
       });
@@ -773,11 +837,12 @@ export const Raid = {
   },
   Add: {
     //扩充raid成员，新加入盘，并且直接投入使用
-    POST(data: { path: string; memberPath: string }) {
+    POST(data: { path: string; memberPath: string; checkRaidPartition?: boolean }, headers?: Record<string, string>) {
       return Request<null>("/raid/add/", {
         method: "POST",
         headers: {
           "Content-Type": "application/json;charset=utf-8",
+          ...headers,
         },
         body: JSON.stringify(data),
       });
@@ -785,11 +850,12 @@ export const Raid = {
   },
   Remove: {
     //删除raid成员
-    POST(data: { path: string; memberPath: string }) {
+    POST(data: { path: string; memberPath: string; checkRaidPartition?: boolean }, headers?: Record<string, string>) {
       return Request<null>("/raid/remove/", {
         method: "POST",
         headers: {
           "Content-Type": "application/json;charset=utf-8",
+          ...headers,
         },
         body: JSON.stringify(data),
       });
@@ -797,11 +863,12 @@ export const Raid = {
   },
   Recover: {
     //恢复raid成员，如果raid的成员盘满足最低数量，新增的盘则为预备盘
-    POST(data: { path: string; memberPath: string }) {
+    POST(data: { path: string; memberPath: string; checkRaidPartition?: boolean }, headers?: Record<string, string>) {
       return Request<null>("/raid/recover/", {
         method: "POST",
         headers: {
           "Content-Type": "application/json;charset=utf-8",
+          ...headers,
         },
         body: JSON.stringify(data),
       });
@@ -837,9 +904,10 @@ export const Raid = {
   },
   Autofix: {
     //扫描恢复raid
-    POST() {
+    POST(headers?: Record<string, string>) {
       return Request<unknown>("/raid/autofix/", {
         method: "POST",
+        headers,
       });
     },
   },
@@ -1013,7 +1081,167 @@ export const GuidePage = {
 };
 
 // 设备管理
-export const DeviceMangement = {
+const deviceRequest = Request;
+// Each client captures its network once; pending writes never follow a later selection.
+export const createDeviceManagement = (networkId?: string) => {
+  const Request: typeof deviceRequest = (url, data) => {
+    if (networkId === 'all' && (!['/lanctrl/v2/devices/', '/lanctrl/v2/device-traffic/'].includes(url.split('?')[0]) || data.method !== 'GET')) {
+      return Promise.reject(new Error('请选择设备所属的局域网'));
+    }
+    const separator = url.includes('?') ? '&' : '?';
+    return deviceRequest(networkId ? `${url}${separator}network=${encodeURIComponent(networkId)}` : url, data);
+  };
+return {
+  routerContextV2: {
+    GET() { return Request<any>("/lanctrl/v2/router-context/", { method: "GET" }); },
+  },
+  lanDeviceMigrationV2: {
+    PLAN() { return Request<any>("/lanctrl/v2/migration/plan/", { method: "GET" }); },
+    APPLY(data: { expectedVersion: string }) { return Request<any>("/lanctrl/v2/migration/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  rateLimitMigrationV2: {
+    PLAN() { return Request<any>("/lanctrl/v2/rate-limit-migration/plan/", { method: "GET" }); },
+    APPLY(data: { expectedVersion: string; plan: any }) { return Request<any>("/lanctrl/v2/rate-limit-migration/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    ROLLBACK(data: { migrationId: string }) { return Request<any>("/lanctrl/v2/rate-limit-migration/rollback/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  capabilityActionV2: {
+    PLAN(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/capability-action/plan/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    APPLY(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/capability-action/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  // 版本化设备清单（稳定身份、在线状态与历史地址）
+  deviceInventoryV2: {
+    GET() {
+      return Request<any>("/lanctrl/v2/devices/", {
+        method: "GET",
+      });
+    },
+    POST(data: { mac: string; alias?: string }) {
+      return Request<any>("/lanctrl/v2/devices/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) });
+    },
+  },
+  // 设备类型人工修正（稳定身份持久化，临时身份仅本次开机）
+  deviceClassificationV2: {
+    GET(deviceId: string) {
+      return Request<any>(`/lanctrl/v2/device-classification/?deviceId=${encodeURIComponent(deviceId)}`, {
+        method: "GET",
+      });
+    },
+    POST(data: { deviceId: string; action: "set" | "reset"; category?: string }) {
+      return Request<any>("/lanctrl/v2/device-classification/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json;charset=utf-8" },
+        body: JSON.stringify(data),
+      });
+    },
+  },
+  // 用户设备资料：Unicode 备注名与人工类型，不写入 DHCP
+  deviceProfileV2: {
+    GET(deviceId: string) {
+      return Request<any>(`/lanctrl/v2/device-profile/?deviceId=${encodeURIComponent(deviceId)}`, {
+        method: "GET",
+      });
+    },
+    POST(data: { deviceId: string; idempotencyKey?: string; action: "patch" | "reset" | "reset_brand" | "reset_category" | "reset_icon"; alias?: string; brand?: string; category?: string; iconMode?: "auto" | "manual"; iconKey?: string }) {
+      return Request<any>("/lanctrl/v2/device-profile/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json;charset=utf-8" },
+        body: JSON.stringify(data),
+      });
+    },
+  },
+  // 按稳定设备身份聚合的实时遥测
+  deviceTrafficV2: {
+    GET() {
+      return Request<any>("/lanctrl/v2/device-traffic/", {
+        method: "GET",
+      });
+    },
+  },
+  devicePolicyV2: {
+    GET(deviceId: string) {
+      return Request<any>(`/lanctrl/v2/device-policy/?deviceId=${encodeURIComponent(deviceId)}`, {
+        method: "GET",
+      });
+    },
+    POST(data: { [key: string]: any }) {
+      return Request<any>("/lanctrl/v2/device-policy/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json;charset=utf-8" },
+        body: JSON.stringify(data),
+      });
+    },
+  },
+  // 地址预留与上网路线使用同一 DHCP 事务，接口不暴露内部标签
+  deviceNetworkPolicyV2: {
+    GET(deviceId: string) {
+      return Request<any>(`/lanctrl/v2/device-network-policy/?deviceId=${encodeURIComponent(deviceId)}`, {
+        method: "GET",
+      });
+    },
+    PLAN(data: { [key: string]: any }) {
+      return Request<any>("/lanctrl/v2/device-network-policy/plan/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json;charset=utf-8" },
+        body: JSON.stringify(data),
+      });
+    },
+    APPLY(data: { [key: string]: any }) {
+      return Request<any>("/lanctrl/v2/device-network-policy/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) });
+    },
+  },
+  deviceRestrictionsV2: {
+    PLAN(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/device-restrictions/plan/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    APPLY(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/device-restrictions/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  rateLimitSettingsV2: {
+    PLAN(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/rate-limit-settings/plan/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    APPLY(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/rate-limit-settings/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  gatewayTargetsV2: {
+    GET() { return Request<any>("/lanctrl/v2/gateway-targets/", { method: "GET" }); },
+  },
+  gatewayTargetV2: {
+    PLAN(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/gateway-target/plan/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    APPLY(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/gateway-target/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    REFERENCES(targetId: string) { return Request<any>(`/lanctrl/v2/gateway-target-references/?targetId=${encodeURIComponent(targetId)}`, { method: "GET" }); },
+  },
+  lanDhcpSettingsV2: {
+    GET() { return Request<any>("/lanctrl/v2/lan-dhcp-settings/", { method: "GET" }); },
+    PLAN(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/lan-dhcp-settings/plan/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    APPLY(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/lan-dhcp-settings/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  floatingGatewayV2: {
+    GET() { return Request<any>("/lanctrl/v2/floating-gateway/", { method: "GET" }); },
+    PLAN(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/floating-gateway/plan/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    APPLY(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/floating-gateway/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    DRILL() { return Request<any>("/lanctrl/v2/floating-gateway/drill-plan/", { method: "GET" }); },
+  },
+  networkRulesV2: {
+    GET() { return Request<any>("/lanctrl/v2/network-rules/", { method: "GET" }); },
+    PLAN(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/network-rules/plan/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    APPLY(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/network-rules/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  deviceGroupsV2: {
+    GET() { return Request<any>("/lanctrl/v2/device-groups/", { method: "GET" }); },
+    POST(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/device-groups/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  trafficInsightsV2: {
+    GET(deviceId: string, range: string) { return Request<any>(`/lanctrl/v2/traffic-insights/?deviceId=${encodeURIComponent(deviceId)}&range=${encodeURIComponent(range)}`, { method: "GET" }); },
+    QUOTA(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/traffic-quota/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  advancedNetworkV2: {
+    GET(deviceId: string) { return Request<any>(`/lanctrl/v2/advanced-network/?deviceId=${encodeURIComponent(deviceId)}`, { method: "GET" }); },
+    PROBE(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/management-probe/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    WEBHOOK(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/network-webhook/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    EXPORT() { return Request<any>("/lanctrl/v2/policy-bundle/", { method: "GET" }); },
+    IMPORT_PLAN(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/policy-import/plan/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+    IMPORT_APPLY(data: { [key: string]: any }) { return Request<any>("/lanctrl/v2/policy-import/apply/", { method: "POST", headers: { "Content-Type": "application/json;charset=utf-8" }, body: JSON.stringify(data) }); },
+  },
+  devicePolicyRulesV2: {
+    GET() {
+      return Request<any>("/lanctrl/v2/device-policy/rules/", { method: "GET" });
+    },
+  },
   // 获取局域网内所有设备列表
   listDevices: {
     GET() {
@@ -1033,9 +1261,10 @@ export const DeviceMangement = {
   },
   //全局配置
   globalConfigs: {
-    GET() {
+    GET(signal?: AbortSignal) {
       return Request<any>("/lanctrl/globalConfigs/", {
         method: "GET",
+        signal,
       });
     },
   },
@@ -1117,6 +1346,9 @@ export const DeviceMangement = {
     },
   },
 };
+
+};
+export const DeviceMangement = createDeviceManagement();
 
 // 设备管理
 export const ModuleSettings = {

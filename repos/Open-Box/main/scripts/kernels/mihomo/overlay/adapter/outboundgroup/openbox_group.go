@@ -6,9 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"net"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,14 +37,168 @@ const (
 )
 
 type openBoxGroupOptions struct {
-	Bandwidth      bool                 `json:"bandwidth"`
-	Weights        *OB.NodeScoreWeights `json:"node_score_weights"`
-	ProbeTimeoutMs int                  `json:"probe_timeout_ms,omitempty"`
+	SessionAffinity bool                 `json:"session_affinity,omitempty"`
+	Bandwidth       bool                 `json:"bandwidth"`
+	Weights         *OB.NodeScoreWeights `json:"node_score_weights"`
+	ProbeTimeoutMs  int                  `json:"probe_timeout_ms,omitempty"`
 }
 type openBoxURLTest = URLTest
+
+// Scratch belongs to one pick. No data from a previous member set or a previous
+// probe is reused. Bound pooled slices and drop references when the pick ends.
+type selectionScratch struct {
+	snapshots []OB.CandidateProbeState
+	results   map[string]OB.ProbeResult
+	qualities map[string]OB.ProbeQuality
+	known     []C.Proxy
+	stale     C.Proxy
+}
+
+const maxPooledCandidates = 1024
+
+var selectionPool = sync.Pool{New: func() any { return new(selectionScratch) }}
+
+func (scratch *selectionScratch) release() {
+	if cap(scratch.snapshots) > maxPooledCandidates || cap(scratch.known) > maxPooledCandidates || len(scratch.results) > maxPooledCandidates {
+		return
+	}
+	scratch.stale = nil
+	clear(scratch.snapshots)
+	clear(scratch.known)
+	clear(scratch.results)
+	clear(scratch.qualities)
+	selectionPool.Put(scratch)
+}
+
+func untriedMembers(ps []C.Proxy, tried map[string]bool) []C.Proxy {
+	if len(tried) == 0 {
+		return ps
+	}
+	for i, p := range ps {
+		if !tried[p.Name()] {
+			continue
+		}
+		out := make([]C.Proxy, i, len(ps)-1)
+		copy(out, ps[:i])
+		for _, other := range ps[i+1:] {
+			if !tried[other.Name()] {
+				out = append(out, other)
+			}
+		}
+		return out
+	}
+	return ps
+}
+
+// Affinity belongs to this group instance. Replacing an unlock-derived pool
+// cannot carry a previous group's exits into the new policy.
+type exitKey struct {
+	source netip.Addr
+	host   string
+	ip     netip.Addr
+	port   uint16
+}
+
+type exitLease struct {
+	member  C.Proxy
+	expires time.Time
+}
+
+const maxExitLeases = 256
+const exitLeaseDuration = 5 * time.Minute
+
+func (g *OpenBoxGroup) exitKey(m *C.Metadata) (exitKey, bool) {
+	if !g.options.SessionAffinity || g.balance || g.options.Bandwidth || m == nil || m.Type == C.INNER || m.NetWork != C.TCP || !m.SrcIP.IsValid() || m.SrcIP.IsUnspecified() || m.DstPort == 0 {
+		return exitKey{}, false
+	}
+	key := exitKey{source: m.SrcIP.Unmap(), port: m.DstPort}
+	host := strings.TrimSuffix(m.RuleHost(), ".")
+	if len(host) > 253 {
+		return exitKey{}, false
+	}
+	if host != "" {
+		key.host = strings.ToLower(host)
+	} else {
+		if !m.DstIP.IsValid() {
+			return exitKey{}, false
+		}
+		key.ip = m.DstIP.Unmap()
+	}
+	return key, true
+}
+
+// Commit only after a successful dial. An existing lease has a fixed expiry
+// so sustained traffic cannot keep a slower exit indefinitely.
+func (g *OpenBoxGroup) rememberExit(m *C.Metadata, p C.Proxy, started time.Time) {
+	k, ok := g.exitKey(m)
+	if !ok || p == nil || p == g.EmptyFallback() {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	if failed := g.dialFailedTCP[p.Name()]; !failed.IsZero() && !started.After(failed) {
+		return
+	}
+	if g.exits == nil {
+		g.exits = make(map[exitKey]exitLease)
+	}
+	// Concurrent successful dials may finish out of order. The first
+	// successful lease stands until expiry or explicit invalidation.
+	if prev, ok := g.exits[k]; ok && now.Before(prev.expires) {
+		return
+	}
+	if len(g.exits) >= maxExitLeases {
+		var oldest exitKey
+		var expiry time.Time
+		for key, lease := range g.exits {
+			if !now.Before(lease.expires) {
+				delete(g.exits, key)
+				continue
+			}
+			if expiry.IsZero() || lease.expires.Before(expiry) {
+				oldest, expiry = key, lease.expires
+			}
+		}
+		if len(g.exits) >= maxExitLeases {
+			delete(g.exits, oldest)
+		}
+	}
+	k.host = strings.Clone(k.host)
+	g.exits[k] = exitLease{p, now.Add(exitLeaseDuration)}
+}
+
+func (g *OpenBoxGroup) consistentExitLocked(m *C.Metadata, baseline C.Proxy, ps []C.Proxy, results map[string]OB.ProbeResult, now time.Time, window time.Duration) C.Proxy {
+	k, ok := g.exitKey(m)
+	if !ok {
+		return baseline
+	}
+	lease, ok := g.exits[k]
+	if !ok {
+		return baseline
+	}
+	p := lease.member
+	if !now.Before(lease.expires) || g.inDialCooldownWithResultLocked(p.Name(), false, now, false, results[p.Name()]) {
+		delete(g.exits, k)
+		return baseline
+	}
+	if !slices.Contains(ps, p) || !probeResultHealthy(results[p.Name()], now, window) {
+		// Match the baseline's one-failure grace period, but never revive
+		// a removed member or a replacement with the same name.
+		if OB.HoldCurrentFor(p, OB.Condition(p.Name(), g.testUrl, g.expectedStatus)) && slices.Contains(g.GetProxies(false), p) {
+			return p
+		}
+		delete(g.exits, k)
+		return baseline
+	}
+	return p
+}
+
 type OpenBoxGroup struct {
+	exits map[exitKey]exitLease
 	*openBoxURLTest
 	mu            sync.Mutex
+	delayChecks   map[groupDelayKey]*groupDelayCheck
 	options       openBoxGroupOptions
 	balance       bool
 	interval      time.Duration
@@ -54,6 +211,7 @@ type OpenBoxGroup struct {
 	dialFailedTCP map[string]time.Time
 	dialFailedUDP map[string]time.Time
 	dialProbeAt   map[string]time.Time
+	lastRefresh   time.Time
 	stalls        map[string]int
 	accelRunning  atomic.Bool
 }
@@ -94,6 +252,11 @@ func (g *OpenBoxGroup) Type() C.AdapterType {
 	}
 	return C.URLTest
 }
+
+// ProbeInterval is the configured reuse interval, without the adaptive
+// freshness extension used to keep a large group's selection stable.
+func (g *OpenBoxGroup) ProbeInterval() time.Duration { return g.interval }
+
 func (g *OpenBoxGroup) freshWindow() time.Duration {
 	return OB.EffectiveFreshWindow(g.interval, len(g.GetProxies(false)))
 }
@@ -106,7 +269,7 @@ func probeResultHealthy(r OB.ProbeResult, now time.Time, window time.Duration) b
 }
 
 func (g *OpenBoxGroup) healthyWithWindow(p C.Proxy, now time.Time, window time.Duration) bool {
-	return probeResultHealthy(OB.Result(OB.Condition(p.Name(), g.testUrl, g.expectedStatus)), now, window)
+	return probeResultHealthy(OB.ResultFor(p, OB.Condition(p.Name(), g.testUrl, g.expectedStatus)), now, window)
 }
 func (g *OpenBoxGroup) healthy(p C.Proxy, now time.Time) bool {
 	return g.healthyWithWindow(p, now, g.freshWindow())
@@ -135,15 +298,29 @@ func (g *OpenBoxGroup) InspectMemberUsage(proxy C.Proxy, c OB.ProbeCondition) (m
 	}
 	g.mu.Lock()
 	used := g.currentTCP == proxy || g.currentUDP == proxy
+	if !used && len(g.exits) != 0 {
+		now := time.Now()
+		for _, lease := range g.exits {
+			if lease.member == proxy && now.Before(lease.expires) {
+				used = true
+				break
+			}
+		}
+	}
 	g.mu.Unlock()
 	return true, used
 }
 
-func (g *OpenBoxGroup) inDialCooldownLocked(name string, udp bool, now time.Time, mutate bool) bool {
-	return g.inDialCooldownWithResultLocked(name, udp, now, mutate, OB.ProbeResult{}, false)
+func (g *OpenBoxGroup) inDialCooldownLocked(p C.Proxy, udp bool, now time.Time, mutate bool) bool {
+	name := p.Name()
+	var r OB.ProbeResult
+	if !udp && !g.dialFailedTCP[name].IsZero() {
+		r = OB.ResultFor(p, OB.Condition(name, g.testUrl, g.expectedStatus))
+	}
+	return g.inDialCooldownWithResultLocked(name, udp, now, mutate, r)
 }
 
-func (g *OpenBoxGroup) inDialCooldownWithResultLocked(name string, udp bool, now time.Time, mutate bool, r OB.ProbeResult, hasResult bool) bool {
+func (g *OpenBoxGroup) inDialCooldownWithResultLocked(name string, udp bool, now time.Time, mutate bool, r OB.ProbeResult) bool {
 	failedMap := g.dialFailedTCP
 	if udp {
 		failedMap = g.dialFailedUDP
@@ -152,16 +329,12 @@ func (g *OpenBoxGroup) inDialCooldownWithResultLocked(name string, udp bool, now
 	if failedAt.IsZero() {
 		return false
 	}
-	if !udp {
-		if !hasResult {
-			r = OB.Result(OB.Condition(name, g.testUrl, g.expectedStatus))
+	// A successful test already in progress when this dial failed cannot prove recovery.
+	if !udp && r.Err == nil && r.Delay > 0 && r.StartedAt.After(failedAt) {
+		if mutate {
+			delete(failedMap, name)
 		}
-		if !r.Time.IsZero() && r.Err == nil && r.Delay > 0 && r.Time.After(failedAt) {
-			if mutate {
-				delete(failedMap, name)
-			}
-			return false
-		}
+		return false
 	}
 	if now.Sub(failedAt) >= openBoxDialFailCooldown {
 		if mutate {
@@ -189,6 +362,11 @@ func (g *OpenBoxGroup) recordDialFailure(p C.Proxy, udp bool) {
 			g.dialFailedTCP = map[string]time.Time{}
 		}
 		g.dialFailedTCP[p.Name()] = now
+		for key, lease := range g.exits {
+			if lease.member == p {
+				delete(g.exits, key)
+			}
+		}
 	}
 	if g.dialProbeAt == nil {
 		g.dialProbeAt = map[string]time.Time{}
@@ -199,15 +377,20 @@ func (g *OpenBoxGroup) recordDialFailure(p C.Proxy, udp bool) {
 	}
 	g.mu.Unlock()
 	if shouldProbe {
-		g.triggerCriticalProbe(p)
+		// The health check is TCP. UDP cools independently and can share an existing check.
+		var after time.Time
+		if !udp {
+			after = now
+		}
+		g.triggerProbe(p, true, after)
 	}
 }
 
 func (g *OpenBoxGroup) triggerCriticalProbe(p C.Proxy) {
-	g.triggerCriticalProbeWithForce(p, true)
+	g.triggerProbe(p, true, time.Time{})
 }
 
-func (g *OpenBoxGroup) triggerCriticalProbeWithForce(p C.Proxy, force bool) {
+func (g *OpenBoxGroup) triggerProbe(p C.Proxy, force bool, after time.Time) {
 	if p == nil || p == g.EmptyFallback() || g.testUrl == "" {
 		return
 	}
@@ -225,6 +408,7 @@ func (g *OpenBoxGroup) triggerCriticalProbeWithForce(p C.Proxy, force bool) {
 		}
 		probeCtx := OB.WithProbeOptions(context.Background(), OB.ProbeOptions{
 			Force:    force,
+			After:    after,
 			Interval: interval,
 			Priority: "critical",
 			Timeout:  probeTimeout,
@@ -269,49 +453,42 @@ func (g *OpenBoxGroup) recordHedgeOutcome(winner string, stalled []C.Proxy) {
 	}
 }
 
-func (g *OpenBoxGroup) candidatesLocked(udp bool, tried map[string]bool, touch, mutate bool, now time.Time, window time.Duration) ([]C.Proxy, []C.Proxy, []C.Proxy, bool, C.Proxy, map[string]OB.ProbeResult) {
+func (g *OpenBoxGroup) candidatesLocked(scratch *selectionScratch, udp bool, tried map[string]bool, touch, mutate bool, now time.Time, window time.Duration) ([]C.Proxy, []C.Proxy, []C.Proxy, bool, C.Proxy, map[string]OB.ProbeResult) {
 	proxies := g.GetProxies(touch)
-	snapshots := OB.SnapshotCandidates(proxies, g.testUrl, g.expectedStatus)
-	probeResults := make(map[string]OB.ProbeResult, len(proxies))
-	knownFull, knownUntried := []C.Proxy{}, []C.Proxy{}
-	unknownFull, unknownUntried := []C.Proxy{}, []C.Proxy{}
-	cooledFull, cooledUntried := []C.Proxy{}, []C.Proxy{}
-	emergencyFull, emergencyUntried := []C.Proxy{}, []C.Proxy{}
+	scratch.snapshots = OB.SnapshotCandidatesInto(scratch.snapshots, proxies, g.testUrl, g.expectedStatus)
+	if scratch.results == nil {
+		scratch.results = make(map[string]OB.ProbeResult, len(proxies))
+	}
+	probeResults := scratch.results
+	if cap(scratch.known) < len(proxies) {
+		scratch.known = make([]C.Proxy, 0, len(proxies))
+	}
+	knownFull := scratch.known[:0]
+	var unknownFull, cooledFull []C.Proxy
 	for i, p := range proxies {
 		if udp && !p.SupportUDP() {
 			continue
 		}
 		name := p.Name()
-		snap := snapshots[i]
+		snap := scratch.snapshots[i]
 		probeResults[name] = snap.Result
-		isTried := tried[name]
-		emergencyFull = append(emergencyFull, p)
-		if !isTried {
-			emergencyUntried = append(emergencyUntried, p)
-		}
 		if snap.ConfirmedFail {
 			continue
 		}
-		if g.inDialCooldownWithResultLocked(name, udp, now, mutate, snap.Result, true) {
+		if g.inDialCooldownWithResultLocked(name, udp, now, mutate, snap.Result) {
 			cooledFull = append(cooledFull, p)
-			if !isTried {
-				cooledUntried = append(cooledUntried, p)
-			}
 			continue
 		}
 		r := snap.Result
 		if probeResultHealthy(r, now, window) {
 			knownFull = append(knownFull, p)
-			if !isTried {
-				knownUntried = append(knownUntried, p)
-			}
 		} else if r.Time.IsZero() || now.Sub(r.Time) > window {
 			unknownFull = append(unknownFull, p)
-			if !isTried {
-				unknownUntried = append(unknownUntried, p)
-			}
 		}
 	}
+	scratch.known = knownFull
+	knownUntried := untriedMembers(knownFull, tried)
+	unknownUntried := untriedMembers(unknownFull, tried)
 	var coldUpgrade C.Proxy
 	if g.options.Bandwidth && OB.DownloadWeightEnabled(g.options.Weights) && len(unknownUntried) > 0 {
 		maxKnownTier := -1
@@ -369,46 +546,67 @@ func (g *OpenBoxGroup) candidatesLocked(udp bool, tried map[string]bool, touch, 
 	if len(unknownUntried) > 0 {
 		return unknownFull, unknownUntried, nil, false, nil, probeResults
 	}
-	if len(cooledUntried) > 0 {
+	if cooledUntried := untriedMembers(cooledFull, tried); len(cooledUntried) > 0 {
 		return cooledFull, cooledUntried, nil, false, nil, probeResults
 	}
 	// Do not fall back to REJECT for a full health-check interval when a non-empty
 	// group had a transient all-nodes outage. Retry real members and schedule a fast check.
-	if len(emergencyUntried) > 0 {
+	emergencyFull := proxies
+	if udp {
+		emergencyFull = make([]C.Proxy, 0, len(proxies))
+		for _, p := range proxies {
+			if p.SupportUDP() {
+				emergencyFull = append(emergencyFull, p)
+			}
+		}
+	}
+	if emergencyUntried := untriedMembers(emergencyFull, tried); len(emergencyUntried) > 0 {
 		return emergencyFull, emergencyUntried, emergencyUntried, false, nil, probeResults
 	}
 	return nil, nil, nil, false, nil, probeResults
 }
 
 func (g *OpenBoxGroup) collectProbesLocked(ps []C.Proxy, now time.Time, window time.Duration) map[string]OB.ProbeQuality {
-	if len(ps) == 0 {
-		return map[string]OB.ProbeQuality{}
-	}
-	tags := make([]string, len(ps))
-	for i, p := range ps {
-		tags[i] = p.Name()
-	}
 	expected := OB.Condition("", "", g.expectedStatus).Expected
-	probes := OB.SnapshotHealthyQualities(tags, g.testUrl, expected, now, window)
-	for name, probe := range probes {
-		probes[name] = OB.Bandwidth.MergeQuality(name, g.testUrl, expected, probe, now)
-	}
+	probes := OB.SnapshotProxyQualities(ps, g.testUrl, expected, now, window)
+	OB.Bandwidth.MergeQualities(probes, g.testUrl, expected, now)
 	return probes
 }
 
-func (g *OpenBoxGroup) collectSelectionProbesLocked(ps []C.Proxy, now time.Time, window time.Duration, coldUnknown bool) map[string]OB.ProbeQuality {
-	probes := g.collectProbesLocked(ps, now, window)
+func (g *OpenBoxGroup) collectSelectionProbesLocked(scratch *selectionScratch, ps []C.Proxy, now time.Time, window time.Duration, coldUnknown bool) map[string]OB.ProbeQuality {
+	expected := OB.Condition("", "", g.expectedStatus).Expected
+	scratch.qualities = OB.SnapshotProxyQualitiesInto(scratch.qualities, ps, g.testUrl, expected, now, window)
+	probes := scratch.qualities
 	if len(probes) == 0 && (coldUnknown || (g.options.Bandwidth && OB.DownloadWeightEnabled(g.options.Weights))) {
-		expected := OB.Condition("", "", g.expectedStatus).Expected
 		for _, p := range ps {
-			name := p.Name()
-			probes[name] = OB.Bandwidth.MergeQuality(name, g.testUrl, expected, OB.ProbeQuality{}, now)
+			probes[p.Name()] = OB.ProbeQuality{}
 		}
 	}
+	OB.Bandwidth.MergeQualities(probes, g.testUrl, expected, now)
 	return probes
 }
 
-func (g *OpenBoxGroup) baselineLocked(fullPs, ps []C.Proxy, tried map[string]bool, udp bool, now time.Time, window time.Duration, applyHold, commitCurrent, coldUnknown bool, probeResults map[string]OB.ProbeResult) (C.Proxy, map[string]float64, map[string]OB.ProbeQuality) {
+// Long-interval pools keep their normal scheduling window. On real traffic,
+// recheck at most one aging contender per group, never the entire pool.
+const (
+	refreshAge     = 10 * time.Minute
+	refreshSpacing = 30 * time.Second
+)
+
+func (g *OpenBoxGroup) takeRefreshLocked(p C.Proxy, reserve, udp bool, tried map[string]bool, now time.Time) C.Proxy {
+	if p == nil || !reserve || udp || len(tried) != 0 || g.balance || g.interval <= refreshAge ||
+		now.Sub(g.lastRefresh) < refreshSpacing || now.Sub(g.dialProbeAt[p.Name()]) < openBoxDialProbeMinSpacing {
+		return nil
+	}
+	if g.dialProbeAt == nil {
+		g.dialProbeAt = make(map[string]time.Time)
+	}
+	g.lastRefresh = now
+	g.dialProbeAt[p.Name()] = now
+	return p
+}
+
+func (g *OpenBoxGroup) baselineLocked(scratch *selectionScratch, fullPs, ps []C.Proxy, tried map[string]bool, udp bool, now time.Time, window time.Duration, applyHold, commitCurrent, coldUnknown bool, probeResults map[string]OB.ProbeResult) C.Proxy {
 	current := g.currentTCP
 	since := g.sinceTCP
 	if udp {
@@ -421,7 +619,7 @@ func (g *OpenBoxGroup) baselineLocked(fullPs, ps []C.Proxy, tried map[string]boo
 				return r
 			}
 		}
-		return OB.Result(OB.Condition(p.Name(), g.testUrl, g.expectedStatus))
+		return OB.ResultFor(p, OB.Condition(p.Name(), g.testUrl, g.expectedStatus))
 	}
 	best := ps[0]
 	bestRawDelay := resultOf(best).Delay
@@ -435,7 +633,7 @@ func (g *OpenBoxGroup) baselineLocked(fullPs, ps []C.Proxy, tried map[string]boo
 	var scores map[string]float64
 	var scored bool
 	if g.options.Bandwidth {
-		fullProbes = g.collectSelectionProbesLocked(fullPs, now, window, coldUnknown)
+		fullProbes = g.collectSelectionProbesLocked(scratch, fullPs, now, window, coldUnknown)
 		scores, scored = OB.Bandwidth.QualityScoresForUntried(fullProbes, tried, now, g.options.Weights)
 	}
 	if scored {
@@ -479,6 +677,29 @@ func (g *OpenBoxGroup) baselineLocked(fullPs, ps []C.Proxy, tried map[string]boo
 				}
 			}
 		}
+		// Don't let an old latency win (even via tolerance) over a fresh
+		// candidate. Keep the original fallback if every sample is old.
+		// Scored groups retain their ranking and tiers.
+		if !udp && !g.balance && g.interval > refreshAge && !coldUnknown &&
+			probeResultHealthy(resultOf(best), now, window) && now.Sub(resultOf(best).Time) > refreshAge {
+			scratch.stale = best
+			if !g.options.Bandwidth {
+				var fresh C.Proxy
+				for _, p := range ps {
+					r := resultOf(p)
+					if probeResultHealthy(r, now, refreshAge) && (fresh == nil || r.Delay < resultOf(fresh).Delay) {
+						fresh = p
+					}
+				}
+				if fresh != nil {
+					best = fresh
+					if current != nil && slices.Contains(ps, current) && probeResultHealthy(resultOf(current), now, refreshAge) &&
+						uint32(resultOf(current).Delay) <= uint32(resultOf(fresh).Delay)+uint32(g.tolerance) {
+						best = current
+					}
+				}
+			}
+		}
 		if commitCurrent && (best != current || (scored && since.IsZero())) {
 			nextSince := time.Time{}
 			if scored && probeResultHealthy(resultOf(best), now, window) {
@@ -491,7 +712,7 @@ func (g *OpenBoxGroup) baselineLocked(fullPs, ps []C.Proxy, tried map[string]boo
 			}
 		}
 	}
-	return best, scores, fullProbes
+	return best
 }
 
 func (g *OpenBoxGroup) pick(m *C.Metadata, tried map[string]bool, reserve bool) C.Proxy {
@@ -515,13 +736,16 @@ func (g *OpenBoxGroup) pickInternal(m *C.Metadata, tried map[string]bool, reserv
 	now := time.Now()
 	window := g.freshWindow()
 	holdCurrent := !g.balance && current != nil && (!udp || current.SupportUDP()) && !tried[current.Name()] &&
-		!g.inDialCooldownLocked(current.Name(), udp, now, mutate) &&
-		OB.HoldCurrent(OB.Condition(current.Name(), g.testUrl, g.expectedStatus))
-	if holdCurrent {
+		!g.inDialCooldownLocked(current, udp, now, mutate) &&
+		OB.HoldCurrentFor(current, OB.Condition(current.Name(), g.testUrl, g.expectedStatus))
+	preferExit := g.options.SessionAffinity && reserve && !udp && len(tried) == 0 && len(g.exits) != 0
+	if holdCurrent && !preferExit {
 		g.mu.Unlock()
 		return current
 	}
-	fullPs, ps, emergency, coldUnknown, coldUpgrade, probeResults := g.candidatesLocked(udp, tried, touch, mutate, now, window)
+	scratch := selectionPool.Get().(*selectionScratch)
+	defer scratch.release()
+	fullPs, ps, emergency, coldUnknown, coldUpgrade, probeResults := g.candidatesLocked(scratch, udp, tried, touch, mutate, now, window)
 	if len(emergency) > 0 && reserve {
 		if g.dialProbeAt == nil {
 			g.dialProbeAt = map[string]time.Time{}
@@ -533,6 +757,11 @@ func (g *OpenBoxGroup) pickInternal(m *C.Metadata, tried map[string]bool, reserv
 				break
 			}
 		}
+	}
+	if holdCurrent {
+		chosen := g.consistentExitLocked(m, current, ps, probeResults, now, window)
+		g.mu.Unlock()
+		return chosen
 	}
 	if len(ps) == 0 {
 		g.mu.Unlock()
@@ -549,14 +778,13 @@ func (g *OpenBoxGroup) pickInternal(m *C.Metadata, tried map[string]bool, reserv
 		}
 		g.cursor++
 		tags := make([]string, len(ps))
-		weights := make(map[string]float64, len(ps))
+		var weights map[string]float64
 		freshDelays := make([]uint16, len(ps))
 		minDelay := uint16(0)
 		allFreshDelay := true
 		for idx, p := range ps {
 			name := p.Name()
 			tags[idx] = name
-			weights[name] = 1
 			if r := probeResults[name]; probeResultHealthy(r, now, window) {
 				freshDelays[idx] = r.Delay
 				if minDelay == 0 || r.Delay < minDelay {
@@ -566,12 +794,15 @@ func (g *OpenBoxGroup) pickInternal(m *C.Metadata, tried map[string]bool, reserv
 				allFreshDelay = false
 			}
 		}
-		usedBandwidthWeights := false
 		if g.options.Bandwidth {
-			fullProbes := g.collectSelectionProbesLocked(fullPs, now, window, coldUnknown)
-			if _, measuredWeights, ok := OB.Bandwidth.LoadBalanceWeightsForUntried(fullProbes, tried, now, g.options.Weights); ok && len(measuredWeights) > 0 {
-				weights = measuredWeights
-				usedBandwidthWeights = true
+			fullProbes := g.collectSelectionProbesLocked(scratch, fullPs, now, window, coldUnknown)
+			_, weights, _ = OB.Bandwidth.LoadBalanceWeightsForUntried(fullProbes, tried, now, g.options.Weights)
+		}
+		usedBandwidthWeights := len(weights) > 0
+		if !usedBandwidthWeights {
+			weights = make(map[string]float64, len(ps))
+			for _, tag := range tags {
+				weights[tag] = 1
 			}
 		}
 		// Match sing-box non-bandwidth load balance: keep load first (weights < 2),
@@ -593,8 +824,11 @@ func (g *OpenBoxGroup) pickInternal(m *C.Metadata, tried map[string]bool, reserv
 	} else {
 		applyHold := !g.balance && len(tried) == 0
 		commitCurrent := commit && applyHold
-		baseline, _, _ := g.baselineLocked(fullPs, ps, tried, udp, now, window, applyHold, commitCurrent, coldUnknown, probeResults)
+		baseline := g.baselineLocked(scratch, fullPs, ps, tried, udp, now, window, applyHold, commitCurrent, coldUnknown, probeResults)
 		chosen = baseline
+		if preferExit {
+			chosen = g.consistentExitLocked(m, baseline, ps, probeResults, now, window)
+		}
 	}
 	var coldCandidate C.Proxy
 	if mutate {
@@ -613,12 +847,20 @@ func (g *OpenBoxGroup) pickInternal(m *C.Metadata, tried map[string]bool, reserv
 			coldToProbe = coldCandidate
 		}
 	}
+	var refresh C.Proxy
+	if coldToProbe == nil && emergencyToProbe == nil {
+		refresh = g.takeRefreshLocked(scratch.stale, reserve, udp, tried, now)
+	}
 	g.mu.Unlock()
 	if emergencyToProbe != nil {
 		g.triggerCriticalProbe(emergencyToProbe)
 	}
 	if coldToProbe != nil && coldToProbe != emergencyToProbe {
-		g.triggerCriticalProbeWithForce(coldToProbe, false)
+		g.triggerProbe(coldToProbe, false, time.Time{})
+	}
+	if refresh != nil {
+		// A newer shared probe may have finished between pick and launch.
+		g.triggerProbe(refresh, true, now.Add(-refreshAge))
 	}
 	return chosen
 }
@@ -721,7 +963,9 @@ type groupConn struct {
 	stream N.ExtendedConn
 }
 
-// Unwrapping delegates to c.stream so N.UnwrapReader/N.UnwrapWriter unwraps
+// Explicitly select the observing stream over the embedded original stream.
+// Unwrapping delegates to c.stream so N.UnwrapReader/N.UnwrapWriter stops at
+// observing stream while first-byte observation is pending and otherwise unwraps
 // through releaseConn/dialAttemptConn to the underlying syscall.Conn for
 // zero-copy/splice. Close always runs on groupConn -> c.stream -> releaseConn,
 // preserving occupancy release semantics.
@@ -777,7 +1021,7 @@ func (g *OpenBoxGroup) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, 
 		if attempt < maxAttempts-1 && len(proxies) > len(tried) {
 			budget = remaining / 2
 			capBudget := 4 * time.Second
-			if OB.HoldCurrent(OB.Condition(p.Name(), g.testUrl, g.expectedStatus)) {
+			if OB.HoldCurrentFor(p, OB.Condition(p.Name(), g.testUrl, g.expectedStatus)) {
 				capBudget = 2 * time.Second
 			}
 			if budget > capBudget {
@@ -787,14 +1031,21 @@ func (g *OpenBoxGroup) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, 
 		if budget <= 0 {
 			budget = remaining
 		}
+		started := time.Now()
 		conn, err := dialAttempt(ctx, budget, p, m)
 		if err != nil {
 			last = err
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+			if ctx.Err() != nil || OB.IsLocalResourceError(err) {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, err
 			}
 			g.recordDialFailure(p, false)
 			continue
+		}
+		if g.options.SessionAffinity {
+			g.rememberExit(m, p, started)
 		}
 		conn.AppendToChains(g)
 		return &groupConn{Conn: conn, stream: N.NewExtendedConn(conn)}, nil
@@ -808,6 +1059,7 @@ func (g *OpenBoxGroup) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, 
 type openBoxBalanceResult struct {
 	conn    C.Conn
 	proxy   C.Proxy
+	started time.Time
 	release func()
 	err     error
 }
@@ -867,7 +1119,7 @@ func (g *OpenBoxGroup) dialBalance(ctx context.Context, m *C.Metadata) (C.Conn, 
 			if err != nil {
 				callerTimeout := budget < openBoxDialAttemptTimeout && errors.Is(err, context.DeadlineExceeded)
 				failed := attemptCtx.Err() == nil && ctx.Err() == nil && !callerTimeout && time.Now().Before(deadline)
-				if failed {
+				if failed && !OB.IsLocalResourceError(err) {
 					g.recordDialFailure(p, false)
 				}
 				release()
@@ -876,6 +1128,7 @@ func (g *OpenBoxGroup) dialBalance(ctx context.Context, m *C.Metadata) (C.Conn, 
 			results <- openBoxBalanceResult{
 				conn:    conn,
 				proxy:   p,
+				started: started,
 				release: func() { cancel(); release() },
 				err:     err,
 			}
@@ -928,6 +1181,11 @@ func (g *OpenBoxGroup) dialBalance(ctx context.Context, m *C.Metadata) (C.Conn, 
 				return &groupConn{Conn: r.conn, stream: N.NewExtendedConn(stream)}, nil
 			}
 			last = r.err
+			if OB.IsLocalResourceError(r.err) {
+				// All members share these local resources. The deferred cleanup
+				// cancels outstanding hedges and releases their reservations.
+				return nil, r.err
+			}
 			start()
 		}
 	}
@@ -959,6 +1217,9 @@ func (g *OpenBoxGroup) ListenPacketContext(ctx context.Context, m *C.Metadata) (
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			if OB.IsLocalResourceError(err) {
+				return nil, err
+			}
 			g.recordDialFailure(p, true)
 			continue
 		}
@@ -975,8 +1236,7 @@ func (g *OpenBoxGroup) ListenPacketContext(ctx context.Context, m *C.Metadata) (
 }
 
 func (g *OpenBoxGroup) Unwrap(m *C.Metadata, touch bool) C.Proxy {
-	p := g.pickInternal(m, nil, false, touch, false)
-	return p
+	return g.pickInternal(m, nil, false, touch, false)
 }
 func (g *OpenBoxGroup) Now() string { return g.Unwrap(nil, false).Name() }
 
@@ -1022,7 +1282,7 @@ func (g *OpenBoxGroup) AccelerateBandwidthProbes() {
 		if !OB.Bandwidth.HasFreshSample(p.Name(), now) || !OB.ConfirmedFailure(p, cond).IsZero() {
 			continue
 		}
-		if r := OB.Result(cond); !r.Time.IsZero() {
+		if r := OB.ResultFor(p, cond); !r.Time.IsZero() {
 			continue
 		}
 		targets = append(targets, accelItem{proxy: p, score: OB.Bandwidth.DownloadScore(p.Name(), now)})
@@ -1070,7 +1330,7 @@ func (g *OpenBoxGroup) AccelerateBandwidthProbes() {
 				defer wg.Done()
 				for p := range work {
 					cond := OB.Condition(p.Name(), testURL, expected)
-					if !OB.Result(cond).Time.IsZero() {
+					if !OB.ResultFor(p, cond).Time.IsZero() {
 						continue
 					}
 					probeCtx := OB.WithProbeOptions(context.Background(), OB.ProbeOptions{
@@ -1100,6 +1360,14 @@ func (g *OpenBoxGroup) AccelerateBandwidthProbes() {
 	}()
 }
 
+// ReplacementReady is rechecked before closing each failed connection.
+// The group may record a new dial failure while the tracker is being scanned.
+func (g *OpenBoxGroup) ReplacementReady(p C.Proxy, udp bool, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.inDialCooldownLocked(p, udp, now, false)
+}
+
 // Prove that this group's new connections can avoid the failed leaf.
 func (g *OpenBoxGroup) FailedConnection(leaf string, udp bool, now time.Time) (C.Proxy, C.Proxy, OB.ProbeCondition, time.Duration) {
 	var failed, replacement C.Proxy
@@ -1115,8 +1383,9 @@ func (g *OpenBoxGroup) FailedConnection(leaf string, udp bool, now time.Time) (C
 			if !OB.ConfirmedFailure(member, condition).IsZero() {
 				failed = member
 			}
-		} else if (!udp || member.SupportUDP()) &&
-			OB.ProbeHealthy(member, OB.Condition(member.Name(), g.testUrl, g.expectedStatus), now, maxAge) {
+		} else if replacement == nil && (!udp || member.SupportUDP()) &&
+			OB.ProbeHealthy(member, OB.Condition(member.Name(), g.testUrl, g.expectedStatus), now, maxAge) &&
+			g.ReplacementReady(member, udp, now) {
 			replacement = member
 		}
 	}
@@ -1144,13 +1413,11 @@ func collectMihomoBandwidthMembers(proxies []C.Proxy, visited map[string]bool, o
 			continue
 		}
 		name := p.Name()
-		if name != "" && !slices.Contains(out, name) {
-			out = append(out, name)
-		}
 		if name == "" || visited[name] {
 			continue
 		}
 		visited[name] = true
+		out = append(out, name)
 		if pg, ok := p.Adapter().(interface{ GetProxies(bool) []C.Proxy }); ok {
 			out = collectMihomoBandwidthMembers(pg.GetProxies(false), visited, out)
 		}
@@ -1174,8 +1441,11 @@ func (g *OpenBoxGroup) bandwidthHealthyVisited(tag string, visited map[string]bo
 			if p == nil {
 				continue
 			}
-			if p.Name() == tag && g.healthyWithWindow(p, now, window) {
-				return true
+			if p.Name() == tag {
+				g.mu.Lock()
+				ready := g.healthyWithWindow(p, now, window) && !g.inDialCooldownLocked(p, false, now, false)
+				g.mu.Unlock()
+				return ready
 			}
 			name := p.Name()
 			if name == "" || visited[name] {
@@ -1208,34 +1478,153 @@ func (g *OpenBoxGroup) bandwidthHealthyVisited(tag string, visited map[string]bo
 func (g *OpenBoxGroup) BandwidthHealthy(tag string) bool {
 	return g.bandwidthHealthyVisited(tag, map[string]bool{g.Name(): true})
 }
+
+// Healthy describes fresh TCP health after dial cooldown. ProbeHealthy keeps
+// the network probe signal separate. UDP failures do not suppress TCP.
+type openBoxBalanceMember struct {
+	Name             string `json:"name"`
+	Tag              string `json:"tag"`
+	Active           int    `json:"active"`
+	Delay            uint16 `json:"delay"`
+	ProbeHealthy     bool   `json:"probeHealthy"`
+	Healthy          bool   `json:"healthy"`
+	CheckedAt        int64  `json:"checkedAt"`
+	DialFailedAt     int64  `json:"dialFailedAt,omitempty"`
+	TCPCooldownUntil int64  `json:"tcpCooldownUntil,omitempty"`
+	UDPCooldownUntil int64  `json:"udpCooldownUntil,omitempty"`
+}
+
 func (g *OpenBoxGroup) MarshalJSON() ([]byte, error) {
-	now := time.Now()
 	proxies := g.GetProxies(false)
 	window := g.freshWindow()
 	all := make([]string, 0, len(proxies))
-	for _, p := range proxies {
-		all = append(all, p.Name())
+	var members []openBoxBalanceMember
+	if g.balance {
+		members = make([]openBoxBalanceMember, 0, len(proxies))
 	}
+	g.mu.Lock()
+	scratch := selectionPool.Get().(*selectionScratch)
+	scratch.snapshots = OB.SnapshotCandidatesInto(scratch.snapshots, proxies, g.testUrl, g.expectedStatus)
+	snapshots := scratch.snapshots
+	now := time.Now()
+	for i, p := range proxies {
+		name := p.Name()
+		all = append(all, name)
+		r := snapshots[i].Result
+		probeOK := probeResultHealthy(r, now, window)
+		cooling := g.inDialCooldownWithResultLocked(name, false, now, false, r)
+		if !g.balance {
+			continue
+		}
+		member := openBoxBalanceMember{Name: name, Tag: name, ProbeHealthy: probeOK, Healthy: probeOK && !cooling, Delay: r.Delay}
+		if !r.Time.IsZero() {
+			member.CheckedAt = r.Time.UnixMilli()
+		}
+		if cooling {
+			failed := g.dialFailedTCP[name]
+			member.DialFailedAt = failed.UnixMilli()
+			member.TCPCooldownUntil = failed.Add(openBoxDialFailCooldown).UnixMilli()
+		}
+		if g.inDialCooldownWithResultLocked(name, true, now, false, r) {
+			failed := g.dialFailedUDP[name]
+			member.DialFailedAt = max(member.DialFailedAt, failed.UnixMilli())
+			member.UDPCooldownUntil = failed.Add(openBoxDialFailCooldown).UnixMilli()
+		}
+		members = append(members, member)
+	}
+	g.mu.Unlock()
+	scratch.release()
 	body := map[string]any{"type": g.Type().String(), "now": g.Now(), "all": all, "testUrl": g.testUrl, "expectedStatus": g.expectedStatus}
 	if g.balance {
-		members := make([]map[string]any, 0, len(proxies))
-		for _, p := range proxies {
-			r := OB.Result(OB.Condition(p.Name(), g.testUrl, g.expectedStatus))
-			members = append(members, map[string]any{"name": p.Name(), "tag": p.Name(), "healthy": g.healthyWithWindow(p, now, window), "active": OB.Bandwidth.Active(p.Name(), g.Name()), "delay": r.Delay})
+		for i := range members {
+			members[i].Active = OB.Bandwidth.Active(members[i].Name, g.Name())
 		}
 		body["loadBalance"] = members
 	}
 	return json.Marshal(body)
 }
+
+type groupDelayKey struct {
+	url, expected, priority string
+	timeout, interval       time.Duration
+	force                   bool
+}
+
+type groupDelayCheck struct {
+	done     chan struct{}
+	shared   bool
+	complete bool
+	result   map[string]uint16
+	err      error
+}
+
 func (g *OpenBoxGroup) URLTest(ctx context.Context, url string, expected utils.IntRanges[uint16]) (map[string]uint16, error) {
+	if url == "" {
+		url = g.testUrl
+	}
 	if expected == nil && g.expectedStatus != "" {
 		if parsed, err := utils.NewUnsignedRanges[uint16](g.expectedStatus); err == nil {
 			expected = parsed
 		}
 	}
-	res, err := g.GroupBase.URLTest(ctx, g.testUrl, expected)
-	if err == nil && !g.balance {
+	// A second reader must not assemble a mix of the previous sweep's cached
+	// results and those of an in-flight refresh. A forced refresh, conversely,
+	// cannot be satisfied by a cache-only sweep.
+	o := OB.ProbeOptionsFromContext(ctx)
+	key := groupDelayKey{
+		url: url, expected: expected.String(), priority: o.Priority,
+		timeout: o.Timeout, interval: o.Interval, force: o.Force || o.Interval <= 0,
+	}
+	if key.priority == "" {
+		key.priority = "background"
+	}
+	var check *groupDelayCheck
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		g.mu.Lock()
+		forced := key
+		forced.force = true
+		running := g.delayChecks[forced]
+		if running == nil {
+			running = g.delayChecks[key]
+		}
+		if running == nil {
+			if g.delayChecks == nil {
+				g.delayChecks = make(map[groupDelayKey]*groupDelayCheck)
+			}
+			check = &groupDelayCheck{done: make(chan struct{})}
+			g.delayChecks[key] = check
+			g.mu.Unlock()
+			break
+		}
+		running.shared = true
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-running.done:
+			if running.complete {
+				return maps.Clone(running.result), running.err
+			}
+			// A canceled leader may have stopped before dispatching all
+			// members. Retry under our own context instead of using partial data.
+		}
+	}
+	res, err := g.GroupBase.URLTest(ctx, url, expected)
+	if err == nil && ctx.Err() == nil && !g.balance {
 		g.Reselect()
+	}
+	g.mu.Lock()
+	delete(g.delayChecks, key)
+	if check.shared && ctx.Err() == nil {
+		check.result, check.err, check.complete = maps.Clone(res), err, true
+	}
+	close(check.done)
+	g.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return res, err
 }

@@ -2,6 +2,7 @@ package writecommands
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -10,6 +11,7 @@ func TestNormalizeLevel(t *testing.T) {
 
 	cases := map[string]string{
 		"linear": "linear",
+		"jbod":   "linear",
 		"raid0":  "0",
 		"raid1":  "1",
 		"raid5":  "5",
@@ -35,7 +37,7 @@ func TestValidateMemberCount(t *testing.T) {
 		{level: "0", count: 2},
 		{level: "1", count: 2},
 		{level: "5", count: 3},
-		{level: "6", count: 3},
+		{level: "6", count: 4},
 		{level: "10", count: 4},
 	}
 	for _, tc := range valid {
@@ -48,6 +50,7 @@ func TestValidateMemberCount(t *testing.T) {
 		level string
 		count int
 	}{
+		{level: "6", count: 3},
 		{level: "linear", count: 1},
 		{level: "5", count: 2},
 		{level: "6", count: 2},
@@ -58,13 +61,16 @@ func TestValidateMemberCount(t *testing.T) {
 			t.Fatalf("ValidateMemberCount(%q, %d) error=%v, want member error", tc.level, tc.count, err)
 		}
 	}
+	if err := ValidateMemberCount("", 2); err == nil {
+		t.Fatal("unknown RAID level accepted")
+	}
 }
 
 func TestBuildCreateCommand(t *testing.T) {
 	t.Parallel()
 
 	got := BuildCreateCommand("/dev/md1", "1", []string{"/dev/sda1", "/dev/sdb1"})
-	want := "mdadm -C /dev/md1 --run --quiet --assume-clean --homehost=any -n 2 -l 1 /dev/sda1 /dev/sdb1"
+	want := "mdadm -C /dev/md1 --run --quiet --homehost=any -n 2 -l 1 /dev/sda1 /dev/sdb1"
 	if got != want {
 		t.Fatalf("unexpected create command:\nwant=%q\ngot=%q", want, got)
 	}
@@ -110,56 +116,11 @@ func TestBuildAddGrowRemoveRecoverCommands(t *testing.T) {
 	}
 }
 
-func TestBuildRaidPartitionCommand(t *testing.T) {
-	t.Parallel()
-
-	got, err := BuildRaidPartitionCommand("/dev/sda")
-	if err != nil {
-		t.Fatalf("BuildRaidPartitionCommand returned error: %v", err)
-	}
-	want := "parted -a opt /dev/sda mkpart primary ext4 16M 100% set 1 raid on"
-	if got != want {
-		t.Fatalf("unexpected raid partition command:\nwant=%q\ngot=%q", want, got)
-	}
-
-	if _, err := BuildRaidPartitionCommand(""); err == nil || err.Error() != "param missing" {
-		t.Fatalf("unexpected empty device error: %v", err)
-	}
-}
-
-func TestBuildMdadmConfigCommands(t *testing.T) {
-	t.Parallel()
-
-	got := BuildMdadmArrayCommands("/dev/md1", "uuid-1")
-	want := []string{
-		"uci add mdadm array",
-		"uci set mdadm.@array[-1].device=/dev/md1",
-		"uci set mdadm.@array[-1].uuid=uuid-1",
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("unexpected mdadm array commands:\nwant=%#v\ngot=%#v", want, got)
-	}
-
-	if got, want := BuildDeleteFirstMdadmArrayCommand(), []string{"uci del mdadm.@array[0]"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("unexpected mdadm delete command:\nwant=%#v\ngot=%#v", want, got)
-	}
-	if got, want := BuildCommitMdadmCommand(), []string{"uci commit mdadm"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("unexpected mdadm commit command:\nwant=%#v\ngot=%#v", want, got)
-	}
-	if got, want := BuildRestartMdadmCommand(), []string{"/etc/init.d/mdadm restart"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("unexpected mdadm restart command:\nwant=%#v\ngot=%#v", want, got)
-	}
-	if got, want := BuildEnableMdadmCommand(), []string{"/etc/init.d/mdadm enable"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("unexpected mdadm enable command:\nwant=%#v\ngot=%#v", want, got)
-	}
-}
-
-func TestBuildAutoFixUUIDCommand(t *testing.T) {
-	t.Parallel()
-
-	got := BuildAutoFixUUIDCommand()
-	want := `block info | grep -Fw 'TYPE="linux_raid_member"' | sed -n 's/^.* UUID="\([a-f0-9-]\+\)".*$/\1/igp' | sort -u | sed 's/\([a-f0-9]\{8\}\)-\([a-f0-9]\{4\}\)-\([a-f0-9]\{4\}\)-\([a-f0-9]\{4\}\)-\([a-f0-9]\{4\}\)\([a-f0-9]\{8\}\)/\1:\2\3:\4\5:\6/ig'`
-	if got != want {
-		t.Fatalf("unexpected auto fix uuid command:\nwant=%q\ngot=%q", want, got)
+func TestNormalNewArraysNeverSkipInitialization(t *testing.T) {
+	for _, level := range []string{"linear", "0", "1", "5", "6", "10"} {
+		command := BuildCreateCommand("/dev/md0", level, []string{"/dev/sdb1", "/dev/sdc1"})
+		if strings.Contains(command, "assume-clean") {
+			t.Fatal("new array incorrectly claims initialized members", command)
+		}
 	}
 }

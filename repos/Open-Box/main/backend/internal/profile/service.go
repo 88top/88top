@@ -117,7 +117,7 @@ func normalizePolicyDefaults(eff map[string]any) {
 	}
 }
 
-// removedProfileKeys 是已经整体下线的档案字段。业务优选(businessPreference)整块功能拿掉了,
+// removedProfileKeys 是已经整体下线的档案字段。业务优选整块功能拿掉了,
 // 老库里还留着那个对象:留着会让人以为功能还在,将来也可能被某个解析逻辑误用,所以读到就丢掉。
 var removedProfileKeys = []string{"businessPreference", "region", "rulesetDir", "restartOnClassFlip", "restartOnFlip", "blockQuic"}
 
@@ -439,11 +439,26 @@ func normalizeUnlockPolicyFields(eff map[string]any) {
 
 func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]any, error) {
 	s.repairLegacyDefaults()
+	// 530 routing 乐观并发:expectedRevision 只用于比较，不写进档案。
+	expectedRevision := ""
+	if rm, ok := patch["routing"].(map[string]any); ok {
+		if v, ok := rm["expectedRevision"].(string); ok && v != "" {
+			expectedRevision = v
+			pc := Clone(patch).(map[string]any)
+			cleanRouting := Clone(rm).(map[string]any)
+			delete(cleanRouting, "expectedRevision")
+			pc["routing"] = cleanRouting
+			patch = pc
+		}
+	}
 	var result map[string]any
 	stored := map[string]any{}
 	err := s.updateProfileStorage(&stored, func() error {
 		cur := effective(stored)
 		s.migrate(ctx, cur)
+		if expectedRevision != "" && RoutingRevision(cur["routing"]) != expectedRevision {
+			return ErrRoutingConflict
+		}
 		// 旧版 https 默认值改回上游现用的 HTTP 默认;用户这次显式写了测速地址就不动它。
 		_, setTest := patch["testUrl"]
 		_, setDirectTest := patch["directTestUrl"]
@@ -474,6 +489,7 @@ func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]a
 			return &ValidationError{Msg: err.Error()}
 		}
 		next := Merge(cur, clean)
+		StripExcludedFields(next)
 		// 上游不接受 null：Merge 会把 null 删键，这里补回让 Check 与显式字段校验一致。
 		if v, ok := patch["clientRoutes"]; ok && v == nil {
 			next["clientRoutes"] = nil
@@ -516,7 +532,7 @@ func (s *Service) Patch(ctx context.Context, patch map[string]any) (map[string]a
 				}
 			}
 		}
-		dropRemovedKeys(next) // 老面板/旧备份里可能还带着 businessPreference,别让它回到库里
+		dropRemovedKeys(next) // 老面板/旧备份里可能还带着业务优选字段,别让它回到库里
 		if _, patched := patch["routing"]; patched {
 			s.migrate(ctx, next) // 新写入的 routing 同样可能带旧字段(例如从旧备份导入)
 		}
@@ -777,6 +793,9 @@ func prepare(cur, patch map[string]any) map[string]any {
 	}
 	if dns, ok := out["dns"].(map[string]any); ok {
 		out["dns"] = normalizeDNSUpstreamPatch(dns)
+	}
+	if v, has := out["clientFakeIpRange"]; has {
+		out["clientFakeIpRange"] = normalizeClientFakeIPRangeValue(v)
 	}
 	return out
 }

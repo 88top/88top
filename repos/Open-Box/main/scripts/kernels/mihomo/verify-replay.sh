@@ -1,6 +1,6 @@
 #!/bin/sh
 # Replay scripts/kernels/mihomo (main module + deps/) against official mihomo
-# v1.19.34 and compare the whole tree with the patched source bundle locked in the own fixed release.
+# v1.19.36 and compare the whole tree with the patched source bundle locked in the own fixed release.
 #
 # Inputs from scripts/kernels/kernels.lock.json:
 #   - kernels.mihomo.upstream.url/sha256/top_dir : official source archive (own mirror)
@@ -43,6 +43,7 @@ mh = (doc.get("kernels") or {}).get("mihomo") or {}
 up = mh.get("upstream") or {}
 fields = {
     "MH_UPSTREAM_URL": up.get("url", ""),
+    "MH_UPSTREAM_UPSTREAM_URL": up.get("upstream_url", ""),
     "MH_UPSTREAM_ASSET": up.get("asset", ""),
     "MH_UPSTREAM_SHA256": up.get("sha256", ""),
     "MH_UPSTREAM_TOP": up.get("top_dir", ""),
@@ -117,7 +118,14 @@ OFFICIAL="$WORK/official.tar.gz"
 if [ -n "${OPENBOX_MIHOMO_SOURCE_ARCHIVE:-}" ]; then
   cp "$OPENBOX_MIHOMO_SOURCE_ARCHIVE" "$OFFICIAL"
 else
-  fetch "$MH_UPSTREAM_URL" "$OFFICIAL" 4 5
+  if ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "$OFFICIAL.part" "$MH_UPSTREAM_URL"; then
+    rm -f "$OFFICIAL.part"
+    [ -n "${MH_UPSTREAM_UPSTREAM_URL:-}" ] || die "下载失败:$MH_UPSTREAM_URL"
+    info "固定 Release 暂无官方源码包，改从官方源下载"
+    fetch "$MH_UPSTREAM_UPSTREAM_URL" "$OFFICIAL" 4 5
+  else
+    mv "$OFFICIAL.part" "$OFFICIAL"
+  fi
 fi
 verify_sha "$OFFICIAL" "$MH_UPSTREAM_SHA256" "$MH_UPSTREAM_ASSET"
 

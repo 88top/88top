@@ -1,5 +1,5 @@
 #!/bin/sh
-# Replay scripts/kernels/sing-box against official sing-box v1.14.4 and compare
+# Replay scripts/kernels/sing-box against official sing-box v1.14.11 and compare
 # the result with the patched source bundle locked in the own fixed release.
 #
 # Inputs come from scripts/kernels/kernels.lock.json:
@@ -36,6 +36,7 @@ sb = (doc.get("kernels") or {}).get("sing-box") or {}
 up = sb.get("upstream") or {}
 fields = {
     "SB_UPSTREAM_URL": up.get("url", ""),
+    "SB_UPSTREAM_UPSTREAM_URL": up.get("upstream_url", ""),
     "SB_UPSTREAM_ASSET": up.get("asset", ""),
     "SB_UPSTREAM_SHA256": up.get("sha256", ""),
     "SB_UPSTREAM_TOP": up.get("top_dir", ""),
@@ -96,7 +97,14 @@ OFFICIAL="$WORK/source.tar.gz"
 if [ -n "${OPENBOX_SINGBOX_SOURCE_ARCHIVE:-}" ]; then
   cp "$OPENBOX_SINGBOX_SOURCE_ARCHIVE" "$OFFICIAL"
 else
-  fetch "$SB_UPSTREAM_URL" "$OFFICIAL" 4 5
+  if ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "$OFFICIAL.part" "$SB_UPSTREAM_URL"; then
+    rm -f "$OFFICIAL.part"
+    [ -n "${SB_UPSTREAM_UPSTREAM_URL:-}" ] || die "下载失败:$SB_UPSTREAM_URL"
+    info "固定 Release 暂无官方源码包，改从官方源下载"
+    fetch "$SB_UPSTREAM_UPSTREAM_URL" "$OFFICIAL" 4 5
+  else
+    mv "$OFFICIAL.part" "$OFFICIAL"
+  fi
 fi
 verify_sha "$OFFICIAL" "$SB_UPSTREAM_SHA256" "$SB_UPSTREAM_ASSET"
 
@@ -108,7 +116,7 @@ mkdir -p "$WORK/golden"
 tar -xzf "$GOLDEN" -C "$WORK/golden" || die "解包锁定重放整树失败"
 [ -d "$WORK/golden/$SB_BASE_TOP" ] || die "锁定重放整树缺少顶层目录 $SB_BASE_TOP"
 
-# 3. replay official v1.14.4 + scripts/kernels/sing-box
+# 3. replay official v1.14.11 + scripts/kernels/sing-box
 hotfix_dir="$HERE"
 hotfix_go="${OPENBOX_GO_BINARY:-go}"
 command -v "$hotfix_go" >/dev/null 2>&1 || die "找不到 Go: $hotfix_go"

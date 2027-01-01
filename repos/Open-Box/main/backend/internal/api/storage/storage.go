@@ -44,6 +44,15 @@ func Register(mux *http.ServeMux, d Deps) {
 		http.MethodPut:    h.putImage,
 		http.MethodDelete: h.deleteImage,
 	}))
+	mux.HandleFunc("/api/background-images", httpx.Methods(map[string]http.HandlerFunc{
+		http.MethodGet:  h.listBackgrounds,
+		http.MethodPost: h.createBackgroundHandler,
+	}))
+	mux.HandleFunc("/api/background-images/", httpx.Methods(map[string]http.HandlerFunc{
+		http.MethodGet:    h.getBackground,
+		http.MethodPut:    h.activateBackground,
+		http.MethodDelete: h.deleteBackground,
+	}))
 }
 
 func (h *handlers) getSettings(w http.ResponseWriter, _ *http.Request) {
@@ -159,44 +168,4 @@ func cleanEntry(k string, v any) (string, bool) {
 		return "", false
 	}
 	return s, true
-}
-
-type imageFile struct {
-	Image string `json:"image"`
-}
-
-func (h *handlers) getImage(w http.ResponseWriter, _ *http.Request) {
-	f := imageFile{}
-	if _, err := h.st.Load(imageName, &f); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "读取背景图失败: "+err.Error())
-		return
-	}
-	httpx.JSON(w, http.StatusOK, f)
-}
-
-func (h *handlers) putImage(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Image json.RawMessage `json:"image"`
-	}
-	if !httpx.DecodeJSON(w, r, &body, maxImageBody) {
-		return
-	}
-	var img string
-	if len(body.Image) == 0 || strings.TrimSpace(string(body.Image)) == "null" || json.Unmarshal(body.Image, &img) != nil {
-		httpx.Message(w, http.StatusBadRequest, "image must be a string")
-		return
-	}
-	if err := h.st.Save(imageName, imageFile{Image: img}); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "保存背景图失败: "+err.Error())
-		return
-	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "size": len(img)})
-}
-
-func (h *handlers) deleteImage(w http.ResponseWriter, _ *http.Request) {
-	if err := h.st.Delete(imageName); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "删除背景图失败: "+err.Error())
-		return
-	}
-	httpx.JSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

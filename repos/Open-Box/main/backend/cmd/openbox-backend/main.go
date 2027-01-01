@@ -266,12 +266,6 @@ func run(args []string) int {
 		log.Error("初始化目录失败", "err", err)
 		return 1
 	}
-	// 旧版面板自更新(v1.1.501–581 的 replaceList 不带 panel/server/resources/geodata)之后,
-	// 新二进制这里按新旧选源把规则库补成 526 布局(见 georepair.go);两个源都不可用时只记日志,面板照常起。
-	if av, _ := installedVersion(cfg.InstallRoot); true {
-		repairGeoLayout(cfg.InstallRoot, cfg.GeoDir, cfg.DataDir, av, log)
-	}
-
 	srv, background, err := newApp(cfg, log)
 	if err != nil {
 		log.Error("初始化失败", "err", err)
@@ -769,6 +763,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	} else if fixed {
 		log.Info("已补上随包默认面板背景(此前没有播种逻辑的老安装)")
 	}
+	if err := panelseed.EnsureBackgroundFiles(cfg.DataDir); err != nil {
+		log.Warn("写入默认背景图目录失败", "err", err)
+	}
 	authMgr, err := auth.NewManager(st)
 	if err != nil {
 		return nil, nil, err
@@ -785,7 +782,6 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	srv := server.New(server.Options{
 		Logger:     log,
 		Version:    appVersion,
-		DBPath:     filepath.Join(cfg.DataDir, "openbox.sqlite"),
 		Middleware: []server.Middleware{apikeys.Require(apiKeySvc), authapi.Require(authMgr)},
 	})
 	authapi.Register(srv.Mux(), authapi.Deps{Auth: authMgr, Log: log, DisableAPIKeys: func() (int, int, error) {
@@ -1293,7 +1289,9 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			r := hotSvc.RunNow(ctx)
 			return subsapi.ApplyResult{OK: r.OK, Changed: r.Changed, Skipped: r.Skipped, Message: r.Message, Reason: r.Reason}
 		},
-		DeployedNodes: deployedNodes,
+		DeployedNodes:  deployedNodes,
+		Audit:          func(e apikeys.AuditEntry) { apiKeySvc.RecordAudit(e) },
+		SecretsEnabled: authMgr.AccessPasswordEnabled,
 	})
 
 	groupsapi.Register(srv.Mux(), groupsapi.Deps{
@@ -2865,6 +2863,10 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 		name: cfg.CoreService,
 		comm: func() string { k, _ := kernelOf(); return k },
 		busy: deploySvc.Busy,
+		deployStageRunning: func() bool {
+			st, err := deploySvc.State()
+			return err == nil && st.Stage == "running"
+		},
 		fuse: func(ctx context.Context) error {
 			rollbackToDirect.Run(ctx)
 			if _, err := svcCtl.Do(ctx, cfg.CoreService, "disable"); err != nil {
@@ -3991,7 +3993,7 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 	}
 	// 站点延迟 GET 用面板设置里的「测试站点」,与客户端页 / App 的 regions 用同一份
 	clientTestSites = clientAppSvc.TestSites
-	clientappapi.Register(srv.Mux(), clientappapi.Deps{Service: clientAppSvc, Config: clientAppSvc, File: clientAppSvc, Pair: clientAppSvc, Share: clientAppSvc, Egress: clientAppSvc})
+	clientappapi.Register(srv.Mux(), clientappapi.Deps{Service: clientAppSvc, Config: clientAppSvc, File: clientAppSvc, Pair: clientAppSvc, Share: clientAppSvc, Devices: clientAppSvc, ShareDevices: clientAppSvc, Egress: clientAppSvc})
 	// 启动 60 秒后补跑一次出口国家探测(上游 509 的行为):只更新缓存,失败不影响面板。
 	go func() {
 		time.Sleep(60 * time.Second)
@@ -4074,9 +4076,6 @@ func newApp(cfg system.Config, log *slog.Logger) (*server.Server, func(ctx conte
 			wait = withVTerm(ctx)
 		}
 		sweepVTerm(vterm, log)
-		// 旧布局(v1.1.581 及以前)留在 <root>/geodata 的规则库目录:一次性清理(见 geomigrate.go)。
-		// 要等新规则库逐成员校验通过、且本次升级的 journal 已是 healthy(旧版面板自更新的自检是并发的)。
-		go waitJournalThenRetireLegacyGeo(ctx, cfg, appVersion, log)
 		return wait
 	}
 

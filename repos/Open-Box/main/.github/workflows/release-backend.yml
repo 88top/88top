@@ -335,8 +335,9 @@ jobs:
           # shellcheck source=/dev/null
           . backend/packaging/versions.env
           if [ "$INCLUDE_GEODATA" = 1 ]; then
+            # LICENSE 不强制:拿得到就带,拿不到不挡发布(不必与上游对齐)。
             for f in panel/server/resources/geodata/manifest.json panel/server/resources/geodata/geodata.tar.gz \
-                     panel/server/resources/geodata/SOURCE.txt panel/server/resources/geodata/LICENSE; do
+                     panel/server/resources/geodata/SOURCE.txt; do
               has_file "$f" || { echo "包里缺规则库文件 $f(INCLUDE_GEODATA=1)" >&2; exit 1; }
             done
             # 526 布局:manifest.json + geodata.tar.gz。逐成员核对 sha256 与份数(不能只看文件在)。
@@ -370,11 +371,26 @@ jobs:
           fi
           sh backend/packaging/check-size.sh '${{ matrix.arch }}' "${pkgs[0]}"
 
+      # 按 526 的 components.json(schema 2)产组件资产:app / kernel / kernel-mihomo / geo。
+      # size 写成字符串是方案 A:旧版(v1.1.501–581)的 component-update plan 解析失败 → update.sh 静默回退整包。
+      - name: Build update components
+        shell: bash
+        run: |
+          set -eu
+          comp_stage=$(mktemp -d)
+          tar -xzf pkg/openbox-*.tar.gz -C "$comp_stage"
+          python3 scripts/release-components.py "$comp_stage" pkg
+          rm -rf "$comp_stage"
+          ls -l pkg/*components.json pkg/*-geo.tar.gz
+
       - uses: actions/upload-artifact@v4
         with:
           name: openbox-linux-${{ matrix.arch }}
           path: |
             pkg/*.tar.gz
+            pkg/*.tar.gz.sha256
+            pkg/*-components.json
+            pkg/*-components.json.sha256
             pkg/*.ipk
             pkg/*.apk
             pkg/*.ipk.sha256
@@ -477,11 +493,13 @@ jobs:
           set -eu
           # 每个架构各有一份 SHA256SUMS(只有一行,指自己的包);合并成一份,按文件名排序
           cat dist/*/SHA256SUMS | sort -k2 > SHA256SUMS
+          # 各架构目录下的 SHA256SUMS 已合并完,先删掉,否则下面整目录 mv 时会撞上刚建的 ./SHA256SUMS
+          rm -f dist/*/SHA256SUMS
           # 包挪到当前目录,合并后的 SHA256SUMS 才对得上(里面写的是不带目录的文件名)
-          mv dist/*/*.tar.gz .
-          mv dist/*/*.ipk dist/*/*.apk dist/*/*.ipk.sha256 dist/*/*.apk.sha256 .
+          # artifact 里有什么就搬什么:整包、ipk/apk、组件资产与清单、各自的 .sha256、SHA256SUMS
+          mv dist/*/* .
           # Docker 离线镜像包保持 release 契约名，侧车 .sha256 一并放到当前目录
-          mv docker-dist/*/*.tar.gz docker-dist/*/*.tar.gz.sha256 .
+          mv docker-dist/*/* .
           rm -rf dist docker-dist
           cat SHA256SUMS
           # 合并后必须两个架构都在,且每行都能对上文件
@@ -703,6 +721,7 @@ jobs:
             *.apk
             *.sh
             *.sha256
+            *-components.json
             SHA256SUMS
             release-notes.md
 

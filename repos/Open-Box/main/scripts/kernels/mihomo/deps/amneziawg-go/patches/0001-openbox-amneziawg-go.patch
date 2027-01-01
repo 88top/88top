@@ -1,5 +1,5 @@
 diff --git a/device/send.go b/device/send.go
-index b7431efa88ef73dea60df1440dfd05c5917b2461..a9a3946af558bb663ab96571f5c2983f27a4fd8f 100644
+index b7431ef..a9a3946 100644
 --- a/device/send.go
 +++ b/device/send.go
 @@ -312,7 +312,8 @@ func (device *Device) RoutineReadFromTUN() {
@@ -94,7 +94,7 @@ index b7431efa88ef73dea60df1440dfd05c5917b2461..a9a3946af558bb663ab96571f5c2983f
  				// TODO: record stat for this
  				// This will happen if MSS is surprisingly small (< 576)
 diff --git a/device_v1/send.go b/device_v1/send.go
-index 7ed7d975090eb92561b0a77adc9f6d09de8ddf39..ea7f0f9546e6339ff4d4eee85f09fcd3fd5df609 100644
+index 7ed7d97..ea7f0f9 100644
 --- a/device_v1/send.go
 +++ b/device_v1/send.go
 @@ -298,7 +298,8 @@ func (device *Device) RoutineReadFromTUN() {

@@ -24,7 +24,7 @@ import type { ConnectionCardColumn, ConnectionCardRow } from '@/constant'
 import { detectDefaultLanguage, getMinCardWidth, isMiddleScreen, isPreferredDark } from '@/helper/utils'
 import type { SourceIPLabel } from '@/types'
 import { StorageSerializers, useStorage } from '@vueuse/core'
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 // global
 // 主题只有三档:跟随系统 / 亮色 / 暗色。亮色 = daisyUI 的 emerald,暗色 = forest;
@@ -40,7 +40,28 @@ export const theme = computed(() => {
   return LIGHT_THEME
 })
 
-export const language = useStorage<LANG>('config/language', detectDefaultLanguage(navigator.language))
+// 「跟随系统」是独立于具体语种的偏好值；旧安装里已保存的 zh-CN / en-US / zh-TW 仍按手动选择处理。
+export const LANGUAGE_SYSTEM = 'system' as const
+export const systemLanguage = ref<LANG>(detectDefaultLanguage(navigator.language))
+const languagePreferenceStorage = useStorage<string>('config/language', LANGUAGE_SYSTEM)
+export const languagePreference = computed({
+  get: () => languagePreferenceStorage.value || LANGUAGE_SYSTEM,
+  set: (value: string) => {
+    languagePreferenceStorage.value = value === LANGUAGE_SYSTEM ? LANGUAGE_SYSTEM : value
+  },
+})
+export const language = computed<LANG>({
+  get: () => {
+    const preference = languagePreference.value
+    if (preference !== LANGUAGE_SYSTEM && Object.values(LANG).includes(preference as LANG)) {
+      return preference as LANG
+    }
+    return systemLanguage.value
+  },
+  set: (value: LANG) => {
+    languagePreference.value = value
+  },
+})
 // 首次进面板侧边栏默认展开(窄屏仍强制折叠,见下方 isMiddleScreen)
 export const isSidebarCollapsedConfig = useStorage('config/is-sidebar-collapsed', false)
 // 左侧栏下方显示什么:off 都不显示 / hardware 硬件负载 / network 网络状态 / both 两个都显示(默认)
@@ -92,7 +113,61 @@ export const emoji = useStorage<EMOJIS>(
 )
 export const customBackgroundURL = useStorage('config/custom-background-image', '')
 export const customBackgroundEnabled = useStorage('config/custom-background-enabled', true)
-export const dashboardTransparent = useStorage('config/dashboard-transparent', 90)
+// 背景显示调节(对齐上游 v0.1.530):透明度 0~100,毛玻璃 0~40,亮/暗主题遮罩 0~90。
+// 旧版 dashboard-transparent 默认 90;530 改成 80,并新增背景透明度与两种主题遮罩。
+export const BACKGROUND_OPACITY_DEFAULT = 80
+export const FOREGROUND_OPACITY_DEFAULT = 80
+export const BLUR_INTENSITY_DEFAULT = 10
+export const BACKGROUND_MASK_LIGHT_DEFAULT = 20
+export const BACKGROUND_MASK_DARK_DEFAULT = 60
+const BACKGROUND_MASK_MAX = 90
+const clampNumberSetting = (value: unknown, fallback: number, min: number, max: number) => {
+  const numeric = Number(value)
+  return Number.isFinite(numeric) ? Math.min(max, Math.max(min, Math.round(numeric))) : fallback
+}
+const dashboardTransparentConfig = useStorage('config/dashboard-transparent', FOREGROUND_OPACITY_DEFAULT)
+export const dashboardTransparent = computed({
+  get: () => clampNumberSetting(dashboardTransparentConfig.value, FOREGROUND_OPACITY_DEFAULT, 0, 100),
+  set: (value: number) => {
+    dashboardTransparentConfig.value = clampNumberSetting(value, FOREGROUND_OPACITY_DEFAULT, 0, 100)
+  },
+})
+const backgroundOpacityConfig = useStorage('config/background-opacity', BACKGROUND_OPACITY_DEFAULT)
+export const backgroundOpacity = computed({
+  get: () => clampNumberSetting(backgroundOpacityConfig.value, BACKGROUND_OPACITY_DEFAULT, 0, 100),
+  set: (value: number) => {
+    backgroundOpacityConfig.value = clampNumberSetting(value, BACKGROUND_OPACITY_DEFAULT, 0, 100)
+  },
+})
+const backgroundMaskLightConfig = useStorage('config/background-mask-light', BACKGROUND_MASK_LIGHT_DEFAULT)
+export const backgroundMaskLight = computed({
+  get: () =>
+    clampNumberSetting(backgroundMaskLightConfig.value, BACKGROUND_MASK_LIGHT_DEFAULT, 0, BACKGROUND_MASK_MAX),
+  set: (value: number) => {
+    backgroundMaskLightConfig.value = clampNumberSetting(value, BACKGROUND_MASK_LIGHT_DEFAULT, 0, BACKGROUND_MASK_MAX)
+  },
+})
+const backgroundMaskDarkConfig = useStorage('config/background-mask-dark', BACKGROUND_MASK_DARK_DEFAULT)
+export const backgroundMaskDark = computed({
+  get: () => clampNumberSetting(backgroundMaskDarkConfig.value, BACKGROUND_MASK_DARK_DEFAULT, 0, BACKGROUND_MASK_MAX),
+  set: (value: number) => {
+    backgroundMaskDarkConfig.value = clampNumberSetting(value, BACKGROUND_MASK_DARK_DEFAULT, 0, BACKGROUND_MASK_MAX)
+  },
+})
+const blurIntensityConfig = useStorage('config/blur-intensity', BLUR_INTENSITY_DEFAULT)
+export const blurIntensity = computed({
+  get: () => clampNumberSetting(blurIntensityConfig.value, BLUR_INTENSITY_DEFAULT, 0, 40),
+  set: (value: number) => {
+    blurIntensityConfig.value = clampNumberSetting(value, BLUR_INTENSITY_DEFAULT, 0, 40)
+  },
+})
+export const resetBackgroundDisplaySettings = () => {
+  backgroundOpacity.value = BACKGROUND_OPACITY_DEFAULT
+  dashboardTransparent.value = FOREGROUND_OPACITY_DEFAULT
+  blurIntensity.value = BLUR_INTENSITY_DEFAULT
+  backgroundMaskLight.value = BACKGROUND_MASK_LIGHT_DEFAULT
+  backgroundMaskDark.value = BACKGROUND_MASK_DARK_DEFAULT
+}
 // 全局圆角基数(px):对齐上游默认 16。字段/选择器 = 本值,卡片 = +1,面板 = +2,见 App.vue 的 appStyles。
 // 上游把存储键从 config/global-radius 换成 config/corner-radius:旧键里存的 15 / 16 都是旧默认值,
 // 迁移时一律回到 16;其余自定义值按 0~50 夹取后沿用。
@@ -127,7 +202,6 @@ export const autoUpgradeCore = useStorage('config/auto-upgrade-core', false)
 export const swipeInPages = useStorage('config/swipe-in-pages', true)
 export const disablePullToRefresh = useStorage('config/disable-pull-to-refresh', true)
 export const displayAllFeatures = useStorage('config/display-all-features', false)
-export const blurIntensity = useStorage('config/blur-intensity', 10)
 export const scrollAnimationEffect = useStorage('config/scroll-animation-effect', true)
 export const IPInfoAPI = useStorage<string>('config/geoip-info-api', IP_INFO_API.NETCOFFEE)
 // 旧版本存过 ip.sb / ipwho.is / ipapi.is:这些来源已下线,读到就改回 Net.Coffee(同步执行,避免下拉框先显示空白)

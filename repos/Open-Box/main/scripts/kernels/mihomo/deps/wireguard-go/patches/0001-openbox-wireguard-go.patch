@@ -1,5 +1,5 @@
 diff --git a/device/send.go b/device/send.go
-index d548199f342a7f48d38cd6fa381a558020641900..754fa40f69fb726def27ec83ef48461ebe7f93e8 100644
+index d548199..754fa40 100644
 --- a/device/send.go
 +++ b/device/send.go
 @@ -213,7 +213,8 @@ func (device *Device) RoutineReadFromTUN() {

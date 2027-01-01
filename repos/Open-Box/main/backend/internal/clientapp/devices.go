@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 )
@@ -35,13 +36,54 @@ const (
 type device struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
+	CustomName   bool   `json:"customName,omitempty"`
+	Origin       string `json:"origin,omitempty"`
 	Via          string `json:"via,omitempty"`
+	ClientID     string `json:"clientId,omitempty"`
+	ReportedName string `json:"reportedName,omitempty"`
+	DeviceModel  string `json:"deviceModel,omitempty"`
+	Platform     string `json:"platform,omitempty"`
+	AppVersion   string `json:"appVersion,omitempty"`
 	Token        string `json:"token,omitempty"`
 	TokenHash    string `json:"tokenHash"`
 	Key          string `json:"key"` // base64url,32 字节
 	CreatedAt    int64  `json:"createdAt"`
 	LastSyncAt   int64  `json:"lastSyncAt,omitempty"`
 	LastSyncFrom string `json:"lastSyncFrom,omitempty"`
+}
+
+// DeviceMeta 是 App 配对时上报的设备信息（530 面板用来显示设备名称和平台）。
+// 老版本 App 不带这些字段，全部为零值。
+type DeviceMeta struct {
+	ClientID     string
+	ReportedName string
+	DeviceModel  string
+	Platform     string
+	AppVersion   string
+}
+
+func trimMeta(s string, max int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if rs := []rune(s); len(rs) > max {
+		s = string(rs[:max])
+	}
+	return s
+}
+
+func (m DeviceMeta) normalized() DeviceMeta {
+	return DeviceMeta{
+		ClientID:     trimMeta(m.ClientID, 128),
+		ReportedName: trimMeta(m.ReportedName, 64),
+		DeviceModel:  trimMeta(m.DeviceModel, 80),
+		Platform:     trimMeta(m.Platform, 32),
+		AppVersion:   trimMeta(m.AppVersion, 32),
+	}
 }
 
 // TokenBundle 是上游 Pp 的外形:AES-256-GCM,iv/data 为标准 base64。
@@ -134,6 +176,12 @@ func (s *Service) PairGet(ctx context.Context, routerID string) (nonce string, e
 
 // PairPost:POST pair {nonce,proof} → {sealed}(内含 token+key)。
 func (s *Service) PairPost(ctx context.Context, routerID string, nonce, proof string) (sealed string, err error) {
+	return s.PairPostWithMeta(ctx, routerID, nonce, proof, DeviceMeta{})
+}
+
+// PairPostWithMeta 是 530 的配对：除 nonce/proof 外还收 App 上报的设备信息。
+func (s *Service) PairPostWithMeta(ctx context.Context, routerID string, nonce, proof string, meta DeviceMeta) (sealed string, err error) {
+	meta = meta.normalized()
 	now := s.now()
 	if s.pairLimit == nil {
 		s.pairLimit = &pairLimiter{}
@@ -179,7 +227,9 @@ func (s *Service) PairPost(ctx context.Context, routerID string, nonce, proof st
 		return "", err
 	}
 	dev := device{
-		ID: id, Name: "app", Via: "pair",
+		ID: id, Name: "", Origin: "new", Via: "pair",
+		ClientID: meta.ClientID, ReportedName: meta.ReportedName, DeviceModel: meta.DeviceModel,
+		Platform: meta.Platform, AppVersion: meta.AppVersion,
 		Token: tok, TokenHash: sha256Hex(tok), Key: devKey,
 		CreatedAt: now.UnixMilli(),
 	}
@@ -430,6 +480,102 @@ func randomDeviceID(r io.Reader) (string, error) {
 		return "", err
 	}
 	return "d" + hex.EncodeToString(b), nil
+}
+
+// localDeviceViews 把库里的已配对客户端转成接口外形。旧记录没有 origin 时按 legacy 处理。
+func (s *Service) localDeviceViews(st *state) ([]DeviceView, error) {
+	out := make([]DeviceView, 0, len(st.Devices))
+	for _, d := range st.Devices {
+		if d == nil || d.ID == "" {
+			continue
+		}
+		out = append(out, toLocalDeviceView(d))
+	}
+	return out, nil
+}
+
+func toLocalDeviceView(d *device) DeviceView {
+	name := d.Name
+	if name == "app" && !d.CustomName {
+		name = ""
+	}
+	origin := d.Origin
+	if origin == "" {
+		origin = "legacy"
+	}
+	return DeviceView{ID: d.ID, Name: name, CustomName: d.CustomName, Origin: origin, Via: d.Via,
+		ClientID: d.ClientID, ReportedName: d.ReportedName, DeviceModel: d.DeviceModel,
+		Platform: d.Platform, AppVersion: d.AppVersion,
+		CreatedAt: d.CreatedAt, LastSyncAt: d.LastSyncAt, LastSyncFrom: d.LastSyncFrom}
+}
+
+// LocalDevices 列出本地分流(客户端)的已配对设备。
+func (s *Service) LocalDevices(ctx context.Context) ([]DeviceView, error) {
+	if _, err := s.ClientConfig(ctx); err != nil {
+		return nil, err
+	}
+	var st state
+	if _, err := s.Store.Load(stateFile, &st); err != nil {
+		return nil, err
+	}
+	return s.localDeviceViews(&st)
+}
+
+var ErrDeviceNotFound = errors.New("device not found")
+
+// RenameLocalDevice 设置或清除已配对客户端的显示名;name 为空表示恢复默认名。
+func (s *Service) RenameLocalDevice(ctx context.Context, id, name string) (DeviceView, error) {
+	var view DeviceView
+	found := false
+	err := s.updateState(func(st *state) error {
+		for _, d := range st.Devices {
+			if d != nil && d.ID == id {
+				d.Name = name
+				d.CustomName = name != ""
+				if d.Origin == "" {
+					d.Origin = "new"
+				}
+				view = toLocalDeviceView(d)
+				found = true
+				return nil
+			}
+		}
+		return ErrDeviceNotFound
+	})
+	if err != nil {
+		if errors.Is(err, ErrDeviceNotFound) {
+			return DeviceView{}, ErrDeviceNotFound
+		}
+		return DeviceView{}, err
+	}
+	if !found {
+		return DeviceView{}, ErrDeviceNotFound
+	}
+	return view, nil
+}
+
+// DeleteLocalDevice 删除一个已配对客户端。
+func (s *Service) DeleteLocalDevice(ctx context.Context, id string) error {
+	found := false
+	err := s.updateState(func(st *state) error {
+		for i, d := range st.Devices {
+			if d != nil && d.ID == id {
+				st.Devices = append(st.Devices[:i], st.Devices[i+1:]...)
+				found = true
+				return nil
+			}
+		}
+		return ErrDeviceNotFound
+	})
+	if errors.Is(err, ErrDeviceNotFound) || !found {
+		return ErrDeviceNotFound
+	}
+	return err
+}
+
+func (s *Service) updateState(fn func(*state) error) error {
+	var st state
+	return s.Store.Update(stateFile, &st, func() error { return fn(&st) })
 }
 
 // clearDevices 换配对码时清掉已配对设备(上游 rotate 时 Ip(t,[])).

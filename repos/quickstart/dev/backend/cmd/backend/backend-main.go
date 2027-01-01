@@ -12,10 +12,15 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path"
+	"time"
 
 	"github.com/istoreos/quickstart/backend/dhns"
+	"github.com/istoreos/quickstart/backend/internal/storageguard"
 	"github.com/istoreos/quickstart/backend/models"
+	"github.com/istoreos/quickstart/backend/modules/network/egress"
+	"github.com/istoreos/quickstart/backend/modules/storage/hotplug"
+	"github.com/istoreos/quickstart/backend/modules/storage/loopdisk"
+	"github.com/istoreos/quickstart/backend/modules/storage/lvm"
 	"github.com/istoreos/quickstart/backend/server"
 	"github.com/istoreos/quickstart/backend/service"
 	"github.com/urfave/cli/v2"
@@ -26,55 +31,140 @@ var (
 	BuildDate    string
 )
 
-func startMain(laddr, unixAddr string) error {
-	l.Debugln("start serve at", laddr, "unix at", unixAddr)
+func startMain(httpAddr, unixAddr string) error {
+	l.Debugln("start HTTP socket at", httpAddr, "internal socket at", unixAddr)
+	recovery, cancelRecovery := context.WithTimeout(context.Background(), 2*time.Minute)
+	if err := hotplug.RecoverMask(recovery); err != nil {
+		cancelRecovery()
+		return fmt.Errorf("hotplug mask startup recovery: %w", err)
+	}
+	cancelRecovery()
+	service.WarmManufData()
 
-	serviceBackend := service.NewServiceBackend()
-	httpRouter := server.RouterInit(serviceBackend)
-	unixRouter := server.UnixRouterInit(serviceBackend)
-
-	lis, err := net.Listen("tcp", laddr)
+	lis, err := listenUnix(httpAddr)
 	if err != nil {
 		return err
 	}
 	defer lis.Close()
 
+	// Bind both sockets before starting any background work. A failed listener
+	// must stop the process so procd can restart the whole service.
+	var local *net.UnixListener
 	if unixAddr != "" {
-		go func() {
-			if _, err := os.Stat(path.Dir(unixAddr)); err != nil && os.IsNotExist(err) {
-				os.Mkdir(path.Dir(unixAddr), 0777)
-			}
-			os.Remove(unixAddr)
-			lis, err := net.Listen("unix", unixAddr)
-			if err != nil {
-				l.Warnln("listen unix addr failed, err=", err)
-				return
-			}
-			defer lis.Close()
-			s := http.Server{
-				Handler: unixRouter,
-			}
-			//s.SetKeepAlivesEnabled(false)
-			s.Serve(lis)
-		}()
+		local, err = listenUnix(unixAddr)
+		if err != nil {
+			return err
+		}
+		defer local.Close()
+	}
+	startupContext, stopStartup := context.WithCancel(context.Background())
+	defer stopStartup()
+	if err := lvm.MigrateVolumeBootSupport(); err != nil {
+		l.Warnln("volume boot script migration pending:", err)
+	}
+	go func() {
+		if err := storageguard.ReconcileOwnedVGLists(startupContext); err != nil && startupContext.Err() == nil {
+			l.Warnln("volume hotplug ownership projection pending:", err)
+		}
+	}()
+
+	serviceBackend := service.NewServiceBackend()
+	httpRouter := server.RouterInit(serviceBackend)
+	policyContext, stopPolicies := context.WithCancel(context.Background())
+	defer stopPolicies()
+	go func() {
+		ctx, cancel := context.WithTimeout(policyContext, 90*time.Second)
+		defer cancel()
+		if err := loopdisk.RestoreDefault(ctx); err != nil {
+			l.Warnln("file image restoration pending:", err)
+		}
+	}()
+	serviceBackend.StartLANPolicyReconciliation(policyContext)
+	go func() {
+		ctx, cancel := context.WithTimeout(policyContext, 60*time.Second)
+		defer cancel()
+		if err := egress.Default().Reconcile(ctx); err != nil && policyContext.Err() == nil {
+			log.Println("system egress reconciliation pending:", err)
+		}
+	}()
+	if serviceBackend.StorageMaintenance != nil {
+		go serviceBackend.RunStorageMaintenance(policyContext)
+	}
+	if serviceBackend.StorageAttention != nil {
+		go serviceBackend.StorageAttention.Run(policyContext)
+	}
+	if serviceBackend.StorageBackups != nil {
+		go serviceBackend.StorageBackups.Run(policyContext)
+	}
+	if serviceBackend.StorageSandbox != nil {
+		go serviceBackend.StorageSandbox.Run(policyContext, func(err error) {
+			// procd captures stderr; the facility logger writes to stdout.
+			log.Println("root sandbox reconciliation pending:", err)
+		})
+	}
+	if serviceBackend.StorageRootPoints != nil {
+		go serviceBackend.StorageRootPoints.Run(policyContext, func(err error) { log.Println("root point reconciliation pending:", err) })
+	}
+
+	serveErr := make(chan error, 2)
+	if local != nil {
+		s := &http.Server{
+			Handler:           server.UnixRouterInit(serviceBackend),
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			MaxHeaderBytes:    32 * 1024,
+		}
+		defer s.Close()
+		go func() { serveErr <- s.Serve(local) }()
 	}
 
 	s := http.Server{
-		Handler: httpRouter,
+		Handler:           httpRouter,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    32 * 1024,
 	}
+	defer s.Close()
 	s.SetKeepAlivesEnabled(false)
-	s.Serve(lis)
-	return nil
+	go func() { serveErr <- s.Serve(lis) }()
+	return <-serveErr
 }
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "egress-reconcile" {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		if err := egress.Default().Reconcile(ctx); err != nil {
+			log.Println("system egress reconciliation pending:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "hotplug-mask-watch" {
+		os.Exit(hotplug.RunMaskWatcher())
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "storage-internal" {
+		os.Exit(storageguard.Run(os.Args[2:]))
+	}
 	cliApp := &cli.App{
 		Name:  "quickstart",
 		Usage: "quickstart for iStoreOS.",
 		Action: func(c *cli.Context) error {
+			if c.Args().Len() != 0 {
+				return cli.Exit("unsupported quickstart command: "+c.Args().First(), 2)
+			}
 			return mainPrompt()
 		},
 		Commands: []*cli.Command{
+			{Name: "loop-restore", Usage: "Restore explicitly enrolled file disks without replaying tasks", Action: func(c *cli.Context) error {
+				ctx, cancel := context.WithTimeout(c.Context, 90*time.Second)
+				defer cancel()
+				if err := loopdisk.RestoreDefault(ctx); err != nil {
+					return cli.Exit(err.Error(), 1)
+				}
+				return nil
+			}},
 			{
 				Name:  "version",
 				Usage: "Show the current version",
@@ -97,8 +187,9 @@ func main() {
 				Name: "serve",
 				Flags: []cli.Flag{
 					&cli.StringFlag{
-						Name:  "addr",
-						Value: "127.0.0.1:3038",
+						Name:  "http-unix",
+						Usage: "Unix socket for the authenticated LuCI HTTP API",
+						Value: "/var/run/quickstart/http.sock",
 					},
 					&cli.StringFlag{
 						Name:  "unix",
@@ -106,7 +197,7 @@ func main() {
 					},
 				},
 				Action: func(c *cli.Context) error {
-					return startMain(c.String("addr"), c.String("unix"))
+					return startMain(c.String("http-unix"), c.String("unix"))
 				},
 			},
 			{
@@ -312,6 +403,7 @@ func main() {
 	err := cliApp.Run(os.Args)
 	if err != nil {
 		fmt.Println("run command failed, err=", err)
+		os.Exit(1)
 	}
 	return
 }

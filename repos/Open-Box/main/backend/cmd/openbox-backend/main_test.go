@@ -85,7 +85,7 @@ func TestAppWiring(t *testing.T) {
 
 	// 清 DNS 缓存已装配:POST 才有;测试机上没有可清的层时是 503 + error,而不是 404 / 404
 	// 组件更新:没联网也能回状态;升级(run)立即返回 200,进度靠轮询 status(提交那一步还没接上,M6-6)
-	if code, body := get(c, ts.URL+"/api/openbox/update/status"); code != 200 || !strings.Contains(body, `"version":"dev"`) || !strings.Contains(body, `"stage":"idle"`) {
+	if code, body := get(c, ts.URL+"/api/openbox/update/status"); code != 200 || !strings.Contains(body, `"version":"dev"`) || !strings.Contains(body, `"stage":""`) {
 		t.Errorf("update/status: %d %s", code, body)
 	}
 	if resp, err := c.Post(ts.URL+"/api/openbox/update/run", "application/json", strings.NewReader(`{"channel":"auto"}`)); err != nil || resp.StatusCode != 200 {
@@ -221,15 +221,15 @@ func TestFreshInstallSeedsPanelDefaults(t *testing.T) {
 			keys = append(keys, k)
 		}
 	}
-	if len(keys) != 81 {
-		t.Fatalf("/api/storage 返回 %d 条默认设置(不含 access-*),应为 81 条", len(keys))
+	if len(keys) != 84 {
+		t.Fatalf("/api/storage 返回 %d 条默认设置(不含 access-*),应为 84 条", len(keys))
 	}
 	for k, want := range map[string]string{
 		"config/corner-radius":             "16",
-		"config/dashboard-transparent":     "75",
-		"config/blur-intensity":            "7",
+		"config/dashboard-transparent":     "80",
+		"config/blur-intensity":            "10",
 		"config/custom-background-enabled": "true",
-		"config/custom-background-image":   "local-image-1788361724032",
+		"config/custom-background-image":   "local-image-bg-seed-06",
 	} {
 		if got := snap.Entries[k]; got != want {
 			t.Errorf("%s = %q,应为 %q", k, got, want)

@@ -1177,3 +1177,36 @@ Backend 工作流(`.github/workflows/backend.yml`)是 main 上唯一的自动验
 - 真机 .5 实测：路径 1（v1.1.581 面板内更新 v1.1.583，from=staging，旧根已清）；路径 2（只有旧根，from=oldroot，`init.d start`→health 2s，VmHWM 44MB，旧根已清）。
 - 文档：ALIGNMENT.md 新增「非例外但属 main 独有的项」（mihomo 内核拆分、geodata 来源、旧布局自愈、待补差距 components.json / status.stage）。
 - 推送：`b5442767`（geodata 对齐）、`e81ddc59e`（修 release-backend.yml heredoc 缩进）。
+
+## 2026-12-31 v1.1.582 发布后：删旧布局启动自愈、status.stage 对齐 526
+
+- 删除 `cmd/openbox-backend/georepair.go`、`geomigrate.go` 及测试，`main.go` 去掉启动时的 `repairGeoLayout` 与后台 `waitJournalThenRetireLegacyGeo`（v1.1.582 已发布，仓库只留最新一个 release，旧版 v1.1.581 不再可升，临时兼容到期）。ALIGNMENT 的「临时兼容」段删除。
+- `internal/update/service.go`：空闲时 `status.stage` 由 `"idle"` 改为空串 `""`，与 526 真机 `update/status` 一致（对照 .6：`"stage":""`；main v1.1.582 是 `"idle"`）。测试同步。
+
+## 2026-12-31 components.json 方案 A 真机证明（不改 update.sh）
+
+- `componentupdate.go`：`size` 改用 flexSize，数字/字符串都收。发布时把 `size` 写成字符串——旧版(v1.1.501–581，只有 plan 没有 verify)的 `component-update plan` 按 int64 解析失败 rc=1 → update.sh `|| return 1` → `_COMPONENT_PREPARED=0` → 静默回退整包；新版两种都收，走组件升级。
+- 真机 .5（假 API `--mirror http://192.168.2.247:18081`，release v1.1.583 + schema2 components.json + 4 个组件资产）：
+  - 旧版 v1.1.581 + 字符串 size 清单 → plan 解析失败 → 回退整包 → 成功升到 v1.1.583；
+  - 新版（含 flexSize 的二进制，版本号 v1.1.582 meta）→ plan 成功：下载 app、kernel/kernel-mihomo/geo 复用 → verify 通过 → 升到 v1.1.583。
+  - 对照：未改前 v1.1.581 + 数字 size 清单 → plan 成功、下载组件后 verify 缺 → die「组合后的安装包校验失败」。
+- 另：update.sh 升级实测（整包）通过：v1.1.582 → v1.1.583（--mirror 假 API）。
+
+## 2026-12-31 components.json 接进发布流水线（schema 2）
+
+- `scripts/release-components.py` 重写：从安装树产 `open-box-<ver>-linux-<arch>-{app,kernel,kernel-mihomo,geo}.tar.gz`（+ .sha256）、`open-box-<ver>-linux-<arch>-components.json`（schema 2，size 写成字符串 = 方案 A）+ 稳定别名 `open-box-linux-<arch>-components.json`。
+- `release-backend.yml` package 作业在体积门禁后加 "Build update components" 步骤；release 作业的 Merge checksums 移 `*-components.json`，发布文件加 `*-components.json`。
+- 本地用 stage583 跑脚本：schema 2 / v1.1.583 / x64，四组件版本与大小与真机证明时一致（app 16459053、kernel 16402307、kernel-mihomo 23537134、geo 4978863）；该步骤 shell `bash -n` 通过，YAML 校验通过。
+- ALIGNMENT.md 的「待补齐」整节删除（components.json 已补齐；status.stage 此前已对齐；临时兼容已随 v1.1.582 删除）。
+
+## 2026-12-31～2027-01-01 v0.1.530 增量收尾（真机反推并修正契约）
+
+- 真机并排（.5 main 新增量 vs .6 上游 v0.1.530）确认并修正三处按猜测定错的契约——
+  - `GET/PUT /api/openbox/profile` 的 `routingRevision` 是**响应顶层**字段（不在 `profile` 内），值是 `routing` JSON 的完整 64 位 SHA-256 hex；`.5` 实算与 `.6` 同一 routing 向量一致。前端 `fetchProfile`/`saveProfileWithResult` 把顶层值抄进 `profile.routingRevision` 供 `RoutingPage` 回传。
+  - `PUT /api/openbox/profile` 的 `routing.expectedRevision` 校验：过期回 409，响应体 `{"code":"ROUTING_CONFLICT","error":"分流规则已在其他窗口更改，请刷新后重试"}`，不写档案；`expectedRevision` 不落盘。`.5`/`.6` 用临时改 fallbackName 再恢复均复现同一状态码/响应体。
+  - `clientFakeIpRange` 更正为 530 实测口径：允许 RFC1918/CGNAT/文档网段（`10/8`、`100.64/10`、`172.16/12`、`192.168/16` 等），只拒绝 `0.0.0.0/8`、`127.0.0.0/8`、`169.254.0.0/16`、`198.19.0.0/16`、`224.0.0.0/4`、`240.0.0.0/4`（及与路由器 FakeIP 网段重叠）；掩码仅 `/15`～`/24`。保存时 trim，合法 IPv4 CIDR 归一化为网络地址（`198.20.1.2/16`→`198.20.0.0/16`），空串/空白清空回退缺省 `198.19.0.0/16`；`.5`/`.6` 逐类输入响应对齐。
+- `servers[].shareToClient`：只有明确 `false` 才不出客户端码，缺省/true 共享；非法非布尔返回 `servers[].shareToClient must be a boolean`（`.5`/`.6` 一致）。补 `clientapp` 单测覆盖共享过滤、配对设备元数据去控制字符、设备改名/删除、共享设备列表/改名/删除。
+- 订阅登录密码：补 `RevealLoginPassword` 单测（默认账号/显式 loginId/列表 `savedPasswordLength`/不存在订阅）。密码仍只以密文落盘，接口响应不回显到日志/报告。
+- 本地校验：`backend go vet ./...` 通过；`go test ./...` 仅既有 Windows 环境包 `internal/mihomo`（权限/路径用例）与 `internal/nsprobe`（Windows 拒绝连接错误串）失败，其余全过；`core go test ./...` 全通过；`panel run type-check`、`run build` 通过；`verify-i18n.py --upstream E:\Projects\openbox-530\i18n530` 通过（main 2867/2867/2867，530 原始三语 3207/3207/3207；差额全部落在 A~J 允许前缀，`i18n530` 已换回 530 dist 原始三语，不再是裁剪快照）。
+- `.5` 已部署最新 `openbox-panel v1.1.583` 与 `panel/dist`：`/api/health` ok，profile 顶层 `routingRevision` 64 位且与实算一致；clientFakeIpRange 归一化/拒绝与 routing 409 已现场复测。`.6` 的 profile 原值 `clientFakeIpRange=198.20.0.0/16` 与 routing `fallbackName=其他` 已恢复。
+- 仍未实测项不冒充通过：移动端触摸手势的浏览器人工验收、24h 长跑（已有 30 分钟长跑 0 错误记录）不列为本轮通过。
