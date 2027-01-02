@@ -42,11 +42,13 @@ typedef enum LAVPixelFormat {
 
     LAVPixFmt_YUV444,      ///< YUV 4:4:4, 8 bit
     LAVPixFmt_YUV444bX,    ///< YUV 4:4:4, 9-16 bit
+    LAVPixFmt_YUV444bXMSB, ///< YUV 4:4:4, 10 to 16-bit, MSB aligned
 
     /* packed/half-packed YUV */
     LAVPixFmt_NV12,        ///< YUV 4:2:0, U/V interleaved
     LAVPixFmt_YUY2,        ///< YUV 4:2:2, packed, YUYV order
     LAVPixFmt_P016,        ///< YUV 4:2:0, 10 to 16-bit, U/V interleaved, MSB aligned
+    LAVPixFmt_P216,        ///< YUV 4:2:2, 10 to 16-bit, U/V interleaved, MSB aligned
 
     /* RGB */
     LAVPixFmt_RGB24,       ///< RGB24, in BGR order
@@ -63,6 +65,7 @@ typedef enum LAVPixelFormat {
     LAVPixFmt_HWFormats,
     LAVPixFmt_DXVA2 = LAVPixFmt_HWFormats, ///< DXVA2 Surface
     LAVPixFmt_D3D11,       ///< D3D11 Surface
+    LAVPixFmt_CUDA,        ///< CUDA frame, only used inside of the NVDEC decoder
 
     LAVPixFmt_NB,          ///< number of formats
 } LAVPixelFormat;
@@ -486,8 +489,7 @@ interface ILAVDecoder
  */
 ILAVDecoder *CreateDecoderAVCodec();
 ILAVDecoder *CreateDecoderWMV9MFT();
-ILAVDecoder *CreateDecoderCUVID();
-ILAVDecoder *CreateDecoderQuickSync();
+ILAVDecoder *CreateDecoderNVDEC();
 ILAVDecoder *CreateDecoderDXVA2();
 ILAVDecoder *CreateDecoderDXVA2Native();
 ILAVDecoder *CreateDecoderD3D11();

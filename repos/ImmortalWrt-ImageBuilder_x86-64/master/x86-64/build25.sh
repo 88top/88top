@@ -55,7 +55,7 @@ else
 
   echo "✅ Run files copied to extra-packages:"
   # 解压并拷贝apk到packages目录
-  sh shell/apk-prepare-packages.sh
+  sh shell/apk-prepare-packages.sh || exit 1
   ls -lah /home/build/immortalwrt/packages/
 fi
 
@@ -76,6 +76,8 @@ PACKAGES="$PACKAGES luci-i18n-argon-config-zh-cn"
 PACKAGES="$PACKAGES luci-i18n-package-manager-zh-cn"
 PACKAGES="$PACKAGES luci-i18n-ttyd-zh-cn"
 PACKAGES="$PACKAGES openssh-sftp-server"
+# VMware / ESXi 虚拟机工具
+PACKAGES="$PACKAGES open-vm-tools"
 
 # 文件管理器
 PACKAGES="$PACKAGES luci-i18n-filemanager-zh-cn"

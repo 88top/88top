@@ -1,17 +1,17 @@
 {
   "timeflysoon/2FAGuard": {
     "main": {
-      "remote_sha": "399f17171e4e6efd05c66588e377d1b4845a2c6d"
+      "remote_sha": "a71aad301b83b1d3629f035e85f3410bc278eca6"
     }
   },
   "timeflysoon/3x-ui": {
     "main": {
-      "remote_sha": "f66ee0b69acb840b3ca9de36f825a81709b0ef18"
+      "remote_sha": "5399997b88e14f5fc6504a765dd0f56e0bee96c8"
     }
   },
   "timeflysoon/Are-u-ok": {
     "main": {
-      "remote_sha": "6dbb3c14b3426dce23ccdf8e8507252b98e2f0ac"
+      "remote_sha": "eb95dde0520dc64ff7722a19639aa309675390b2"
     }
   },
   "timeflysoon/BaiduPCS-Go": {
@@ -47,7 +47,7 @@
   },
   "timeflysoon/ClashMetaForAndroid": {
     "main": {
-      "remote_sha": "1ab81ff2d57b75358ce18c8eaa179afbbf6428fc"
+      "remote_sha": "810e3c4480e6b9f7eeab6623639bc7b349fcc8ff"
     }
   },
   "timeflysoon/CloudSaver": {
@@ -85,17 +85,17 @@
       "remote_sha": "dffdf6fb246320ec7e7a8da8f82032522250772e"
     },
     "master": {
-      "remote_sha": "dffdf6fb246320ec7e7a8da8f82032522250772e"
+      "remote_sha": "208fc95d7a777d23b8f53d588343cfa00dca3b79"
     }
   },
   "timeflysoon/ImmortalWrt-ImageBuilder_x86-64": {
     "master": {
-      "remote_sha": "785350527dde47babbca7f2743b3f6d4f4f4b159"
+      "remote_sha": "7eebe07324fd3e8906a8f4b34fe05a8b58358550"
     }
   },
   "timeflysoon/LAVFilters": {
     "master": {
-      "remote_sha": "6d169c215d95225ce6b424541ec89b8d1245b979"
+      "remote_sha": "82d8e1942195512ee598ba2f984f27b922198514"
     }
   },
   "timeflysoon/Microsoft-Activation-Scripts": {
@@ -185,12 +185,12 @@
   },
   "timeflysoon/apk": {
     "master": {
-      "remote_sha": "1cecebab52e4941759b0b054d05ad45839b49b8f"
+      "remote_sha": "28f8446fbb50ebb107e0acbc2dc04d9f22c28fea"
     }
   },
   "timeflysoon/apk-extra": {
     "main": {
-      "remote_sha": "734065deac8ce3b334a39ea06455907dad0c19ad"
+      "remote_sha": "f0d2c53fe827d27ed564b2ffd1f2eb0d3a8ae8a1"
     }
   },
   "timeflysoon/clash-rules": {
@@ -198,7 +198,7 @@
       "remote_sha": "375554e57d1755ef30255cfce9e5bb2d5e606c22"
     },
     "release": {
-      "remote_sha": "e037fdc72cfd89fe1ca0459f50972047af5357d7"
+      "remote_sha": "603ee1be3f1aabc68b8c424b81e3aaedf2ae4092"
     }
   },
   "timeflysoon/dae": {
@@ -213,7 +213,7 @@
   },
   "timeflysoon/github-chinese": {
     "gh-pages": {
-      "remote_sha": "b0e86bf7577d9e1525e79fed288b7a058847e4f8"
+      "remote_sha": "b72bdc93bdd8ffe7e668b4b97047f23495e0c2c3"
     }
   },
   "timeflysoon/gl-inet-onescript": {
@@ -223,7 +223,7 @@
   },
   "timeflysoon/gopeed": {
     "main": {
-      "remote_sha": "f46460e255915ebf34d496e72e321eb7ef2af9ba"
+      "remote_sha": "d50349ccfd91d91e65c3fe4f3f36f192eb5b9825"
     }
   },
   "timeflysoon/img-installer": {
@@ -283,7 +283,7 @@
       "remote_sha": "bfb1276bec2adeadb352ec75853fc7897a9c1da0"
     },
     "master": {
-      "remote_sha": "bf47a57dcd787efc6798a9bcea3059516fb6644a"
+      "remote_sha": "2264c65de8b10f4f80df40b5d3f75ec48ab326b0"
     },
     "what-a-patch-1": {
       "remote_sha": "bd7ad57350f741532cdcbd7d40c5bc4f9dab9615"
@@ -304,13 +304,13 @@
       "remote_sha": "1c2632157e3aa3e80c66d0ac74a9bc620a61e18d"
     },
     "meta": {
-      "remote_sha": "59a27ca9d64050847ac56c25456c8594c549e882"
+      "remote_sha": "f7d4039bdf0e2f62242dbf6822330e3c05f77df5"
     },
     "release": {
-      "remote_sha": "b6397c21ee7b05fe430dc7263278fba7b6bf5440"
+      "remote_sha": "7bd0550c88c70afdc5111539c65d9ae71398691c"
     },
     "sing": {
-      "remote_sha": "056e7c7540466b1f6805ba7e364d5eadfb32f860"
+      "remote_sha": "3253738d2a21592cad028926f691a98db37dde92"
     }
   },
   "timeflysoon/quickstart": {
@@ -328,7 +328,7 @@
   },
   "timeflysoon/rule": {
     "main": {
-      "remote_sha": "354e021a8c169663b24cf56a2eab12eb7cda0a9e"
+      "remote_sha": "2f323f8e33a76637bafc65ab2ff7db2fbd253e9e"
     },
     "release": {
       "remote_sha": "522671a42444d3cc10b0a05d4064a8764cdb62dc"
@@ -345,7 +345,7 @@
       "remote_sha": "d1ffe2b87a9c57b53088ab9aee1f4f679096b640"
     },
     "main": {
-      "remote_sha": "066df15dada1600c843638c84874a078c049568e"
+      "remote_sha": "7e502a26e964bae411d3e35048dcc726b0adfc81"
     },
     "translations-deadend": {
       "remote_sha": "e483486dff5deef147fed8605b5dfaa1010649f6"
@@ -353,17 +353,17 @@
   },
   "timeflysoon/small": {
     "master": {
-      "remote_sha": "d0dc21e86fbcd2a07a0f483c3f1ac5c0438ac107"
+      "remote_sha": "b4758c613115a236f2f0485e4fc14567a8dfb725"
     }
   },
   "timeflysoon/store": {
     "master": {
-      "remote_sha": "7220fe38ea4def5d42a2c10bfe417d64be7c5422"
+      "remote_sha": "6863ff09c781c990c28ca2ec61250657f9c575fd"
     }
   },
   "timeflysoon/store-extra": {
     "main": {
-      "remote_sha": "9f13e531eb87542c196476bfdb3821dffed0ccf5"
+      "remote_sha": "3dc6f6fc55c1458facba3c2da627bbefdf754c8e"
     }
   },
   "timeflysoon/stratumauth_app": {
@@ -376,10 +376,10 @@
       "remote_sha": "c77e37013bba49bafb20f3f698eb0be6add9b788"
     },
     "meta": {
-      "remote_sha": "59a27ca9d64050847ac56c25456c8594c549e882"
+      "remote_sha": "f7d4039bdf0e2f62242dbf6822330e3c05f77df5"
     },
     "release": {
-      "remote_sha": "b6397c21ee7b05fe430dc7263278fba7b6bf5440"
+      "remote_sha": "7bd0550c88c70afdc5111539c65d9ae71398691c"
     }
   },
   "timeflysoon/turboacc": {
@@ -408,7 +408,7 @@
   },
   "timeflysoon/v2rayfree": {
     "main": {
-      "remote_sha": "df523985a04a5dd1cfe023a8b04b18e773ea9b85"
+      "remote_sha": "81ae3ea500acdac0e433f09772b7bfe3c37f574b"
     }
   },
   "timeflysoon/weasel": {
@@ -467,7 +467,7 @@
       "remote_sha": "066d70c756ccb153e75bf17377d6d396d80c6450"
     },
     "main": {
-      "remote_sha": "2f0046dcf8d4e95ee26245c86992a03e524d372b"
+      "remote_sha": "a30b444ec9491724ca41d81ae71ab51402e157c4"
     },
     "backup": {
       "remote_sha": "699577548d4d69c7104bb7e824574bd34c504a8b"
@@ -498,7 +498,7 @@
   },
   "timeflysoon/magpie": {
     "main": {
-      "remote_sha": "609cf4dd764927d5578dec67f704736b8b808f9e"
+      "remote_sha": "dc8650dcc83cc2648e08d79fde2d3bd1e4b9ace5"
     }
   },
   "timeflysoon/mu300-linux": {

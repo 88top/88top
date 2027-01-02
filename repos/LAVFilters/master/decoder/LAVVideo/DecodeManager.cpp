@@ -65,9 +65,7 @@ ILAVDecoder *CDecodeManager::CreateHWAccelDecoder(LAVHWAccel hwAccel)
 {
     ILAVDecoder *pDecoder = nullptr;
     if (hwAccel == HWAccel_CUDA)
-        pDecoder = CreateDecoderCUVID();
-    else if (hwAccel == HWAccel_QuickSync)
-        pDecoder = CreateDecoderQuickSync();
+        pDecoder = CreateDecoderNVDEC();
     else if (hwAccel == HWAccel_DXVA2CopyBack)
         pDecoder = CreateDecoderDXVA2();
     else if (hwAccel == HWAccel_DXVA2Native)

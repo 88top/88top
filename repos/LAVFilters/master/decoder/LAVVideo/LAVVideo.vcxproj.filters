@@ -99,10 +99,10 @@
     <ClCompile Include="decoders\avcodec.cpp">
       <Filter>Source Files\decoders</Filter>
     </ClCompile>
-    <ClCompile Include="decoders\pixfmt.cpp">
+    <ClCompile Include="decoders\nvdec.cpp">
       <Filter>Source Files\decoders</Filter>
     </ClCompile>
-    <ClCompile Include="decoders\cuvid.cpp">
+    <ClCompile Include="decoders\pixfmt.cpp">
       <Filter>Source Files\decoders</Filter>
     </ClCompile>
     <ClCompile Include="parsers\H264SequenceParser.cpp">
@@ -113,9 +113,6 @@
     </ClCompile>
     <ClCompile Include="Filtering.cpp">
       <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="decoders\quicksync.cpp">
-      <Filter>Source Files\decoders</Filter>
     </ClCompile>
     <ClCompile Include="decoders\dxva2dec.cpp">
       <Filter>Source Files\decoders</Filter>
@@ -221,14 +218,8 @@
     <ClInclude Include="decoders\avcodec.h">
       <Filter>Header Files\decoders</Filter>
     </ClInclude>
-    <ClInclude Include="decoders\cuvid.h">
-      <Filter>Header Files\decoders</Filter>
-    </ClInclude>
     <ClInclude Include="parsers\H264SequenceParser.h">
       <Filter>Header Files\parsers</Filter>
-    </ClInclude>
-    <ClInclude Include="decoders\quicksync.h">
-      <Filter>Header Files\decoders</Filter>
     </ClInclude>
     <ClInclude Include="decoders\dxva2dec.h">
       <Filter>Header Files\decoders</Filter>
@@ -277,6 +268,9 @@
     </ClInclude>
     <ClInclude Include="decoders\dxva2\dxva_common.h">
       <Filter>Header Files\decoders\dxva2</Filter>
+    </ClInclude>
+    <ClInclude Include="decoders\nvdec.h">
+      <Filter>Header Files\decoders</Filter>
     </ClInclude>
     <ClInclude Include="decoders\d3d11va.h">
       <Filter>Header Files\decoders</Filter>

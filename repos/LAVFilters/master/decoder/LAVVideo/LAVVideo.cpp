@@ -155,8 +155,6 @@ HRESULT CLAVVideo::LoadDefaults()
 
     m_settings.HWAccelResFlags = LAVHWResFlag_SD | LAVHWResFlag_HD | LAVHWResFlag_UHD;
 
-    m_settings.HWAccelCUVIDXVA = TRUE;
-
     m_settings.HWDeintMode = HWDeintMode_Weave;
     m_settings.HWDeintOutput = DeintOutput_FramePerField;
 
@@ -180,6 +178,15 @@ HRESULT CLAVVideo::LoadDefaults()
 static const WCHAR *pixFmtSettingsMap[LAVOutPixFmt_NB] = {L"yv12",  L"nv12", L"yuy2", L"uyvy", L"ayuv", L"p010",
                                                           L"p210",  L"y410", L"p016", L"p216", L"y416", L"rgb32",
                                                           L"rgb24", L"v210", L"v410", L"yv16", L"yv24", L"rgb48"};
+
+// Decoders can get removed, but may still be selected in saved settings or by applications
+static LAVHWAccel ReplaceRemovedHWAccel(DWORD dwHWAccel)
+{
+    if (dwHWAccel == HWAccel_QuickSync)
+        return IsWindows8OrNewer() ? HWAccel_D3D11 : HWAccel_DXVA2CopyBack;
+
+    return (LAVHWAccel)dwHWAccel;
+}
 
 HRESULT CLAVVideo::LoadSettings()
 {
@@ -289,7 +296,7 @@ HRESULT CLAVVideo::ReadSettings(HKEY rootKey)
     {
         dwVal = regHW.ReadDWORD(L"HWAccel", hr);
         if (SUCCEEDED(hr))
-            m_settings.HWAccel = dwVal;
+            m_settings.HWAccel = ReplaceRemovedHWAccel(dwVal);
 
         bFlag = regHW.ReadBOOL(L"h264", hr);
         if (SUCCEEDED(hr))
@@ -350,10 +357,6 @@ HRESULT CLAVVideo::ReadSettings(HKEY rootKey)
         dwVal = regHW.ReadDWORD(L"HWAccelDeviceD3D11Desc", hr);
         if (SUCCEEDED(hr))
             m_settings.HWAccelDeviceD3D11Desc = dwVal;
-
-        bFlag = regHW.ReadBOOL(L"HWAccelCUVIDXVA", hr);
-        if (SUCCEEDED(hr))
-            m_settings.HWAccelCUVIDXVA = bFlag;
     }
 
     return S_OK;
@@ -417,8 +420,6 @@ HRESULT CLAVVideo::SaveSettings()
 
         regHW.WriteDWORD(L"HWAccelDeviceD3D11", m_settings.HWAccelDeviceD3D11);
         regHW.WriteDWORD(L"HWAccelDeviceD3D11Desc", m_settings.HWAccelDeviceD3D11Desc);
-
-        regHW.WriteBOOL(L"HWAccelCUVIDXVA", m_settings.HWAccelCUVIDXVA);
 
         reg.WriteDWORD(L"SWDeintMode", m_settings.SWDeintMode);
         reg.WriteDWORD(L"SWDeintOutput", m_settings.SWDeintOutput);
@@ -830,7 +831,8 @@ HRESULT CLAVVideo::CreateDecoder(const CMediaType *pmt)
     if (m_PixFmtConverter.SetInputFmt(sw_pixfmt, bpp) && m_pOutput->IsConnected())
         m_bForceFormatNegotiation = TRUE;
 
-    if (pix == LAVPixFmt_YUV420 || pix == LAVPixFmt_YUV422 || pix == LAVPixFmt_NV12 || pix == LAVPixFmt_YUV422bX)
+    if (pix == LAVPixFmt_YUV420 || pix == LAVPixFmt_YUV422 || pix == LAVPixFmt_NV12 || pix == LAVPixFmt_YUV422bX ||
+        pix == LAVPixFmt_P216)
         m_filterPixFmt = pix;
 
     if (m_settings.bCCOutputPinEnabled && !bDVDPlayback &&
@@ -2694,7 +2696,7 @@ STDMETHODIMP_(DWORD) CLAVVideo::CheckHWAccelSupport(LAVHWAccel hwAccel)
 
 STDMETHODIMP CLAVVideo::SetHWAccel(LAVHWAccel hwAccel)
 {
-    m_settings.HWAccel = hwAccel;
+    m_settings.HWAccel = ReplaceRemovedHWAccel(hwAccel);
     return SaveSettings();
 }
 
@@ -2744,13 +2746,12 @@ STDMETHODIMP_(LAVDeintOutput) CLAVVideo::GetHWAccelDeintOutput()
 
 STDMETHODIMP CLAVVideo::SetHWAccelDeintHQ(BOOL bHQ)
 {
-    m_settings.HWAccelCUVIDXVA = bHQ;
-    return SaveSettings();
+    return S_OK;
 }
 
 STDMETHODIMP_(BOOL) CLAVVideo::GetHWAccelDeintHQ()
 {
-    return m_settings.HWAccelCUVIDXVA;
+    return FALSE;
 }
 
 STDMETHODIMP CLAVVideo::SetSWDeintMode(LAVSWDeintModes deintMode)

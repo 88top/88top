@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/timeflysoon/Open-Box/backend/internal/httpx"
@@ -23,6 +24,7 @@ const (
 	backgroundSettingKey  = "config/custom-background-image"
 	backgroundLocalPrefix = "local-image-"
 	backgroundGalleryKey  = "background-gallery"
+	backgroundSeededKey   = "openbox/background-gallery-seeded"
 	backgroundDataPrefix  = "background-data-"
 	backgroundHiddenSeeds = "background-hidden-seeds"
 	maxBackgroundImages   = 20
@@ -58,7 +60,8 @@ type backgroundCustomMeta struct {
 }
 
 type backgroundGalleryFile struct {
-	Items []backgroundCustomMeta `json:"items"`
+	ActiveID string                 `json:"activeId"`
+	Items    []backgroundCustomMeta `json:"items"`
 }
 
 type backgroundHiddenSeedsFile struct {
@@ -90,42 +93,75 @@ type backgroundMutationView struct {
 	OK                  bool                 `json:"ok"`
 }
 
+var (
+	seedItemsOnce    sync.Once
+	seedDefaultID    string
+	seedItemsCached  []backgroundItemView
+	seedItemsLoadErr error
+)
+
 func seedBackgroundItems() (string, []backgroundItemView, error) {
-	defaultID, list, err := panelseed.Backgrounds()
-	if err != nil {
-		return "", nil, err
-	}
-	out := make([]backgroundItemView, 0, len(list))
-	for i, item := range list {
-		data, mime, ok := panelseed.BackgroundData(item.ID)
-		if !ok {
-			continue
+	seedItemsOnce.Do(func() {
+		defaultID, list, err := panelseed.Backgrounds()
+		if err != nil {
+			seedItemsLoadErr = err
+			return
 		}
-		if mime == "" {
-			mime = item.Mime
+		out := make([]backgroundItemView, 0, len(list))
+		for i, item := range list {
+			data, mime, ok := panelseed.BackgroundData(item.ID)
+			if !ok {
+				continue
+			}
+			if mime == "" {
+				mime = item.Mime
+			}
+			out = append(out, backgroundItemView{
+				ID: item.ID, Name: item.Name, Mime: mime, Size: len(data),
+				CreatedAt: seedCreatedAtBase - int64(i),
+				URL:       "/api/background-images/" + item.ID,
+			})
 		}
-		out = append(out, backgroundItemView{
-			ID: item.ID, Name: item.Name, Mime: mime, Size: len(data),
-			CreatedAt: seedCreatedAtBase - int64(i),
-			URL:       "/api/background-images/" + item.ID,
-		})
-	}
-	return defaultID, out, nil
+		seedDefaultID, seedItemsCached = defaultID, out
+	})
+	out := make([]backgroundItemView, len(seedItemsCached))
+	copy(out, seedItemsCached)
+	return seedDefaultID, out, seedItemsLoadErr
 }
 
-func loadGalleryCustom(st *store.Store) ([]backgroundCustomMeta, error) {
+func loadGalleryFile(st *store.Store) (backgroundGalleryFile, error) {
 	var f backgroundGalleryFile
 	if _, err := st.Load(backgroundGalleryKey, &f); err != nil {
-		return nil, err
+		return backgroundGalleryFile{}, err
 	}
 	if f.Items == nil {
 		f.Items = []backgroundCustomMeta{}
+	}
+	return f, nil
+}
+
+func saveGalleryFile(st *store.Store, f backgroundGalleryFile) error {
+	if f.Items == nil {
+		f.Items = []backgroundCustomMeta{}
+	}
+	return st.Save(backgroundGalleryKey, f)
+}
+
+func loadGalleryCustom(st *store.Store) ([]backgroundCustomMeta, error) {
+	f, err := loadGalleryFile(st)
+	if err != nil {
+		return nil, err
 	}
 	return f.Items, nil
 }
 
 func saveGalleryCustom(st *store.Store, items []backgroundCustomMeta) error {
-	return st.Save(backgroundGalleryKey, backgroundGalleryFile{Items: items})
+	f, err := loadGalleryFile(st)
+	if err != nil {
+		return err
+	}
+	f.Items = items
+	return saveGalleryFile(st, f)
 }
 
 func loadHiddenSeeds(st *store.Store) (map[string]bool, error) {
@@ -230,17 +266,14 @@ func (h *handlers) existingBackgroundItem(id string) (backgroundItemView, bool, 
 }
 
 func (h *handlers) currentBackgroundID() (string, error) {
-	id, present, err := h.resolveActiveBackgroundID()
+	if err := h.ensureBackgroundGallery(); err != nil {
+		return "", err
+	}
+	f, err := loadGalleryFile(h.st)
 	if err != nil {
 		return "", err
 	}
-	if !present {
-		defaultID, _, err := h.visibleSeedItems()
-		if err != nil {
-			return "", err
-		}
-		return defaultID, nil
-	}
+	id := f.ActiveID
 	if id == "" {
 		return "", nil
 	}
@@ -248,6 +281,77 @@ func (h *handlers) currentBackgroundID() (string, error) {
 		return "", err
 	}
 	return id, nil
+}
+
+// ensureBackgroundGallery 把旧版只存自定义列表、当前背景另存 config 的状态迁到
+// 上游 v0.1.530 的图库结构:选中项 activeId 记在 openbox/background-gallery,
+// 首次迁移后写入 openbox/background-gallery-seeded=v1。
+func (h *handlers) ensureBackgroundGallery() error {
+	if raw, ok, err := h.st.SettingRaw(backgroundSeededKey); err != nil {
+		return err
+	} else if ok && strings.TrimSpace(raw) != "" {
+		return nil
+	}
+	f, err := loadGalleryFile(h.st)
+	if err != nil {
+		return err
+	}
+	raw, present, err := h.st.SettingRaw(backgroundSettingKey)
+	if err != nil {
+		return err
+	}
+	raw = strings.TrimSpace(raw)
+	remoteURL := present && raw != "" && !strings.HasPrefix(raw, backgroundLocalPrefix)
+	selectedLocal := ""
+	if strings.HasPrefix(raw, backgroundLocalPrefix) {
+		id := strings.TrimPrefix(raw, backgroundLocalPrefix)
+		if id != "" {
+			if _, exists, err := h.existingBackgroundItem(id); err != nil {
+				return err
+			} else if exists {
+				selectedLocal = id
+			}
+		}
+	}
+	if f.ActiveID == "" {
+		if remoteURL {
+			f.ActiveID = ""
+		} else if selectedLocal != "" {
+			f.ActiveID = selectedLocal
+		} else {
+			defaultID, _, err := h.visibleSeedItems()
+			if err != nil {
+				return err
+			}
+			f.ActiveID = defaultID
+		}
+	}
+	if err := saveGalleryFile(h.st, f); err != nil {
+		return err
+	}
+	if err := h.st.PutSettingRaw(backgroundSeededKey, "v1"); err != nil {
+		return err
+	}
+	if f.ActiveID != "" && !remoteURL {
+		return h.writeActiveBackground(f.ActiveID)
+	}
+	return nil
+}
+
+// writeActiveBackground 只同步 config/custom-background-image 与旧接口用的
+// __background_image__ 原始值(上游 530 存裸 data URL,不是 JSON 对象)。
+func (h *handlers) writeActiveBackground(id string) error {
+	if err := h.st.PutSettingRaw(backgroundSettingKey, backgroundLocalPrefix+id); err != nil {
+		return err
+	}
+	if dataURL, _, ok, err := h.backgroundDataURL(id); err != nil {
+		return err
+	} else if ok {
+		if err := h.st.PutSettingRaw("__background_image__", dataURL); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (h *handlers) backgroundDataURL(id string) (string, string, bool, error) {
@@ -407,38 +511,70 @@ func (h *handlers) createBackgroundItem(img, name string) (backgroundItemView, b
 }
 
 func (h *handlers) setActiveBackground(id string) error {
-	if err := h.st.PutSettingRaw(backgroundSettingKey, backgroundLocalPrefix+id); err != nil {
+	if err := h.ensureBackgroundGallery(); err != nil {
 		return err
 	}
-	if dataURL, _, ok, err := h.backgroundDataURL(id); err != nil {
+	f, err := loadGalleryFile(h.st)
+	if err != nil {
 		return err
-	} else if ok {
-		if err := h.st.Save(imageName, imageFile{Image: dataURL}); err != nil {
-			return err
-		}
 	}
-	return nil
+	f.ActiveID = id
+	if err := saveGalleryFile(h.st, f); err != nil {
+		return err
+	}
+	return h.writeActiveBackground(id)
 }
 
 func (h *handlers) clearActiveBackground() error {
+	if err := h.ensureBackgroundGallery(); err != nil {
+		return err
+	}
+	f, err := loadGalleryFile(h.st)
+	if err != nil {
+		return err
+	}
+	f.ActiveID = ""
+	if err := saveGalleryFile(h.st, f); err != nil {
+		return err
+	}
 	if err := h.st.PutSettingRaw(backgroundSettingKey, ""); err != nil {
 		return err
 	}
-	return h.st.Save(imageName, imageFile{Image: ""})
+	return h.st.PutSettingRaw("__background_image__", "")
 }
 
 func (h *handlers) backgroundState() (backgroundListView, string, error) {
-	custom, err := loadGalleryCustom(h.st)
+	if err := h.ensureBackgroundGallery(); err != nil {
+		return backgroundListView{}, "", err
+	}
+	f, err := loadGalleryFile(h.st)
 	if err != nil {
 		return backgroundListView{}, "", err
+	}
+	custom := f.Items
+	if custom == nil {
+		custom = []backgroundCustomMeta{}
 	}
 	_, seeds, err := h.visibleSeedItems()
 	if err != nil {
 		return backgroundListView{}, "", err
 	}
-	active, err := h.currentBackgroundID()
-	if err != nil {
-		return backgroundListView{}, "", err
+	active := ""
+	if f.ActiveID != "" {
+		for _, item := range seeds {
+			if item.ID == f.ActiveID {
+				active = f.ActiveID
+				break
+			}
+		}
+		if active == "" {
+			for _, item := range custom {
+				if item.ID == f.ActiveID {
+					active = f.ActiveID
+					break
+				}
+			}
+		}
 	}
 	view := backgroundListView{ActiveID: active, Items: backgroundViewItems(custom, seeds), MaxCount: maxBackgroundImages}
 	customURL := ""
@@ -707,7 +843,7 @@ func (h *handlers) putImage(w http.ResponseWriter, r *http.Request) {
 		httpx.JSON(w, http.StatusOK, map[string]any{"ok": true, "size": len(img)})
 		return
 	}
-	if err := h.st.Save(imageName, imageFile{Image: img}); err != nil {
+	if err := h.st.PutSettingRaw("__background_image__", img); err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "保存背景图失败: "+err.Error())
 		return
 	}
